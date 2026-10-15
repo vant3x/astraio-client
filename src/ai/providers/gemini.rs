@@ -142,11 +142,10 @@ impl AiProviderAdapter for GeminiProvider {
             });
         }
 
-        let resp: GeminiResponse =
-            serde_json::from_str(&text).map_err(|e| AiProviderError {
-                message: format!("Failed to parse response: {e}"),
-                code: None,
-            })?;
+        let resp: GeminiResponse = serde_json::from_str(&text).map_err(|e| AiProviderError {
+            message: format!("Failed to parse response: {e}"),
+            code: None,
+        })?;
 
         let content = resp
             .candidates
@@ -162,11 +161,14 @@ impl AiProviderAdapter for GeminiProvider {
             })
             .unwrap_or_default();
 
-        let usage = resp.usage_metadata.map(|u| AiUsage {
-            prompt_tokens: u.prompt_token_count.unwrap_or(0),
-            completion_tokens: u.candidates_token_count.unwrap_or(0),
-            total_tokens: u.total_token_count.unwrap_or(0),
-        }).unwrap_or_default();
+        let usage = resp
+            .usage_metadata
+            .map(|u| AiUsage {
+                prompt_tokens: u.prompt_token_count.unwrap_or(0),
+                completion_tokens: u.candidates_token_count.unwrap_or(0),
+                total_tokens: u.total_token_count.unwrap_or(0),
+            })
+            .unwrap_or_default();
 
         Ok(AiChatResponse {
             content,
@@ -286,9 +288,7 @@ impl AiProviderAdapter for GeminiProvider {
     }
 }
 
-fn split_system_prompt(
-    request: &AiChatRequest,
-) -> (Option<GeminiContent>, Vec<GeminiContent>) {
+fn split_system_prompt(request: &AiChatRequest) -> (Option<GeminiContent>, Vec<GeminiContent>) {
     let mut system = None;
     let mut contents = Vec::new();
 

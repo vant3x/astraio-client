@@ -9,7 +9,8 @@ type HttpStreamReceiver =
 
 pub struct WsState {
     pub sender: Option<WsSender>,
-    pub receiver: Option<Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::protocols::websocket::WsEvent>>>>>,
+    pub receiver:
+        Option<Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::protocols::websocket::WsEvent>>>>>,
     pub shutdown: Option<mpsc::UnboundedSender<()>>,
     pub write_handle: Option<Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub read_handle: Option<Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>>,
@@ -31,7 +32,11 @@ impl WsState {
     }
 
     pub fn abort_handles(&mut self) {
-        for handle in [&mut self.write_handle, &mut self.read_handle, &mut self.ping_handle] {
+        for handle in [
+            &mut self.write_handle,
+            &mut self.read_handle,
+            &mut self.ping_handle,
+        ] {
             if let Some(h) = handle.take() {
                 if let Some(handle) = h.lock().ok().and_then(|mut h| h.take()) {
                     handle.abort();
@@ -76,6 +81,25 @@ impl HttpStreamState {
         let id = self.next_id;
         self.next_id += 1;
         id
+    }
+
+    /// Drops the receiver of a tab that is being closed and shifts every
+    /// receiver above it down by one, so keys keep matching `request_tabs`
+    /// indices. Without the shift, a later `insert(index, ...)` would silently
+    /// overwrite the receiver of a tab that moved into that slot.
+    pub fn remove_tab(&mut self, closed: usize) {
+        let previous = std::mem::take(&mut self.receivers);
+        for (index, entry) in previous {
+            match index.cmp(&closed) {
+                std::cmp::Ordering::Equal => {}
+                std::cmp::Ordering::Greater => {
+                    self.receivers.insert(index - 1, entry);
+                }
+                std::cmp::Ordering::Less => {
+                    self.receivers.insert(index, entry);
+                }
+            }
+        }
     }
 }
 
@@ -124,5 +148,53 @@ impl AiStreamState {
 impl Default for AiStreamState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn receiver() -> HttpStreamReceiver {
+        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        Arc::new(Mutex::new(Some(rx)))
+    }
+
+    #[test]
+    fn remove_tab_shifts_higher_receivers_down() {
+        let mut state = HttpStreamState::new();
+        state.receivers.insert(0, (10, receiver()));
+        state.receivers.insert(1, (11, receiver()));
+        state.receivers.insert(2, (12, receiver()));
+
+        state.remove_tab(1);
+
+        assert_eq!(state.receivers.len(), 2);
+        assert_eq!(state.receivers[&0].0, 10);
+        // The old tab 2 moved into slot 1 and must not collide with it.
+        assert_eq!(state.receivers[&1].0, 12);
+        assert!(!state.receivers.contains_key(&2));
+    }
+
+    #[test]
+    fn remove_tab_drops_the_closed_receiver() {
+        let mut state = HttpStreamState::new();
+        state.receivers.insert(3, (77, receiver()));
+
+        state.remove_tab(3);
+
+        assert!(state.receivers.is_empty());
+    }
+
+    #[test]
+    fn remove_tab_leaves_lower_indices_untouched() {
+        let mut state = HttpStreamState::new();
+        state.receivers.insert(0, (1, receiver()));
+        state.receivers.insert(2, (3, receiver()));
+
+        state.remove_tab(2);
+
+        assert_eq!(state.receivers[&0].0, 1);
+        assert_eq!(state.receivers.len(), 1);
     }
 }

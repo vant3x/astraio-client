@@ -264,14 +264,9 @@ impl AppSettingsView {
         })
         .on_press(Message::ToggleShowAiButton(!self.show_ai_button));
 
-        let ai_settings_btn = button(
-            row![
-                lucide::sparkles().size(14),
-                text(" Configure AI Providers")
-            ]
-            .spacing(4),
-        )
-        .on_press(Message::OpenAiSettings);
+        let ai_settings_btn =
+            button(row![lucide::sparkles().size(14), text(" Configure AI Providers")].spacing(4))
+                .on_press(Message::OpenAiSettings);
 
         let ai_section = column![
             text("AI Configuration").size(18),

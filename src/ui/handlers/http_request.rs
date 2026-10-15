@@ -6,6 +6,7 @@ use crate::ui::app::AstraioApp;
 use crate::ui::message::Message;
 use crate::ui::views::http_request_view;
 use iced::Task;
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub(crate) fn build_client_cache_key(config: &RequestConfig) -> String {
@@ -29,11 +30,74 @@ pub(crate) fn build_client_cache_key(config: &RequestConfig) -> String {
     )
 }
 
+/// Whether the shared default client can serve this request, or a bespoke one
+/// (proxy / TLS / cookie store settings) has to be built.
+pub(crate) fn needs_custom_client(config: &RequestConfig) -> bool {
+    config.proxy_url.is_some()
+        || config.proxy.is_some()
+        || !config.tls.verify_ssl
+        || config.tls.ca_cert_path.is_some()
+        || config.tls.client_cert_path.is_some()
+        || !config.cookie_store
+}
+
+/// Returns the cached client for `config`, building and caching it on a miss.
+///
+/// `cache` and `fallback` are passed as separate `AstraioApp` fields so this
+/// can be called while `app.request_tabs` is still mutably borrowed, which it
+/// is for the whole of [`handle_http_request_msg`].
+///
+/// The cache is capped at [`CLIENT_CACHE_MAX`] entries, evicting the least
+/// recently used one.
+pub(crate) fn client_for_request(
+    config: &RequestConfig,
+    cache: &mut HashMap<String, (Arc<reqwest::Client>, std::time::Instant)>,
+    fallback: &Arc<reqwest::Client>,
+) -> Arc<reqwest::Client> {
+    const CLIENT_CACHE_MAX: usize = 20;
+
+    let cache_key = build_client_cache_key(config);
+    if let Some((cached, last_used)) = cache.get_mut(&cache_key) {
+        *last_used = std::time::Instant::now();
+        return Arc::clone(cached);
+    }
+
+    if cache.len() >= CLIENT_CACHE_MAX {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (_, t))| *t)
+            .map(|(k, _)| k.clone())
+        {
+            cache.remove(&oldest_key);
+        }
+    }
+
+    match client::build_client(config) {
+        Ok(c) => {
+            let c = Arc::new(c);
+            cache.insert(cache_key, (Arc::clone(&c), std::time::Instant::now()));
+            c
+        }
+        Err(e) => {
+            log::error!("Failed to build custom client: {e}");
+            Arc::clone(fallback)
+        }
+    }
+}
+
 pub fn handle_http_request_msg(
     app: &mut AstraioApp,
     index: usize,
     msg: http_request_view::Message,
 ) -> Task<Message> {
+    // Central index guard: tab indices are captured by menus, keyboard
+    // shortcuts and in-flight tasks, so they can be stale by the time the
+    // message arrives.
+    if index >= app.request_tabs.len() {
+        log::debug!("Dropping request-view message for out-of-range tab {index}");
+        return Task::none();
+    }
+
     // Handle SessionLoad separately to avoid borrow conflicts with app.sync_cookie_data_to_tabs
     if let http_request_view::Message::SessionLoad(session_id) = &msg {
         let session_data = app
@@ -292,42 +356,8 @@ pub fn handle_http_request_msg(
             view.pending_request_data = serde_json::to_string(&request).ok();
             view.update(http_request_view::Message::SetLoading);
 
-            let needs_custom_client = request.config.proxy_url.is_some()
-                || request.config.proxy.is_some()
-                || !request.config.tls.verify_ssl
-                || request.config.tls.ca_cert_path.is_some()
-                || request.config.tls.client_cert_path.is_some()
-                || !request.config.cookie_store;
-
-            let http_client = if needs_custom_client {
-                let cache_key = build_client_cache_key(&request.config);
-                if let Some((cached, last_used)) = app.custom_clients.get_mut(&cache_key) {
-                    *last_used = std::time::Instant::now();
-                    Arc::clone(cached)
-                } else {
-                    if app.custom_clients.len() >= 20 {
-                        if let Some(oldest_key) = app
-                            .custom_clients
-                            .iter()
-                            .min_by_key(|(_, (_, t))| *t)
-                            .map(|(k, _)| k.clone())
-                        {
-                            app.custom_clients.remove(&oldest_key);
-                        }
-                    }
-                    match client::build_client(&request.config) {
-                        Ok(c) => {
-                            let c = Arc::new(c);
-                            app.custom_clients
-                                .insert(cache_key, (Arc::clone(&c), std::time::Instant::now()));
-                            c
-                        }
-                        Err(e) => {
-                            log::error!("Failed to build custom client: {e}");
-                            Arc::clone(&app.http_client)
-                        }
-                    }
-                }
+            let http_client = if needs_custom_client(&request.config) {
+                client_for_request(&request.config, &mut app.custom_clients, &app.http_client)
             } else {
                 Arc::clone(&app.http_client)
             };
@@ -469,12 +499,20 @@ pub fn handle_http_request_msg(
             }
             match result {
                 Ok(response) => {
-                    let request_data = view.pending_request_data.take();
+                    use crate::persistence::redact::redact_json;
+                    // Redact before anything is kept in memory or written to the
+                    // DB: history rows are indexed, exported and rendered.
+                    let request_data = view.pending_request_data.take().map(|d| redact_json(&d));
                     let response_data = serde_json::to_string(response).ok().map(|data| {
+                        let data = redact_json(&data);
                         let max = crate::persistence::database::MAX_HISTORY_RESPONSE_BYTES;
                         if data.len() > max {
+                            let mut cut = max;
+                            while cut > 0 && !data.is_char_boundary(cut) {
+                                cut -= 1;
+                            }
                             let mut truncated: String = String::with_capacity(max + 64);
-                            truncated.push_str(&data[..max]);
+                            truncated.push_str(&data[..cut]);
                             truncated.push_str("...\"__truncated__\":true}");
                             truncated
                         } else {
@@ -858,11 +896,98 @@ pub fn handle_http_request_msg(
             view.update(http_request_view::Message::SessionRenameConfirm);
             Task::none()
         }
+        http_request_view::Message::ImportCurlConfirmFiles => {
+            // Reading the `@path` payloads can take an unbounded amount of
+            // time (arbitrary user-chosen files), so it runs on the blocking
+            // pool instead of the UI thread. The command is echoed back in the
+            // result: if the panel changed while the read ran, the result is
+            // dropped rather than applied to the wrong command.
+            let curl = {
+                let Some(view) = app.request_tabs.get_mut(index) else {
+                    return Task::none();
+                };
+                view.import_curl_input.clone()
+            };
+            let curl_for_task = curl.clone();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::import::curl::parse_curl_reading_files(&curl_for_task)
+                    })
+                    .await
+                    .unwrap_or_else(|e| {
+                        Err(crate::error::AppError::Parse(format!(
+                            "cURL import task failed: {e}"
+                        )))
+                    })
+                },
+                move |result| {
+                    Message::HttpRequestViewMsg(
+                        index,
+                        http_request_view::Message::CurlImportResult { curl, result },
+                    )
+                },
+            )
+        }
         other => {
             if let Some(view) = app.request_tabs.get_mut(index) {
                 view.update(other);
             }
             Task::none()
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::config::TlsConfig;
+
+    #[test]
+    fn default_config_reuses_the_shared_client() {
+        assert!(!needs_custom_client(&RequestConfig::default()));
+
+        let no_tls_verify = RequestConfig {
+            tls: TlsConfig {
+                verify_ssl: false,
+                ..TlsConfig::default()
+            },
+            ..RequestConfig::default()
+        };
+        assert!(needs_custom_client(&no_tls_verify));
+
+        let no_cookie_store = RequestConfig {
+            cookie_store: false,
+            ..RequestConfig::default()
+        };
+        assert!(needs_custom_client(&no_cookie_store));
+    }
+
+    #[test]
+    fn client_cache_evicts_the_least_recently_used_entry() {
+        let mut cache = HashMap::new();
+        let fallback = Arc::new(reqwest::Client::new());
+        let mut last_key = String::new();
+
+        // `timeout` is part of the cache key, so each config misses.
+        for i in 0..25u64 {
+            let config = RequestConfig {
+                timeout: std::time::Duration::from_millis(i + 1),
+                ..RequestConfig::default()
+            };
+            last_key = build_client_cache_key(&config);
+            let client = client_for_request(&config, &mut cache, &fallback);
+            assert!(Arc::ptr_eq(&client, &cache.get(&last_key).unwrap().0));
+        }
+
+        // The cap holds, and it is the oldest entries that went.
+        assert_eq!(cache.len(), 20);
+
+        let oldest = RequestConfig {
+            timeout: std::time::Duration::from_millis(1),
+            ..RequestConfig::default()
+        };
+        assert!(!cache.contains_key(&build_client_cache_key(&oldest)));
+        assert!(cache.contains_key(&last_key));
     }
 }

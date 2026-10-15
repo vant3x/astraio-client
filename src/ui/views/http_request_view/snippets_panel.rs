@@ -1,7 +1,8 @@
 use super::{HttpRequestView, Message};
 use crate::http_client::snippets::SnippetFormat;
+use crate::ui::theme::ThemeColors;
 use iced::widget::{button, column, container, pick_list, row, rule, scrollable, text, text_input};
-use iced::{Element, Length, Theme};
+use iced::{Color, Element, Length, Theme};
 use iced_fonts::lucide;
 
 impl HttpRequestView {
@@ -35,11 +36,67 @@ impl HttpRequestView {
                 .padding(8)
                 .width(Length::Fill);
 
-            let import_button =
-                button(row![lucide::download().size(12), text(" Import")].spacing(4))
-                    .on_press(Message::ImportCurlSubmit);
+            let file_refs = crate::import::curl::file_refs(&self.import_curl_input);
 
-            column![text("Import from cURL").size(14), curl_input, import_button,]
+            let import_area: Element<'_, Message, Theme, iced::Renderer> = if file_refs.is_empty() {
+                button(row![lucide::download().size(12), text(" Import")].spacing(4))
+                    .on_press(Message::ImportCurlSubmit)
+                    .into()
+            } else {
+                let mut files = column![].spacing(2);
+                for path in &file_refs {
+                    files = files.push(
+                        text(format!("  {path}"))
+                            .size(11)
+                            .color(ThemeColors::TEXT_SECONDARY),
+                    );
+                }
+
+                let warning = container(
+                    column![
+                        row![lucide::triangle_alert().size(13), text("Read local files?")]
+                            .spacing(6)
+                            .align_y(iced::Alignment::Center),
+                        text(
+                            "This cURL command loads the content of local files into \
+                             the request body. Nothing is read until you confirm."
+                        )
+                        .size(11)
+                        .color(ThemeColors::TEXT_SECONDARY),
+                        files,
+                    ]
+                    .spacing(6),
+                )
+                .padding(10)
+                .style(|_theme: &Theme| iced::widget::container::Style {
+                    background: Some(iced::Background::Color(Color::from_rgb(0.20, 0.16, 0.06))),
+                    border: iced::Border {
+                        color: ThemeColors::WARNING_DIM,
+                        width: 1.0,
+                        radius: 4.0.into(),
+                    },
+                    ..iced::widget::container::Style::default()
+                });
+
+                let confirm = button(
+                    row![lucide::file_input().size(12), text(" Read files & import")].spacing(4),
+                )
+                .on_press(Message::ImportCurlConfirmFiles);
+
+                let cancel = button(text("Cancel").size(12))
+                    .on_press(Message::ImportCurlChanged(String::new()));
+
+                column![
+                    warning,
+                    row![confirm, cancel]
+                        .spacing(8)
+                        .align_y(iced::Alignment::Center)
+                ]
+                .spacing(8)
+                .into()
+            };
+
+            column![text("Import from cURL").size(14), curl_input, import_area,]
                 .spacing(8)
                 .padding(10)
                 .into()

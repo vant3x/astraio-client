@@ -305,9 +305,12 @@ fn handle_disconnected(app: &mut AstraioApp, reason: String) -> Task<Message> {
             "subprotocol": app.websocket_view.subprotocol,
             "config": app.websocket_view.config,
         }))
-        .ok();
+        .ok()
+        .map(|d| crate::persistence::redact::redact_json(&d));
 
-        let response_data = serde_json::to_string(&messages).ok();
+        let response_data = serde_json::to_string(&messages)
+            .ok()
+            .map(|d| crate::persistence::redact::redact_json(&d));
 
         let connected = u16::from(app.websocket_view.status.is_connected());
 

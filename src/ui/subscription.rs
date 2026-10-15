@@ -1,6 +1,8 @@
 use crate::ui::app::AstraioApp;
 use crate::ui::message::Message;
-use crate::ui::recipes::{AiStreamRecipe, DevicePollRecipe, HttpStreamRecipe, MenuEventRecipe, WsRecipe};
+use crate::ui::recipes::{
+    AiStreamRecipe, DevicePollRecipe, HttpStreamRecipe, MenuEventRecipe, WsRecipe,
+};
 use iced::Subscription;
 use iced_futures::subscription::from_recipe;
 
@@ -98,10 +100,9 @@ impl AstraioApp {
             .http_stream
             .receivers
             .iter()
-            .map(|(tab_index, (stream_id, receiver))| {
+            .map(|(_tab_index, (stream_id, receiver))| {
                 from_recipe(HttpStreamRecipe {
                     receiver: receiver.clone(),
-                    tab_index: *tab_index,
                     stream_id: *stream_id,
                 })
             })

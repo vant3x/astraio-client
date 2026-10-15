@@ -137,11 +137,10 @@ impl AiProviderAdapter for AnthropicProvider {
             });
         }
 
-        let resp: MessagesResponse =
-            serde_json::from_str(&text).map_err(|e| AiProviderError {
-                message: format!("Failed to parse response: {e}"),
-                code: None,
-            })?;
+        let resp: MessagesResponse = serde_json::from_str(&text).map_err(|e| AiProviderError {
+            message: format!("Failed to parse response: {e}"),
+            code: None,
+        })?;
 
         let content = resp
             .content
@@ -151,14 +150,17 @@ impl AiProviderAdapter for AnthropicProvider {
             .collect::<Vec<_>>()
             .join("");
 
-        let usage = resp.usage.map(|u| AiUsage {
-            prompt_tokens: u.input_tokens.unwrap_or(0),
-            completion_tokens: u.output_tokens.unwrap_or(0),
-            total_tokens: u
-                .input_tokens
-                .unwrap_or(0)
-                .saturating_add(u.output_tokens.unwrap_or(0)),
-        }).unwrap_or_default();
+        let usage = resp
+            .usage
+            .map(|u| AiUsage {
+                prompt_tokens: u.input_tokens.unwrap_or(0),
+                completion_tokens: u.output_tokens.unwrap_or(0),
+                total_tokens: u
+                    .input_tokens
+                    .unwrap_or(0)
+                    .saturating_add(u.output_tokens.unwrap_or(0)),
+            })
+            .unwrap_or_default();
 
         Ok(AiChatResponse {
             content,
@@ -283,9 +285,7 @@ impl AiProviderAdapter for AnthropicProvider {
     }
 }
 
-fn split_system_prompt(
-    request: &AiChatRequest,
-) -> (Option<String>, Vec<AnthropicMessage>) {
+fn split_system_prompt(request: &AiChatRequest) -> (Option<String>, Vec<AnthropicMessage>) {
     let mut system = None;
     let mut messages = Vec::new();
 

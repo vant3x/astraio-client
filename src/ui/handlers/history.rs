@@ -15,6 +15,10 @@ pub fn handle_message(app: &mut AstraioApp, msg: history_view::Message) -> Task<
             if let Ok(Some(entry)) =
                 crate::services::history_service::get_by_id(&app.db_conn, entry_id)
             {
+                let had_redacted_credentials = entry
+                    .request_data
+                    .as_deref()
+                    .is_some_and(|d| d.contains(crate::persistence::redact::REDACTED));
                 if let Some(new_view) =
                     crate::services::request_restoration::build_view_from_history(&entry)
                 {
@@ -35,6 +39,12 @@ pub fn handle_message(app: &mut AstraioApp, msg: history_view::Message) -> Task<
                         app.request_tabs.push(new_view);
                         app.active_request_tab_index = app.request_tabs.len() - 1;
                     }
+                }
+                if had_redacted_credentials {
+                    app.toast_manager.warning(
+                        "Credentials in this history entry were redacted. \
+                         Re-enter auth before sending.",
+                    );
                 }
             }
             app.history_view.update(msg);

@@ -320,11 +320,21 @@ impl AiChatView {
         let context_toggle = button(
             row![
                 if self.auto_context {
-                    lucide::check().size(12)
+                    lucide::check().size(12).color(ThemeColors::SUCCESS)
                 } else {
-                    lucide::square().size(12)
+                    lucide::square().size(12).color(ThemeColors::TEXT_MUTED)
                 },
-                text("Context").size(11),
+                text(if self.auto_context {
+                    "Context on"
+                } else {
+                    "Context off"
+                })
+                .size(11)
+                .color(if self.auto_context {
+                    ThemeColors::TEXT_PRIMARY
+                } else {
+                    ThemeColors::TEXT_MUTED
+                }),
             ]
             .spacing(4),
         )

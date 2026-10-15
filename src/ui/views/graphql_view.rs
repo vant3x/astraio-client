@@ -1494,8 +1494,7 @@ impl GraphQLView {
                 let item = if is_selected {
                     button(type_col).on_press(Message::SchemaTypeSelected(String::new()))
                 } else {
-                    button(type_col)
-                        .on_press(Message::SchemaTypeSelected(schema_type.name.clone()))
+                    button(type_col).on_press(Message::SchemaTypeSelected(schema_type.name.clone()))
                 };
 
                 types_list = types_list.push(item.padding(4));

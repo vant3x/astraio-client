@@ -260,14 +260,10 @@ fn execute_user_code(ctx: &rquickjs::Ctx<'_>, js_code: &str) -> Result<(), AppEr
     let globals = ctx.globals();
 
     // Sandbox: remove require (prevents loading std/os modules for file I/O, process spawn)
-    globals
-        .remove("require")
-        .ok();
+    globals.remove("require").ok();
 
     // Sandbox: remove print (console output not needed in collection scripts)
-    globals
-        .remove("print")
-        .ok();
+    globals.remove("print").ok();
 
     // Sandbox: remove alert/prompt/confirm (no UI in headless scripts)
     globals.remove("alert").ok();

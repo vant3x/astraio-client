@@ -1,7 +1,7 @@
 use crate::ui::app::AstraioApp;
 use crate::ui::message::{Message, Protocol, View};
-use crate::ui::views::http_request_view;
 use crate::ui::views::graphql_view;
+use crate::ui::views::http_request_view;
 use iced::Task;
 
 impl AstraioApp {
@@ -11,8 +11,21 @@ impl AstraioApp {
             Message::HttpRequestViewMsg(index, msg) => {
                 super::handlers::http_request::handle_http_request_msg(self, index, msg)
             }
-            Message::HttpStreamChunk(tab_index, event) => {
+            Message::HttpStreamChunk { stream_id, event } => {
                 use crate::http_client::response::HttpStreamEvent;
+                // Resolve the owning tab from the stream id: a subscription
+                // created before a tab was closed still carries the index it
+                // captured, which no longer matches `request_tabs`.
+                let tab_index = self
+                    .http_stream
+                    .receivers
+                    .iter()
+                    .find(|(_, (id, _))| *id == stream_id)
+                    .map(|(index, _)| *index);
+                let Some(tab_index) = tab_index else {
+                    // Receiver already dropped (tab closed / request cancelled).
+                    return Task::none();
+                };
                 if let Some(view) = self.request_tabs.get_mut(tab_index) {
                     view.update(http_request_view::Message::StreamEvent(
                         tab_index,
@@ -47,9 +60,9 @@ impl AstraioApp {
                 Task::none()
             }
             Message::CloseRequestTab(index) => {
-                if self.request_tabs.len() > 1 {
+                if index < self.request_tabs.len() && self.request_tabs.len() > 1 {
                     self.request_tabs.remove(index);
-                    self.http_stream.receivers.remove(&index);
+                    self.http_stream.remove_tab(index);
                     if self.active_request_tab_index >= self.request_tabs.len() {
                         self.active_request_tab_index = self.request_tabs.len() - 1;
                     }
@@ -59,9 +72,11 @@ impl AstraioApp {
             }
             Message::CloseActiveRequestTab => {
                 if self.request_tabs.len() > 1 {
-                    let index = self.active_request_tab_index;
+                    let index = self
+                        .active_request_tab_index
+                        .min(self.request_tabs.len() - 1);
                     self.request_tabs.remove(index);
-                    self.http_stream.receivers.remove(&index);
+                    self.http_stream.remove_tab(index);
                     if self.active_request_tab_index >= self.request_tabs.len() {
                         self.active_request_tab_index = self.request_tabs.len() - 1;
                     }
@@ -71,8 +86,13 @@ impl AstraioApp {
             }
             Message::NoOp => Task::none(),
             Message::SelectRequestTab(index) => {
-                self.active_request_tab_index = index;
-                self.sync_cookie_data_to_tabs();
+                // Cmd+1..5 and the tab bar can both deliver a stale index after
+                // a tab was closed: ignore anything out of range instead of
+                // pointing the app at a tab that no longer exists.
+                if index < self.request_tabs.len() {
+                    self.active_request_tab_index = index;
+                    self.sync_cookie_data_to_tabs();
+                }
                 Task::none()
             }
             Message::PrevRequestTab => {
@@ -292,6 +312,11 @@ impl AstraioApp {
             Message::OAuth2AutoPollToggle(index, enabled) => {
                 super::handlers::oauth2::handle_auto_poll_toggle(self, index, enabled)
             }
+            Message::SaveActiveScripts => super::handlers::http_request::handle_http_request_msg(
+                self,
+                self.active_request_tab_index,
+                http_request_view::Message::SaveScripts,
+            ),
             Message::ToggleResponseSearch => {
                 if let Some(view) = self.request_tabs.get_mut(self.active_request_tab_index) {
                     view.update(http_request_view::Message::ToggleResponseSearch);
@@ -480,12 +505,12 @@ impl AstraioApp {
             }
             Message::ImportCookies => Task::perform(
                 async {
-                    rfd::AsyncFileDialog::new()
+                    let path = rfd::AsyncFileDialog::new()
                         .add_filter("Cookie files", &["txt", "json", "cookie", "cookies"])
                         .pick_file()
                         .await
-                        .map(|f| f.path().to_path_buf())
-                        .and_then(|p| std::fs::read_to_string(p).ok())
+                        .map(|f| f.path().to_path_buf())?;
+                    tokio::fs::read_to_string(path).await.ok()
                 },
                 Message::ImportCookiesData,
             ),
@@ -534,15 +559,12 @@ impl AstraioApp {
                 };
                 Task::perform(
                     async move {
-                        rfd::AsyncFileDialog::new()
+                        let file = rfd::AsyncFileDialog::new()
                             .add_filter("Cookie files", &["txt"])
                             .set_file_name("cookies.txt")
                             .save_file()
-                            .await
-                            .and_then(|f| {
-                                std::fs::write(f.path(), &content).ok()?;
-                                Some(())
-                            })
+                            .await?;
+                        tokio::fs::write(file.path(), &content).await.ok()
                     },
                     |result| {
                         Message::ExportCookiesComplete(result.map(|()| "Exported".to_string()))
@@ -656,15 +678,15 @@ impl AstraioApp {
                         CookieManagerAction::ImportCookies => {
                             return Task::perform(
                                 async {
-                                    rfd::AsyncFileDialog::new()
+                                    let path = rfd::AsyncFileDialog::new()
                                         .add_filter(
                                             "Cookie files",
                                             &["txt", "json", "cookie", "cookies"],
                                         )
                                         .pick_file()
                                         .await
-                                        .map(|f| f.path().to_path_buf())
-                                        .and_then(|p| std::fs::read_to_string(p).ok())
+                                        .map(|f| f.path().to_path_buf())?;
+                                    tokio::fs::read_to_string(path).await.ok()
                                 },
                                 Message::ImportCookiesData,
                             );
@@ -681,15 +703,12 @@ impl AstraioApp {
                             };
                             return Task::perform(
                                 async move {
-                                    rfd::AsyncFileDialog::new()
+                                    let file = rfd::AsyncFileDialog::new()
                                         .add_filter("Cookie files", &["txt"])
                                         .set_file_name("cookies.txt")
                                         .save_file()
-                                        .await
-                                        .and_then(|f| {
-                                            std::fs::write(f.path(), &content).ok()?;
-                                            Some(())
-                                        })
+                                        .await?;
+                                    tokio::fs::write(file.path(), &content).await.ok()
                                 },
                                 |result| {
                                     Message::ExportCookiesComplete(

@@ -1,3 +1,4 @@
+use super::http_request::{client_for_request, needs_custom_client};
 use crate::ui::app::AstraioApp;
 use crate::ui::message::Message;
 use crate::ui::views::graphql_view;
@@ -40,45 +41,12 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
                         );
                     }
 
-                    let needs_custom_client = http_request.config.proxy_url.is_some()
-                        || http_request.config.proxy.is_some()
-                        || !http_request.config.tls.verify_ssl
-                        || http_request.config.tls.ca_cert_path.is_some()
-                        || http_request.config.tls.client_cert_path.is_some()
-                        || !http_request.config.cookie_store;
-
-                    let http_client = if needs_custom_client {
-                        let cache_key =
-                            super::http_request::build_client_cache_key(&http_request.config);
-                        if let Some((cached, last_used)) = app.custom_clients.get_mut(&cache_key) {
-                            *last_used = std::time::Instant::now();
-                            std::sync::Arc::clone(cached)
-                        } else {
-                            if app.custom_clients.len() >= 20 {
-                                if let Some(oldest_key) = app
-                                    .custom_clients
-                                    .iter()
-                                    .min_by_key(|(_, (_, t))| *t)
-                                    .map(|(k, _)| k.clone())
-                                {
-                                    app.custom_clients.remove(&oldest_key);
-                                }
-                            }
-                            match crate::http_client::client::build_client(&http_request.config) {
-                                Ok(c) => {
-                                    let c = std::sync::Arc::new(c);
-                                    app.custom_clients.insert(
-                                        cache_key,
-                                        (std::sync::Arc::clone(&c), std::time::Instant::now()),
-                                    );
-                                    c
-                                }
-                                Err(e) => {
-                                    log::error!("Failed to build custom client: {e}");
-                                    std::sync::Arc::clone(&app.http_client)
-                                }
-                            }
-                        }
+                    let http_client = if needs_custom_client(&http_request.config) {
+                        client_for_request(
+                            &http_request.config,
+                            &mut app.custom_clients,
+                            &app.http_client,
+                        )
                     } else {
                         std::sync::Arc::clone(&app.http_client)
                     };
@@ -141,34 +109,12 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
             }
             let http_request = temp_view.build_introspection_request();
 
-            let needs_custom_client = http_request.config.proxy_url.is_some()
-                || http_request.config.proxy.is_some()
-                || !http_request.config.tls.verify_ssl
-                || http_request.config.tls.ca_cert_path.is_some()
-                || http_request.config.tls.client_cert_path.is_some()
-                || !http_request.config.cookie_store;
-
-            let http_client = if needs_custom_client {
-                let cache_key = super::http_request::build_client_cache_key(&http_request.config);
-                if let Some((cached, last_used)) = app.custom_clients.get_mut(&cache_key) {
-                    *last_used = std::time::Instant::now();
-                    std::sync::Arc::clone(cached)
-                } else {
-                    match crate::http_client::client::build_client(&http_request.config) {
-                        Ok(c) => {
-                            let c = std::sync::Arc::new(c);
-                            app.custom_clients.insert(
-                                cache_key,
-                                (std::sync::Arc::clone(&c), std::time::Instant::now()),
-                            );
-                            c
-                        }
-                        Err(e) => {
-                            log::error!("Failed to build custom client: {e}");
-                            std::sync::Arc::clone(&app.http_client)
-                        }
-                    }
-                }
+            let http_client = if needs_custom_client(&http_request.config) {
+                client_for_request(
+                    &http_request.config,
+                    &mut app.custom_clients,
+                    &app.http_client,
+                )
             } else {
                 std::sync::Arc::clone(&app.http_client)
             };
@@ -219,7 +165,8 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
             let response_data = view
                 .last_response
                 .as_ref()
-                .and_then(|r| serde_json::to_string(r).ok());
+                .and_then(|r| serde_json::to_string(r).ok())
+                .map(|d| crate::persistence::redact::redact_json(&d));
 
             let result = crate::services::history_service::save_raw(
                 &app.db_conn,

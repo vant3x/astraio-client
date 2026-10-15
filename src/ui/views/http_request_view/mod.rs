@@ -182,6 +182,18 @@ pub enum Message {
     ImportCurlToggle,
     ImportCurlChanged(String),
     ImportCurlSubmit,
+    /// Explicit user confirmation to read the local files referenced with `@path`.
+    ///
+    /// The read itself runs off the UI thread in `handle_http_request_msg`, so
+    /// this variant never reaches `HttpRequestView::update`.
+    ImportCurlConfirmFiles,
+    /// Result of the off-thread `@path` read started by
+    /// [`ImportCurlConfirmFiles`]. `curl` echoes the command that was read, so
+    /// a panel the user edited or closed in the meantime can be detected.
+    CurlImportResult {
+        curl: String,
+        result: Result<crate::import::curl::CurlParseResult, crate::error::AppError>,
+    },
     ResetSettings,
     ToggleWordWrap,
     OAuth2StartAuth,
@@ -591,54 +603,74 @@ impl HttpRequestView {
         trimmed.is_empty() || trimmed == "\n"
     }
 
+    /// Applies a parsed cURL command to this tab.
+    ///
+    /// `result` must come from a parse where local file reads were already
+    /// confirmed by the user (see `crate::import::curl`).
+    fn apply_curl_result(&mut self, result: crate::import::curl::CurlParseResult) {
+        self.url_input = result.url;
+        self.method = result.method;
+        if let Some(body) = result.body {
+            self.body_input = text_editor::Content::with_text(&body);
+        }
+
+        self.headers_editor.entries.clear();
+        for (key, value) in result.headers {
+            self.headers_editor.entries.push(
+                crate::ui::components::key_value_editor::KeyValueEntry {
+                    id: self.headers_editor.entries.len(),
+                    key,
+                    value,
+                    secret: false,
+                },
+            );
+        }
+
+        if let (Some(user), Some(pass)) = (result.auth_user, result.auth_pass) {
+            self.auth = Auth::Basic { user, pass };
+        }
+        if result.insecure {
+            self.request_config.tls.verify_ssl = false;
+        }
+        if !result.form_fields.is_empty() {
+            self.body_type = BodyType::Multipart;
+            self.multipart_entries.clear();
+            for (i, (name, value)) in result.form_fields.into_iter().enumerate() {
+                let is_file = value.starts_with('@');
+                let file_value = if is_file {
+                    value[1..].to_string()
+                } else {
+                    value
+                };
+                self.multipart_entries.push(MultipartEntry {
+                    id: i,
+                    name,
+                    value: file_value,
+                    is_file,
+                });
+            }
+            self.multipart_next_id = self.multipart_entries.len();
+        }
+
+        self.show_import_curl = false;
+        self.import_curl_input.clear();
+    }
+
     pub fn update(&mut self, message: Message) {
         match message {
             Message::UrlInputChanged(url) => {
                 if url.trim_start().starts_with("curl ") {
-                    if let Ok(parsed) = crate::import::curl::parse_curl(&url) {
-                        self.url_input = parsed.url;
-                        self.method = parsed.method;
-                        if let Some(body) = parsed.body {
-                            self.body_input = text_editor::Content::with_text(&body);
+                    match crate::import::curl::parse_curl(&url) {
+                        // The snippet references local files with `@path`.
+                        // Don't touch the request yet: move the command into the
+                        // import panel and let the user confirm the file reads.
+                        Ok(parsed) if !parsed.file_refs.is_empty() => {
+                            self.show_snippets = true;
+                            self.show_import_curl = true;
+                            self.import_curl_input = url;
                         }
-                        self.headers_editor.entries.clear();
-                        for (key, value) in parsed.headers {
-                            self.headers_editor.entries.push(
-                                crate::ui::components::key_value_editor::KeyValueEntry {
-                                    id: self.headers_editor.entries.len(),
-                                    key,
-                                    value,
-                                    secret: false,
-                                },
-                            );
-                        }
-                        if let (Some(user), Some(pass)) = (parsed.auth_user, parsed.auth_pass) {
-                            self.auth = Auth::Basic { user, pass };
-                        }
-                        if parsed.insecure {
-                            self.request_config.tls.verify_ssl = false;
-                        }
-                        if !parsed.form_fields.is_empty() {
-                            self.body_type = BodyType::Multipart;
-                            self.multipart_entries.clear();
-                            for (i, (name, value)) in parsed.form_fields.into_iter().enumerate() {
-                                let is_file = value.starts_with('@');
-                                let file_value = if is_file {
-                                    value[1..].to_string()
-                                } else {
-                                    value
-                                };
-                                self.multipart_entries.push(MultipartEntry {
-                                    id: i,
-                                    name,
-                                    value: file_value,
-                                    is_file,
-                                });
-                            }
-                            self.multipart_next_id = self.multipart_entries.len();
-                        }
-                    } else {
-                        self.url_input = url;
+                        Ok(parsed) => self.apply_curl_result(parsed),
+                        Err(_) => self.url_input = url,
                     }
                 } else {
                     // Parse query params from URL and sync to params editor
@@ -1136,31 +1168,37 @@ impl HttpRequestView {
             Message::ImportCurlSubmit => {
                 let curl_input = self.import_curl_input.clone();
                 match crate::import::curl::parse_curl(&curl_input) {
-                    Ok(result) => {
-                        self.url_input = result.url;
-                        self.method = result.method;
-                        self.headers_editor = KeyValueEditor::new("Add Header".to_string());
-                        for (key, value) in result.headers {
-                            self.headers_editor
-                                .update(crate::ui::components::key_value_editor::Message::AddEntry);
-                            let entry_id = self.headers_editor.entries.last().map_or(0, |e| e.id);
-                            self.headers_editor.update(
-                                crate::ui::components::key_value_editor::Message::EntryKeyChanged(
-                                    entry_id, key,
-                                ),
-                            );
-                            self.headers_editor.update(
-                                crate::ui::components::key_value_editor::Message::EntryValueChanged(
-                                    entry_id, value,
-                                ),
-                            );
-                        }
-                        if let Some(body) = result.body {
-                            self.body_input = text_editor::Content::with_text(&body);
-                        }
-                        self.show_import_curl = false;
-                        self.import_curl_input.clear();
+                    // Refuse to silently pull local files into the request:
+                    // the panel shows an explicit confirmation instead.
+                    Ok(result) if !result.file_refs.is_empty() => {
+                        log::info!(
+                            "cURL import blocked: references {} local file(s)",
+                            result.file_refs.len()
+                        );
                     }
+                    Ok(result) => self.apply_curl_result(result),
+                    Err(e) => {
+                        log::error!("Failed to parse cURL: {e}");
+                    }
+                }
+            }
+            Message::ImportCurlConfirmFiles => {
+                // The `@path` read runs off the UI thread in
+                // `handle_http_request_msg`, which turns the result into a
+                // `CurlImportResult`. Reaching this arm means some other call
+                // site dispatched it directly, so do nothing rather than
+                // block the UI here.
+                log::debug!("ImportCurlConfirmFiles bypassed the request handler");
+            }
+            Message::CurlImportResult { curl, result } => {
+                // The panel can be edited or closed while the read runs
+                // off-thread: only apply if it still holds that command.
+                if self.import_curl_input != curl {
+                    log::debug!("Discarding cURL import result for a changed panel");
+                    return;
+                }
+                match result {
+                    Ok(parsed) => self.apply_curl_result(parsed),
                     Err(e) => {
                         log::error!("Failed to parse cURL: {e}");
                     }

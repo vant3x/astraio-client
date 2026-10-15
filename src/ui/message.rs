@@ -1,15 +1,15 @@
-use crate::ui::views::http_request_view;
-use crate::ui::views::environment_manager;
-use crate::ui::views::history_view;
-use crate::ui::views::collection_view;
-use crate::ui::views::websocket_view;
-use crate::ui::views::graphql_view;
-use crate::ui::views::mock_server_view;
-use crate::ui::views::cookie_manager;
+use crate::protocols::websocket::WsSender;
 use crate::ui::views::ai_chat_view;
 use crate::ui::views::app_settings_view;
 use crate::ui::views::collection_runner;
-use crate::protocols::websocket::WsSender;
+use crate::ui::views::collection_view;
+use crate::ui::views::cookie_manager;
+use crate::ui::views::environment_manager;
+use crate::ui::views::graphql_view;
+use crate::ui::views::history_view;
+use crate::ui::views::http_request_view;
+use crate::ui::views::mock_server_view;
+use crate::ui::views::websocket_view;
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
@@ -62,6 +62,9 @@ pub enum Message {
     PrevRequestTab,
     NextRequestTab,
     SendActiveRequest,
+    /// Saves the scripts of the tab that is currently active (the menu used to
+    /// hardcode tab 0).
+    SaveActiveScripts,
     ToggleResponseSearch,
 
     // Environment messages
@@ -165,7 +168,13 @@ pub enum Message {
     CollectionRunnerMsg(collection_runner::Message),
 
     // HTTP streaming
-    HttpStreamChunk(usize, crate::http_client::response::HttpStreamEvent),
+    /// A streaming response chunk. Carries the **stream id**, not the tab
+    /// index: tab indices shift when a tab is closed, while a subscription
+    /// created earlier still emits the index it captured.
+    HttpStreamChunk {
+        stream_id: u64,
+        event: crate::http_client::response::HttpStreamEvent,
+    },
 
     // Protocol/theme
     SelectProtocol(Protocol),

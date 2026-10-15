@@ -105,6 +105,13 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
         ai_chat_view::Message::ApplyToRequest(content) => handle_apply_to_request(app, &content),
         ai_chat_view::Message::AutoContextToggled(enabled) => {
             app.ai_view.auto_context = enabled;
+            if enabled {
+                app.toast_manager
+                    .success("AI context enabled: request and environment (non-secret) shared");
+            } else {
+                app.toast_manager
+                    .info("AI context disabled: nothing from this workspace is shared");
+            }
             Task::none()
         }
         ai_chat_view::Message::SystemPromptChanged(prompt) => {
@@ -145,7 +152,17 @@ fn handle_send(app: &mut AstraioApp) -> Task<Message> {
 
     let context = build_context(app);
     let history = build_history(app);
-    let messages = context.build_messages(&input, &history);
+    let messages = match context {
+        Some(context) => context.build_messages(&input, &history),
+        None => {
+            let mut messages: Vec<AiChatMessage> = history;
+            messages.push(AiChatMessage {
+                role: AiRole::User,
+                content: input.clone(),
+            });
+            messages
+        }
+    };
 
     let request = AiChatRequest {
         model: config.model.clone(),
@@ -184,10 +201,13 @@ fn handle_quick_action(app: &mut AstraioApp, action: ai_chat_view::QuickAction) 
     let prompt = match &action {
         ai_chat_view::QuickAction::GenerateRequest => {
             let prefix = action.prompt_prefix();
-            let context_hint = if let Some(req) = app.request_tabs.get(app.active_request_tab_index)
-            {
-                if !req.url_input.is_empty() {
-                    format!(" for URL: {}", req.url_input)
+            let context_hint = if app.ai_view.auto_context {
+                if let Some(req) = app.request_tabs.get(app.active_request_tab_index) {
+                    if !req.url_input.is_empty() {
+                        format!(" for URL: {}", req.url_input)
+                    } else {
+                        String::new()
+                    }
                 } else {
                     String::new()
                 }
@@ -198,7 +218,11 @@ fn handle_quick_action(app: &mut AstraioApp, action: ai_chat_view::QuickAction) 
         }
         ai_chat_view::QuickAction::ExplainResponse => {
             let prefix = action.prompt_prefix();
-            format!("{prefix}Check the current response tab for details.")
+            if app.ai_view.auto_context {
+                format!("{prefix}Check the current response tab for details.")
+            } else {
+                format!("{prefix}I will paste the response below.")
+            }
         }
         ai_chat_view::QuickAction::GenerateScript => {
             let prefix = action.prompt_prefix();
@@ -324,13 +348,18 @@ fn parse_http_request_from_ai(content: &str) -> Option<ParsedRequest> {
     Some((method, url, headers_opt, body_opt))
 }
 
-fn build_context(app: &AstraioApp) -> crate::ai::context::AiContextBuilder<'static> {
-    // Build an owned HttpRequest from the active tab to avoid lifetime issues
+/// Builds the AI context for the next prompt.
+///
+/// Returns `None` when the user has auto-context disabled: nothing from the
+/// current request or environment is sent to the provider in that case.
+fn build_context(app: &AstraioApp) -> Option<crate::ai::context::AiContextBuilder<'static>> {
+    if !app.ai_view.auto_context {
+        return None;
+    }
+
     let mut builder = crate::ai::context::AiContextBuilder::new();
 
     if let Some(tab) = app.request_tabs.get(app.active_request_tab_index) {
-        // Store the built context info as owned strings in the system prompt
-        // by capturing relevant info before building
         let method: crate::http_client::request::HttpMethod = tab
             .method
             .parse()
@@ -339,15 +368,23 @@ fn build_context(app: &AstraioApp) -> crate::ai::context::AiContextBuilder<'stat
     }
 
     if let Some(env) = &app.active_environment {
+        // Never hand secret values to a third-party model: skip every key the
+        // user flagged as secret in the environment manager.
+        let secrets: std::collections::HashSet<&str> =
+            env.secret_keys.iter().map(String::as_str).collect();
         let vars: Vec<(String, String)> = env
             .variables
             .iter()
+            .filter(|(k, _)| !secrets.contains(k.as_str()))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        builder = builder.with_environment_owned(env.name.clone(), vars);
+
+        if !vars.is_empty() {
+            builder = builder.with_environment_owned(env.name.clone(), vars);
+        }
     }
 
-    builder
+    Some(builder)
 }
 
 fn build_history(app: &AstraioApp) -> Vec<AiChatMessage> {

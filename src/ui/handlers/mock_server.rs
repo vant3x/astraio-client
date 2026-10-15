@@ -94,7 +94,8 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
             if let Some(handle) = app.mock.handles.remove(&id) {
                 crate::protocols::mock_server::stop_mock_server(handle);
             }
-            app.mock.view
+            app.mock
+                .view
                 .statuses
                 .insert(id, crate::protocols::mock_server::MockServerStatus::Stopped);
             app.toast_manager.info("Mock server stopped");
@@ -116,12 +117,7 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
         }
         mock_server_view::Message::EditEndpoint(endpoint_id) => {
             let server_id = app.mock.view.selected_server_id.unwrap_or(0);
-            if let Some(server) = app
-                .mock.view
-                .servers
-                .iter()
-                .find(|s| s.id == server_id)
-            {
+            if let Some(server) = app.mock.view.servers.iter().find(|s| s.id == server_id) {
                 if let Some(ep) = server.endpoints.iter().find(|e| e.id == endpoint_id) {
                     let body_text = ep.body.clone().unwrap_or_default();
                     let headers_entries = ep
@@ -137,24 +133,23 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
                             },
                         )
                         .collect();
-                    app.mock.view.endpoint_edit =
-                        Some(mock_server_view::EndpointEditState {
-                            mock_server_id: server_id,
-                            endpoint_id: Some(ep.id),
-                            method: ep.method.clone(),
-                            path: ep.path.clone(),
-                            status: ep.status.to_string(),
-                            body: iced::widget::text_editor::Content::with_text(&body_text),
-                            delay_ms: ep.delay_ms.to_string(),
-                            headers: {
-                                let mut editor =
-                                    crate::ui::components::key_value_editor::KeyValueEditor::new(
-                                        "Add Header".to_string(),
-                                    );
-                                editor.entries = headers_entries;
-                                editor
-                            },
-                        });
+                    app.mock.view.endpoint_edit = Some(mock_server_view::EndpointEditState {
+                        mock_server_id: server_id,
+                        endpoint_id: Some(ep.id),
+                        method: ep.method.clone(),
+                        path: ep.path.clone(),
+                        status: ep.status.to_string(),
+                        body: iced::widget::text_editor::Content::with_text(&body_text),
+                        delay_ms: ep.delay_ms.to_string(),
+                        headers: {
+                            let mut editor =
+                                crate::ui::components::key_value_editor::KeyValueEditor::new(
+                                    "Add Header".to_string(),
+                                );
+                            editor.entries = headers_entries;
+                            editor
+                        },
+                    });
                 }
             }
         }
@@ -316,7 +311,11 @@ fn handle_ai_mock_generate(app: &mut AstraioApp, description: &str) -> Task<Mess
 
     if app
         .secret_store
-        .get_secret("ai", &format!("{}_{}", config.provider, config.name), "api_key")
+        .get_secret(
+            "ai",
+            &format!("{}_{}", config.provider, config.name),
+            "api_key",
+        )
         .ok()
         .flatten()
         .is_none()

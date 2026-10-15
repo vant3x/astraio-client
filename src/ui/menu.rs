@@ -223,10 +223,7 @@ pub fn handle_menu_event(event: &MenuEvent) -> Option<super::message::Message> {
     if event.id == i.new_tab {
         Some(Message::AddRequestTab)
     } else if event.id == i.save {
-        Some(Message::HttpRequestViewMsg(
-            0,
-            super::views::http_request_view::Message::SaveScripts,
-        ))
+        Some(Message::SaveActiveScripts)
     } else if event.id == i.find {
         Some(Message::ToggleResponseSearch)
     } else if event.id == i.toggle_sidebar {

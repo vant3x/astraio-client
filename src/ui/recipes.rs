@@ -31,11 +31,8 @@ impl Recipe for AiStreamRecipe {
             let mut receiver = guard.take()?;
             drop(guard);
 
-            let result = tokio::time::timeout(
-                std::time::Duration::from_secs(300),
-                receiver.recv(),
-            )
-            .await;
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(300), receiver.recv()).await;
 
             {
                 let mut guard = arc.lock().await;
@@ -106,7 +103,6 @@ impl Recipe for WsRecipe {
 pub(crate) struct HttpStreamRecipe {
     pub receiver:
         Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::http_client::response::HttpStreamEvent>>>>,
-    pub tab_index: usize,
     pub stream_id: u64,
 }
 
@@ -121,7 +117,10 @@ impl Recipe for HttpStreamRecipe {
 
     fn stream(self: Box<Self>, _input: EventStream) -> BoxStream<'static, Message> {
         let receiver_arc = self.receiver;
-        let tab_index = self.tab_index;
+        // Emit the stream id rather than a tab index: iced keeps this recipe
+        // alive across re-renders, so any captured index would go stale as soon
+        // as a tab to its left is closed.
+        let stream_id = self.stream_id;
         futures::stream::unfold(receiver_arc, move |arc| async move {
             let mut receiver = {
                 let mut guard = arc.lock().ok()?;
@@ -131,7 +130,7 @@ impl Recipe for HttpStreamRecipe {
             if let Ok(mut guard) = arc.lock() {
                 *guard = Some(receiver);
             }
-            Some((Message::HttpStreamChunk(tab_index, event), arc))
+            Some((Message::HttpStreamChunk { stream_id, event }, arc))
         })
         .boxed()
     }
@@ -158,36 +157,40 @@ impl Recipe for MenuEventRecipe {
                 tokio::time::Instant::now() + menu_interval,
                 tokio::time::Instant::now() + log_interval,
             ),
-            move |(next_menu_tick, next_log_tick)| async move {
-                let now = tokio::time::Instant::now();
+            move |(mut next_menu_tick, next_log_tick)| async move {
+                // Menu events are polled, not pushed: when a tick produces
+                // nothing we simply go back to sleep instead of waking the
+                // whole app with a `NoOp` every 50ms.
+                loop {
+                    let now = tokio::time::Instant::now();
 
-                let sleep_dur = std::cmp::min(
-                    next_menu_tick.saturating_duration_since(now),
-                    next_log_tick.saturating_duration_since(now),
-                );
-                if !sleep_dur.is_zero() {
-                    tokio::time::sleep(sleep_dur).await;
-                }
-                let now = tokio::time::Instant::now();
+                    let sleep_dur = std::cmp::min(
+                        next_menu_tick.saturating_duration_since(now),
+                        next_log_tick.saturating_duration_since(now),
+                    );
+                    if !sleep_dur.is_zero() {
+                        tokio::time::sleep(sleep_dur).await;
+                    }
+                    let now = tokio::time::Instant::now();
 
-                if now >= next_menu_tick {
-                    if let Some(msg) = muda::MenuEvent::receiver()
-                        .try_recv()
-                        .ok()
-                        .and_then(|event| crate::ui::menu::handle_menu_event(&event))
-                    {
-                        return Some((msg, (now + menu_interval, next_log_tick)));
+                    if now >= next_menu_tick {
+                        next_menu_tick = now + menu_interval;
+                        if let Some(msg) = muda::MenuEvent::receiver()
+                            .try_recv()
+                            .ok()
+                            .and_then(|event| crate::ui::menu::handle_menu_event(&event))
+                        {
+                            return Some((msg, (next_menu_tick, next_log_tick)));
+                        }
+                    }
+
+                    if now >= next_log_tick {
+                        return Some((
+                            Message::PollMockServerLogs,
+                            (next_menu_tick, now + log_interval),
+                        ));
                     }
                 }
-
-                if now >= next_log_tick {
-                    return Some((
-                        Message::PollMockServerLogs,
-                        (next_menu_tick, now + log_interval),
-                    ));
-                }
-
-                Some((Message::NoOp, (now + menu_interval, next_log_tick)))
             },
         )
         .boxed()
