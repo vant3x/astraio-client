@@ -70,6 +70,40 @@ pub fn trim_request_history(conn: &Connection, max_entries: usize) -> Result<()>
     Ok(())
 }
 
+/// One-time scrub of credentials written before history redaction existed.
+///
+/// Idempotent: rows whose payloads no longer change are left alone. Returns the
+/// number of rows rewritten.
+pub fn redact_history_credentials(conn: &mut Connection) -> Result<usize> {
+    let rows: Vec<(i32, Option<String>, Option<String>)> = {
+        let mut stmt =
+            conn.prepare("SELECT id, request_data, response_data FROM request_history")?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+        mapped.collect::<Result<Vec<_>>>()?
+    };
+
+    let mut rewritten = 0usize;
+    let tx = conn.transaction()?;
+    for (id, request_data, response_data) in rows {
+        let new_request = request_data
+            .as_deref()
+            .map(crate::persistence::redact::redact_json);
+        let new_response = response_data
+            .as_deref()
+            .map(crate::persistence::redact::redact_json);
+        if new_request == request_data && new_response == response_data {
+            continue;
+        }
+        tx.execute(
+            "UPDATE request_history SET request_data = ?1, response_data = ?2 WHERE id = ?3",
+            params![new_request, new_response, id],
+        )?;
+        rewritten += 1;
+    }
+    tx.commit()?;
+    Ok(rewritten)
+}
+
 fn map_history_row(row: &rusqlite::Row) -> rusqlite::Result<RequestHistoryEntry> {
     Ok(RequestHistoryEntry {
         id: row.get(0)?,

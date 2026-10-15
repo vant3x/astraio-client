@@ -166,6 +166,7 @@ fn apply_request_to_view(view: &mut HttpRequestView, request: &HttpRequest) {
     view.headers_editor.entries = request
         .headers
         .iter()
+        .filter(|(_, value)| !crate::persistence::redact::is_redacted(value))
         .enumerate()
         .map(|(i, (k, v))| KeyValueEntry {
             id: i,
@@ -199,7 +200,12 @@ fn apply_request_to_view(view: &mut HttpRequestView, request: &HttpRequest) {
     view.request_config = request.config.clone();
 
     if let Some(auth) = &request.auth {
-        view.auth = auth.clone();
+        // Credentials were stripped when the row was written; restoring them
+        // verbatim would send a literal `__redacted__` to the server.
+        let serialized = serde_json::to_string(auth).unwrap_or_default();
+        if !serialized.contains(crate::persistence::redact::REDACTED) {
+            view.auth = auth.clone();
+        }
     }
 
     if !request.multipart_fields.is_empty() {

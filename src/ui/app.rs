@@ -1,14 +1,14 @@
 use crate::cookie::CookieJar;
 use crate::persistence::database::{self, Environment};
+use crate::ui::message::{Message, Protocol, View};
 use crate::ui::state::{AiStreamState, HttpStreamState, MockState, WsState};
 use crate::ui::toast::ToastManager;
 use crate::ui::views::collection_view::CollectionView;
 use crate::ui::views::environment_manager::EnvironmentManagerView;
 use crate::ui::views::history_view::HistoryView;
-use crate::ui::views::websocket_view::WebSocketView;
-use crate::ui::message::{Message, Protocol, View};
 use crate::ui::views::http_request_view::CookieSnapshot;
 use crate::ui::views::http_request_view::HttpRequestView;
+use crate::ui::views::websocket_view::WebSocketView;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -68,7 +68,7 @@ impl Drop for AstraioApp {
 
 impl AstraioApp {
     fn new() -> (Self, iced::Task<Message>) {
-        let (db_conn, environments) = match database::init() {
+        let (mut db_conn, environments) = match database::init() {
             Ok(conn) => {
                 let envs =
                     crate::services::environment_service::get_all(&conn).unwrap_or_else(|e| {
@@ -87,6 +87,34 @@ impl AstraioApp {
                 (conn, Vec::new())
             }
         };
+
+        // Rescue plaintext tokens into the OS keyring *before* the history
+        // scrub below runs: the scrub strips auth from history rows, so any
+        // OAuth2 token still sitting there would otherwise be lost.
+        let secret_store = crate::services::secret_store::SecretStore::new();
+        match crate::services::secret_store::migrate_plaintext_tokens_to_keyring(
+            &secret_store,
+            &db_conn,
+        ) {
+            Ok(0) => {}
+            Ok(n) => log::info!("Migrated {n} plaintext tokens to OS keyring"),
+            Err(e) => log::warn!("Keyring migration skipped: {e}"),
+        }
+
+        // One-time scrub of credentials stored in history by older versions.
+        if crate::persistence::database::get_app_setting(&db_conn, "history_redacted_v1").is_none()
+        {
+            match crate::persistence::database::redact_history_credentials(&mut db_conn) {
+                Ok(0) => {}
+                Ok(n) => log::info!("Redacted credentials from {n} history rows"),
+                Err(e) => log::warn!("History credential scrub skipped: {e}"),
+            }
+            let _ = crate::persistence::database::set_app_setting(
+                &db_conn,
+                "history_redacted_v1",
+                "true",
+            );
+        }
 
         let history =
             crate::services::history_service::get_all(&db_conn, 200).unwrap_or_else(|e| {
@@ -107,16 +135,6 @@ impl AstraioApp {
                 log::warn!("Failed to load mock servers: {e}");
                 Vec::new()
             });
-
-        let secret_store = crate::services::secret_store::SecretStore::new();
-        match crate::services::secret_store::migrate_plaintext_tokens_to_keyring(
-            &secret_store,
-            &db_conn,
-        ) {
-            Ok(0) => {}
-            Ok(n) => log::info!("Migrated {n} plaintext tokens to OS keyring"),
-            Err(e) => log::warn!("Keyring migration skipped: {e}"),
-        }
 
         let dark_mode = crate::persistence::database::get_app_setting(&db_conn, "theme")
             .is_none_or(|v| v != "light");
@@ -163,8 +181,9 @@ impl AstraioApp {
         let mut app_settings_view = crate::ui::views::app_settings_view::AppSettingsView::new();
         app_settings_view.sync_from_config(&global_config, dark_mode);
 
-        let show_ai_button = crate::persistence::database::get_app_setting(&db_conn, "show_ai_button")
-            .is_none_or(|v| v != "false");
+        let show_ai_button =
+            crate::persistence::database::get_app_setting(&db_conn, "show_ai_button")
+                .is_none_or(|v| v != "false");
         app_settings_view.show_ai_button = show_ai_button;
 
         let app = Self {
@@ -295,7 +314,9 @@ impl AstraioApp {
         }
     }
 
-    pub(crate) fn send_ws_message(websocket_view: &mut crate::ui::views::websocket_view::WebSocketView) {
+    pub(crate) fn send_ws_message(
+        websocket_view: &mut crate::ui::views::websocket_view::WebSocketView,
+    ) {
         use crate::protocols::websocket::WsStatus;
         if let Some(sender) = &websocket_view.ws_sender {
             let input = websocket_view.input.clone();

@@ -2,6 +2,7 @@ use crate::error::AppError;
 use crate::http_client::request::HttpRequest;
 use crate::http_client::response::HttpResponse;
 use crate::persistence::database::{self, RequestHistoryEntry};
+use crate::persistence::redact;
 use rusqlite::Connection;
 
 #[allow(dead_code)]
@@ -10,8 +11,8 @@ pub fn save(
     request: &HttpRequest,
     response: &HttpResponse,
 ) -> Result<(), AppError> {
-    let request_data = serde_json::to_string(request)?;
-    let response_data = serde_json::to_string(response)?;
+    let request_data = redact::redact_json(&serde_json::to_string(request)?);
+    let response_data = redact::redact_json(&serde_json::to_string(response)?);
     Ok(database::save_request_history(
         conn,
         &response.method.to_string(),
@@ -23,6 +24,11 @@ pub fn save(
     )?)
 }
 
+/// Writes one history row, redacting credentials from both payloads first.
+///
+/// This is the single choke point for history writes (HTTP, GraphQL,
+/// WebSocket), so a secret can never reach SQLite, the FTS index, the HAR
+/// exporter or the history UI.
 pub fn save_raw(
     conn: &Connection,
     method: &str,
@@ -32,14 +38,16 @@ pub fn save_raw(
     request_data: Option<&str>,
     response_data: Option<&str>,
 ) -> Result<(), AppError> {
+    let request_data = request_data.map(redact::redact_json);
+    let response_data = response_data.map(redact::redact_json);
     Ok(database::save_request_history(
         conn,
         method,
         url,
         status,
         duration_ms,
-        request_data,
-        response_data,
+        request_data.as_deref(),
+        response_data.as_deref(),
     )?)
 }
 
@@ -175,12 +183,48 @@ mod tests {
     #[test]
     fn clear_removes_all() {
         let conn = setup_test_db();
-        let req = make_request("GET", "https://example.com");
-        let resp = make_response("GET", "https://example.com", 200);
+        let req = make_request("GET", "https://api.example.com");
+        let resp = make_response("GET", "https://api.example.com", 200);
         save(&conn, &req, &resp).unwrap();
 
         clear(&conn).unwrap();
         let entries = get_all(&conn, 10).unwrap();
         assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn save_raw_redacts_credentials_and_restore_drops_them() {
+        use crate::data::auth::Auth;
+        let conn = setup_test_db();
+        let mut req = make_request("GET", "https://api.example.com");
+        req.headers
+            .push(("Authorization".to_string(), "Bearer top-secret".to_string()));
+        req.auth = Some(Auth::BearerToken("top-secret".to_string()));
+        let request_data = serde_json::to_string(&req).unwrap();
+
+        save_raw(
+            &conn,
+            "GET",
+            "https://api.example.com",
+            Some(200),
+            Some(1),
+            Some(&request_data),
+            None,
+        )
+        .unwrap();
+
+        let entries = get_all(&conn, 10).unwrap();
+        let stored = entries[0].request_data.as_deref().unwrap();
+        assert!(
+            !stored.contains("top-secret"),
+            "secret must not reach SQLite: {stored}"
+        );
+        assert!(stored.contains(crate::persistence::redact::REDACTED));
+
+        // Restoring must not put the placeholder back into the request editor.
+        let view =
+            crate::services::request_restoration::build_view_from_history(&entries[0]).unwrap();
+        assert!(view.headers_editor.entries.is_empty());
+        assert!(matches!(view.auth, Auth::None));
     }
 }

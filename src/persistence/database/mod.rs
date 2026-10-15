@@ -312,13 +312,42 @@ fn add_column_if_missing(
     Ok(())
 }
 
+/// Restricts a path to owner-only access (Unix). Best-effort: a failure is
+/// logged but does not abort startup, since the data is still usable.
+#[cfg(unix)]
+fn restrict_to_owner(path: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(e) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        log::warn!("Failed to restrict permissions on {}: {e}", path.display());
+    }
+}
+
+#[cfg(not(unix))]
+fn restrict_to_owner(_path: &std::path::Path, _mode: u32) {}
+
 fn get_db_path() -> std::result::Result<PathBuf, AppError> {
     let proj_dirs = ProjectDirs::from("com", "astraio", "client")
         .ok_or_else(|| AppError::Database("Failed to determine project directories".to_string()))?;
     let data_dir = proj_dirs.data_dir();
     std::fs::create_dir_all(data_dir)
         .map_err(|e| AppError::Io(format!("Failed to create data directory: {e}")))?;
+    // Owner-only directory: the DB holds tokens, cookies and environment secrets.
+    restrict_to_owner(data_dir, 0o700);
     Ok(data_dir.join("astraio.db"))
+}
+
+/// Tightens permissions on the DB file and the sidecar files SQLite creates.
+pub(crate) fn restrict_db_file(db_path: &std::path::Path) {
+    restrict_to_owner(db_path, 0o600);
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = db_path.with_file_name(format!(
+            "{}{suffix}",
+            db_path.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        if sidecar.exists() {
+            restrict_to_owner(&sidecar, 0o600);
+        }
+    }
 }
 
 pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
@@ -331,7 +360,12 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
         [],
     )?;
     add_column_if_missing(conn, "environments", "default_endpoint", "TEXT")?;
-    add_column_if_missing(conn, "environments", "secret_keys", "TEXT NOT NULL DEFAULT '[]'")?;
+    add_column_if_missing(
+        conn,
+        "environments",
+        "secret_keys",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS request_history (
             id INTEGER PRIMARY KEY,
@@ -357,8 +391,18 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
         )",
         [],
     )?;
-    add_column_if_missing(conn, "collections", "variables", "TEXT NOT NULL DEFAULT '[]'")?;
-    add_column_if_missing(conn, "collections", "sort_order", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(
+        conn,
+        "collections",
+        "variables",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
+    add_column_if_missing(
+        conn,
+        "collections",
+        "sort_order",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS collection_folders (
             id INTEGER PRIMARY KEY,
@@ -370,7 +414,12 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
         )",
         [],
     )?;
-    add_column_if_missing(conn, "collection_folders", "sort_order", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(
+        conn,
+        "collection_folders",
+        "sort_order",
+        "INTEGER NOT NULL DEFAULT 0",
+    )?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS collection_requests (
             id INTEGER PRIMARY KEY,
@@ -587,10 +636,13 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
 
 pub fn init() -> std::result::Result<Connection, AppError> {
     let db_path = get_db_path()?;
-    let conn = Connection::open(db_path)?;
+    let conn = Connection::open(&db_path)?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
         .map_err(|e| AppError::Database(format!("Failed to set pragmas: {e}")))?;
     init_schema(&conn)?;
+    // The DB holds credentials (cookies, auth, environment secrets): make sure
+    // only the owner can read it, and that SQLite's sidecar files match.
+    restrict_db_file(&db_path);
     // Rebuild FTS index for any existing rows (handles upgrades)
     conn.execute_batch("INSERT INTO request_history_fts(request_history_fts) VALUES('rebuild');")
         .ok();
