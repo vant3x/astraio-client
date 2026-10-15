@@ -336,6 +336,13 @@ fn get_db_path() -> std::result::Result<PathBuf, AppError> {
     Ok(data_dir.join("astraio.db"))
 }
 
+/// Path of the database used by the GUI, in the platform data directory.
+///
+/// The CLI uses this as its default too, so both share one database.
+pub fn default_db_path() -> std::result::Result<PathBuf, AppError> {
+    get_db_path()
+}
+
 /// Tightens permissions on the DB file and the sidecar files SQLite creates.
 pub(crate) fn restrict_db_file(db_path: &std::path::Path) {
     restrict_to_owner(db_path, 0o600);

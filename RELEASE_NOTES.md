@@ -17,6 +17,10 @@
 - **AI provider setup** — Saving a new AI provider failed because the Name field typed into the chat instead. Fixed.
 - **AI providers survive restart** — OpenAI, Gemini, and OpenRouter providers were loaded back as "Custom" (losing the API key) after restarting. All provider types now persist correctly.
 - **AI Mock Data tab** — The description, count, and format inputs did nothing and Generate never worked. The tab now generates mock data with your active provider.
+- **No more crashes on multibyte text** — Session names with accents/emoji and failed body assertions on non-ASCII responses no longer abort the app.
+- **Safer OAuth2** — The `state` parameter is now validated (CSRF protection) and PKCE is on by default for new configs. Token exchange also works with providers that enforce redirect_uri matching.
+- **Credentials out of SQLite** — Bearer tokens, Basic/Digest passwords, and API key values moved to the OS keyring; existing saved requests are migrated automatically on first launch.
+- **CLI works out of the box** — The CLI now opens the same database as the GUI and initializes the schema, so `run`, `collection`, and `list` no longer fail on a fresh install.
 
 ---
 

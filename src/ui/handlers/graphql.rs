@@ -294,7 +294,14 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
             );
 
             match result {
-                Ok(_) => {
+                Ok(saved) => {
+                    if let Err(e) = app.secret_store.store_auth_secrets(
+                        "auth",
+                        &format!("req_{}", saved.id),
+                        &view.auth,
+                    ) {
+                        log::warn!("Failed to store auth secrets for GraphQL request: {e}");
+                    }
                     app.graphql_view
                         .update(graphql_view::Message::SavedToCollection(Ok(())));
                     let cols = crate::services::collection_service::get_all(&app.db_conn)

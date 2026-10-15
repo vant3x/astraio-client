@@ -745,6 +745,15 @@ fn load_collection_request(app: &mut AstraioApp, req_id: i32) {
     }
 
     let new_view = crate::services::request_restoration::build_view_from_collection_request(&req);
+    // auth_data in SQLite is stripped; pull the secrets back from the keyring.
+    let mut new_view = new_view;
+    if let Err(e) = app.secret_store.restore_auth_secrets(
+        "auth",
+        &format!("req_{}", req.id),
+        &mut new_view.auth,
+    ) {
+        log::warn!("Failed to restore auth secrets for request {}: {e}", req.id);
+    }
     app.request_tabs.push(new_view);
     app.active_request_tab_index = app.request_tabs.len() - 1;
 }
@@ -797,6 +806,16 @@ fn load_graphql_from_collection(
                 app.graphql_view.auth = auth;
             }
         }
+    }
+    if let Err(e) = app.secret_store.restore_auth_secrets(
+        "auth",
+        &format!("req_{}", req.id),
+        &mut app.graphql_view.auth,
+    ) {
+        log::warn!(
+            "Failed to restore auth secrets for GraphQL request {}: {e}",
+            req.id
+        );
     }
 
     app.active_protocol = crate::ui::message::Protocol::GraphQL;
@@ -929,7 +948,7 @@ fn save_current_to_collection(app: &mut AstraioApp) {
         serde_json::to_string(&view.request_config).ok()
     };
 
-    let _ = crate::services::collection_service::save_request(
+    match crate::services::collection_service::save_request(
         &app.db_conn,
         &crate::persistence::database::SaveRequestParams {
             collection_id: col_id,
@@ -946,7 +965,21 @@ fn save_current_to_collection(app: &mut AstraioApp) {
             config_json,
             scripts: scripts_json,
         },
-    );
+    ) {
+        Ok(saved) => {
+            // Keep the auth secrets in the keyring; auth_data in SQLite is stripped.
+            if let Err(e) = app.secret_store.store_auth_secrets(
+                "auth",
+                &format!("req_{}", saved.id),
+                &view.auth,
+            ) {
+                log::warn!("Failed to store auth secrets for request {}: {e}", saved.id);
+            }
+        }
+        Err(e) => {
+            log::error!("Failed to save request to collection: {e}");
+        }
+    }
 
     refresh_collection_data(app, col_id);
 }

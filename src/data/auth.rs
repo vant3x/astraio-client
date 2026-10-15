@@ -77,7 +77,7 @@ pub enum Auth {
     OAuth2(Box<OAuth2Config>),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct OAuth2Config {
     pub grant_type: OAuth2GrantType,
     pub auth_url: String,
@@ -100,6 +100,36 @@ pub struct OAuth2Config {
     pub status: OAuth2Status,
     #[serde(default)]
     pub auto_polling: bool,
+}
+
+impl Default for OAuth2Config {
+    fn default() -> Self {
+        Self {
+            grant_type: OAuth2GrantType::default(),
+            auth_url: String::new(),
+            token_url: String::new(),
+            device_auth_url: String::new(),
+            client_id: String::new(),
+            client_secret: String::new(),
+            scopes: String::new(),
+            redirect_uri: String::new(),
+            // PKCE on by default: harmless for providers that ignore it, and it
+            // protects public clients from authorization-code interception
+            // (RFC 8252 / 7636).
+            pkce_enabled: true,
+            pkce_verifier: None,
+            access_token: String::new(),
+            refresh_token: String::new(),
+            token_expiry: None,
+            device_code: String::new(),
+            user_code: String::new(),
+            verification_uri: String::new(),
+            device_code_expires_in: None,
+            device_code_interval: None,
+            status: OAuth2Status::default(),
+            auto_polling: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -166,6 +196,10 @@ impl Auth {
         }
     }
 
+    /// Serializes the auth config with secret values stripped, for storage in
+    /// SQLite (collections, sessions). Structural fields (username, header
+    /// name, location) are kept so the UI can rehydrate secrets from the
+    /// keyring on load.
     pub fn to_safe_json(&self) -> Result<String, serde_json::Error> {
         match self {
             Auth::OAuth2(config) => {
@@ -178,7 +212,21 @@ impl Auth {
                 safe.user_code = String::new();
                 serde_json::to_string(&Auth::OAuth2(Box::new(safe)))
             }
-            other => serde_json::to_string(other),
+            Auth::BearerToken(_) => serde_json::to_string(&Auth::BearerToken(String::new())),
+            Auth::Basic { user, .. } => serde_json::to_string(&Auth::Basic {
+                user: user.clone(),
+                pass: String::new(),
+            }),
+            Auth::Digest { user, .. } => serde_json::to_string(&Auth::Digest {
+                user: user.clone(),
+                pass: String::new(),
+            }),
+            Auth::ApiKey { key, location, .. } => serde_json::to_string(&Auth::ApiKey {
+                key: key.clone(),
+                value: String::new(),
+                location: *location,
+            }),
+            Auth::None => serde_json::to_string(&Auth::None),
         }
     }
 }
@@ -225,6 +273,85 @@ mod tests {
     #[test]
     fn auth_default_is_none() {
         assert!(matches!(Auth::default(), Auth::None));
+    }
+
+    #[test]
+    fn oauth2_default_enables_pkce() {
+        assert!(OAuth2Config::default().pkce_enabled);
+    }
+
+    #[test]
+    fn to_safe_json_strips_bearer_token() {
+        let json = Auth::BearerToken("super-secret".into())
+            .to_safe_json()
+            .unwrap();
+        assert!(!json.contains("super-secret"));
+        let parsed: Auth = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed, Auth::BearerToken(t) if t.is_empty()));
+    }
+
+    #[test]
+    fn to_safe_json_strips_basic_password_keeps_user() {
+        let json = Auth::Basic {
+            user: "alice".into(),
+            pass: "hunter2".into(),
+        }
+        .to_safe_json()
+        .unwrap();
+        assert!(!json.contains("hunter2"));
+        assert!(json.contains("alice"));
+        let parsed: Auth = serde_json::from_str(&json).unwrap();
+        assert!(matches!(parsed, Auth::Basic { user, pass } if user == "alice" && pass.is_empty()));
+    }
+
+    #[test]
+    fn to_safe_json_strips_api_key_value_keeps_key_name() {
+        let json = Auth::ApiKey {
+            key: "X-API-Key".into(),
+            value: "abc123".into(),
+            location: ApiKeyLocation::Header,
+        }
+        .to_safe_json()
+        .unwrap();
+        assert!(!json.contains("abc123"));
+        assert!(json.contains("X-API-Key"));
+        let parsed: Auth = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            Auth::ApiKey {
+                key,
+                value,
+                location: ApiKeyLocation::Header
+            } if key == "X-API-Key" && value.is_empty()
+        ));
+    }
+
+    #[test]
+    fn to_safe_json_strips_digest_password() {
+        let json = Auth::Digest {
+            user: "bob".into(),
+            pass: "pw".into(),
+        }
+        .to_safe_json()
+        .unwrap();
+        assert!(!json.contains("pw"));
+        assert!(json.contains("bob"));
+    }
+
+    #[test]
+    fn to_safe_json_strips_oauth2_tokens() {
+        let config = OAuth2Config {
+            client_id: "cid".into(),
+            access_token: "at-123".into(),
+            refresh_token: "rt-456".into(),
+            client_secret: "cs-789".into(),
+            ..Default::default()
+        };
+        let json = Auth::OAuth2(Box::new(config)).to_safe_json().unwrap();
+        assert!(!json.contains("at-123"));
+        assert!(!json.contains("rt-456"));
+        assert!(!json.contains("cs-789"));
+        assert!(json.contains("cid"));
     }
 
     #[test]

@@ -165,6 +165,125 @@ impl SecretStore {
     pub fn get_pkce_verifier(&self, identifier: &str) -> Result<Option<String>, AppError> {
         self.get_secret("oauth2", identifier, "pkce_verifier")
     }
+
+    /// Stores the secret values of an `Auth` under `category:identifier:*`.
+    ///
+    /// Structural fields (username, header/param name, location) stay in the
+    /// database; only secret material goes to the keyring. Empty secrets are
+    /// skipped so re-saving a stripped config never overwrites good values
+    /// with blanks.
+    pub fn store_auth_secrets(
+        &self,
+        category: &str,
+        identifier: &str,
+        auth: &crate::data::auth::Auth,
+    ) -> Result<(), AppError> {
+        use crate::data::auth::Auth;
+        match auth {
+            Auth::None => Ok(()),
+            Auth::BearerToken(token) if !token.is_empty() => {
+                self.store_secret(category, identifier, "token", token)
+            }
+            Auth::BearerToken(_) => Ok(()),
+            Auth::Basic { pass, .. } if !pass.is_empty() => {
+                self.store_secret(category, identifier, "pass", pass)
+            }
+            Auth::Basic { .. } => Ok(()),
+            Auth::Digest { pass, .. } if !pass.is_empty() => {
+                self.store_secret(category, identifier, "pass", pass)
+            }
+            Auth::Digest { .. } => Ok(()),
+            Auth::ApiKey { value, .. } if !value.is_empty() => {
+                self.store_secret(category, identifier, "value", value)
+            }
+            Auth::ApiKey { .. } => Ok(()),
+            Auth::OAuth2(config) => {
+                if !config.access_token.is_empty() {
+                    self.store_secret(category, identifier, "access_token", &config.access_token)?;
+                }
+                if !config.refresh_token.is_empty() {
+                    self.store_secret(
+                        category,
+                        identifier,
+                        "refresh_token",
+                        &config.refresh_token,
+                    )?;
+                }
+                if !config.client_secret.is_empty() {
+                    self.store_secret(
+                        category,
+                        identifier,
+                        "client_secret",
+                        &config.client_secret,
+                    )?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// Fills the secret fields of a (stripped) `Auth` back from the keyring.
+    ///
+    /// Structural fields already present in the config are kept as-is; only
+    /// empty secrets are looked up. `Auth::None` and configs that still carry
+    /// their secrets in memory are left untouched.
+    pub fn restore_auth_secrets(
+        &self,
+        category: &str,
+        identifier: &str,
+        auth: &mut crate::data::auth::Auth,
+    ) -> Result<(), AppError> {
+        use crate::data::auth::Auth;
+        match auth {
+            Auth::None => Ok(()),
+            Auth::BearerToken(token) if token.is_empty() => {
+                if let Some(value) = self.get_secret(category, identifier, "token")? {
+                    *token = value;
+                }
+                Ok(())
+            }
+            Auth::BearerToken(_) => Ok(()),
+            Auth::Basic { pass, .. } if pass.is_empty() => {
+                if let Some(value) = self.get_secret(category, identifier, "pass")? {
+                    *pass = value;
+                }
+                Ok(())
+            }
+            Auth::Basic { .. } => Ok(()),
+            Auth::Digest { pass, .. } if pass.is_empty() => {
+                if let Some(value) = self.get_secret(category, identifier, "pass")? {
+                    *pass = value;
+                }
+                Ok(())
+            }
+            Auth::Digest { .. } => Ok(()),
+            Auth::ApiKey { value, .. } if value.is_empty() => {
+                if let Some(v) = self.get_secret(category, identifier, "value")? {
+                    *value = v;
+                }
+                Ok(())
+            }
+            Auth::ApiKey { .. } => Ok(()),
+            Auth::OAuth2(config) => {
+                if config.access_token.is_empty() {
+                    if let Some(v) = self.get_secret(category, identifier, "access_token")? {
+                        config.access_token = v;
+                    }
+                }
+                if config.refresh_token.is_empty() {
+                    if let Some(v) = self.get_secret(category, identifier, "refresh_token")? {
+                        config.refresh_token = v;
+                    }
+                }
+                if config.client_secret.is_empty() {
+                    if let Some(v) = self.get_secret(category, identifier, "client_secret")? {
+                        config.client_secret = v;
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -306,6 +425,63 @@ pub fn migrate_plaintext_tokens_to_keyring(
 
     let _ = crate::persistence::database::set_app_setting(conn, "keyring_migrated", "true");
 
+    Ok(migrated)
+}
+
+/// One-time move of collection-request auth secrets (Bearer, Basic, ApiKey,
+/// Digest and OAuth2) from SQLite into the keyring, followed by sanitizing
+/// `auth_data` via [`crate::data::auth::Auth::to_safe_json`].
+///
+/// Rows are only sanitized after their secrets were stored successfully, so a
+/// keyring failure can never destroy credentials. Idempotent via the
+/// `auth_secrets_keyring_v1` app setting.
+pub fn migrate_collection_auth_to_keyring(
+    store: &SecretStore,
+    conn: &rusqlite::Connection,
+) -> Result<u32, AppError> {
+    let already = crate::persistence::database::get_app_setting(conn, "auth_secrets_keyring_v1")
+        .is_some_and(|v| v == "true");
+    if already {
+        return Ok(0);
+    }
+
+    let mut migrated = 0u32;
+    let rows: Vec<(i32, String)> = {
+        let mut stmt = conn
+            .prepare("SELECT id, auth_data FROM collection_requests WHERE auth_data IS NOT NULL")?;
+        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        mapped
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| AppError::Database(e.to_string()))?
+    };
+
+    for (id, auth_data) in rows {
+        let Ok(auth) = serde_json::from_str::<crate::data::auth::Auth>(&auth_data) else {
+            continue; // legacy non-JSON payloads are handled by to_safe_json below
+        };
+
+        let identifier = format!("req_{id}");
+        match store.store_auth_secrets("auth", &identifier, &auth) {
+            Ok(()) => migrated += 1,
+            Err(e) => {
+                // Never sanitize a row whose secrets could not be stored.
+                log::warn!("Skipping auth migration for request {id}: {e}");
+                continue;
+            }
+        }
+
+        if let Ok(safe) = auth.to_safe_json() {
+            if let Err(e) = conn.execute(
+                "UPDATE collection_requests SET auth_data = ?1 WHERE id = ?2",
+                params![safe, id],
+            ) {
+                log::warn!("Failed to sanitize auth_data for request {id}: {e}");
+            }
+        }
+    }
+
+    log::info!("Collection auth migration complete: {migrated} rows migrated");
+    let _ = crate::persistence::database::set_app_setting(conn, "auth_secrets_keyring_v1", "true");
     Ok(migrated)
 }
 

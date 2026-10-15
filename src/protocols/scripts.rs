@@ -566,7 +566,7 @@ impl ScriptEngine {
                         let msg = format!(
                             "Assertion failed: body expected '{}', got '{}'",
                             resolved,
-                            &response.body[..response.body.len().min(100)]
+                            crate::utils::truncate_str(&response.body, 100)
                         );
                         context.errors.push(msg.clone());
                         return Err(AppError::Validation(msg));
@@ -1093,6 +1093,25 @@ mod tests {
             }],
         };
         let response = make_response(200, r#"{"users": []}"#);
+        let mut context = ScriptContext::new();
+
+        let result = ScriptEngine::execute_post_response(&script, &response, &mut context);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn assert_body_equals_fail_with_multibyte_body_does_not_panic() {
+        // Regression: truncating the preview at byte 100 used to slice through
+        // a multibyte character and panic. 99 ASCII bytes + "é" (2 bytes at
+        // positions 99..101) makes byte 100 land inside the character.
+        let script = Script {
+            actions: vec![ScriptAction::AssertBody {
+                contains: None,
+                equals: Some("expected".to_string()),
+            }],
+        };
+        let body = format!("{}{}", "a".repeat(99), "é".repeat(50));
+        let response = make_response(200, &body);
         let mut context = ScriptContext::new();
 
         let result = ScriptEngine::execute_post_response(&script, &response, &mut context);

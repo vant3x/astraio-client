@@ -13,7 +13,7 @@ pub fn handle_start_auth(app: &mut AstraioApp, index: usize) -> Task<Message> {
                 None
             };
 
-            let state = crate::data::oauth2::generate_state();
+            let expected_state = crate::data::oauth2::generate_state();
             let pkce_verifier = pkce.as_ref().map(|p| p.verifier.clone());
             config.pkce_verifier = pkce_verifier.clone();
 
@@ -31,17 +31,29 @@ pub fn handle_start_auth(app: &mut AstraioApp, index: usize) -> Task<Message> {
             return Task::perform(
                 async move {
                     let server = crate::data::oauth2::LocalAuthCallback::start().await?;
+                    // Exchange against the same loopback URI the provider
+                    // redirected to; a stale config.redirect_uri (or an empty
+                    // one) makes strict providers reject the token request.
+                    let redirect_uri = server.redirect_uri.clone();
                     let url = crate::data::oauth2::build_authorization_url(
                         &auth_url,
                         &client_id,
-                        &server.redirect_uri,
+                        &redirect_uri,
                         &scopes,
                         pkce.as_ref(),
-                        &state,
+                        &expected_state,
                     );
                     let _ = open::that(&url);
-                    let (code, _state) = server.wait_for_code(120).await?;
-                    Ok::<_, AppError>(code)
+                    let (code, returned_state) = server.wait_for_code(120).await?;
+                    // RFC 6749 §4.1.1 / §10.12: the provider must echo `state`
+                    // unchanged. A mismatch means the callback was forged.
+                    if returned_state != expected_state {
+                        return Err(AppError::OAuth2(
+                            "OAuth2 state mismatch (possible CSRF), authorization aborted"
+                                .to_string(),
+                        ));
+                    }
+                    Ok::<_, AppError>((code, redirect_uri))
                 },
                 move |result| Message::OAuth2AuthComplete(index, result, pkce_verifier),
             );
@@ -53,11 +65,11 @@ pub fn handle_start_auth(app: &mut AstraioApp, index: usize) -> Task<Message> {
 pub fn handle_auth_complete(
     app: &mut AstraioApp,
     index: usize,
-    result: Result<String, AppError>,
+    result: Result<(String, String), AppError>,
     pkce_verifier: Option<String>,
 ) -> Task<Message> {
     match result {
-        Ok(code) => {
+        Ok((code, redirect_uri)) => {
             if code.is_empty() {
                 app.toast_manager
                     .warning("No authorization code received".to_string());
@@ -69,7 +81,6 @@ pub fn handle_auth_complete(
                     let token_url = config.token_url.clone();
                     let client_id = config.client_id.clone();
                     let client_secret = config.client_secret.clone();
-                    let redirect_uri = config.redirect_uri.clone();
                     let verifier = pkce_verifier.clone();
                     let tab_index = index;
                     let http_client = app.http_client.clone();
@@ -344,7 +355,7 @@ pub fn handle_graphql_start_auth(app: &mut AstraioApp) -> Task<Message> {
             None
         };
 
-        let state = crate::data::oauth2::generate_state();
+        let expected_state = crate::data::oauth2::generate_state();
         let pkce_verifier = pkce.as_ref().map(|p| p.verifier.clone());
         config.pkce_verifier = pkce_verifier.clone();
 
@@ -362,17 +373,23 @@ pub fn handle_graphql_start_auth(app: &mut AstraioApp) -> Task<Message> {
         return Task::perform(
             async move {
                 let server = crate::data::oauth2::LocalAuthCallback::start().await?;
+                let redirect_uri = server.redirect_uri.clone();
                 let url = crate::data::oauth2::build_authorization_url(
                     &auth_url,
                     &client_id,
-                    &server.redirect_uri,
+                    &redirect_uri,
                     &scopes,
                     pkce.as_ref(),
-                    &state,
+                    &expected_state,
                 );
                 let _ = open::that(&url);
-                let (code, _state) = server.wait_for_code(120).await?;
-                Ok::<_, AppError>(code)
+                let (code, returned_state) = server.wait_for_code(120).await?;
+                if returned_state != expected_state {
+                    return Err(AppError::OAuth2(
+                        "OAuth2 state mismatch (possible CSRF), authorization aborted".to_string(),
+                    ));
+                }
+                Ok::<_, AppError>((code, redirect_uri))
             },
             move |result| Message::GraphQLOAuth2AuthComplete(result, pkce_verifier),
         );
@@ -382,11 +399,11 @@ pub fn handle_graphql_start_auth(app: &mut AstraioApp) -> Task<Message> {
 
 pub fn handle_graphql_auth_complete(
     app: &mut AstraioApp,
-    result: Result<String, AppError>,
+    result: Result<(String, String), AppError>,
     pkce_verifier: Option<String>,
 ) -> Task<Message> {
     match result {
-        Ok(code) => {
+        Ok((code, redirect_uri)) => {
             if code.is_empty() {
                 app.toast_manager
                     .warning("No authorization code received".to_string());
@@ -397,7 +414,6 @@ pub fn handle_graphql_auth_complete(
                 let token_url = config.token_url.clone();
                 let client_id = config.client_id.clone();
                 let client_secret = config.client_secret.clone();
-                let redirect_uri = config.redirect_uri.clone();
                 let verifier = pkce_verifier.clone();
                 let http_client = app.http_client.clone();
 

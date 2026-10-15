@@ -102,7 +102,10 @@ pub enum Message {
     // GraphQL messages
     GraphQLMsg(graphql_view::Message),
     GraphQLOAuth2StartAuth,
-    GraphQLOAuth2AuthComplete(Result<String, crate::error::AppError>, Option<String>),
+    GraphQLOAuth2AuthComplete(
+        Result<(String, String), crate::error::AppError>,
+        Option<String>,
+    ),
     GraphQLOAuth2TokenReceived(
         Result<crate::data::oauth2::OAuth2TokenResponse, crate::error::AppError>,
     ),
@@ -120,7 +123,7 @@ pub enum Message {
     OAuth2StartAuth(usize),
     OAuth2AuthComplete(
         usize,
-        Result<String, crate::error::AppError>,
+        Result<(String, String), crate::error::AppError>,
         Option<String>,
     ),
     OAuth2TokenReceived(

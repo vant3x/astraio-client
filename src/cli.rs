@@ -13,8 +13,9 @@ use std::time::Duration;
 #[command(about = "Astraio CLI - HTTP client for automation and testing")]
 #[command(version)]
 pub struct Cli {
-    /// Path to Astraio database file
-    #[arg(short, long, default_value = "~/.astraio/data.db")]
+    /// Path to Astraio database file (defaults to the GUI database in the
+    /// platform data directory)
+    #[arg(short, long)]
     pub database: Option<String>,
 
     /// Output format
@@ -171,17 +172,23 @@ pub fn run(cli: Cli) -> Result<(), AppError> {
 }
 
 async fn run_async(cli: Cli) -> Result<(), AppError> {
-    let db_path = expand_tilde(
-        &cli.database
-            .clone()
-            .unwrap_or_else(|| "~/.astraio/data.db".to_string()),
-    );
+    // Default to the same database the GUI uses; the old ~/.astraio/data.db
+    // default pointed at an empty file the GUI never reads.
+    let db_path = match cli.database.as_deref() {
+        Some(path) => expand_tilde(path),
+        None => crate::persistence::database::default_db_path()?
+            .to_string_lossy()
+            .into_owned(),
+    };
     let conn = Connection::open(&db_path)
         .map_err(|e| AppError::Database(format!("Failed to open database: {}", e)))?;
+    crate::persistence::database::init_schema(&conn)
+        .map_err(|e| AppError::Database(format!("Failed to initialize schema: {}", e)))?;
     crate::persistence::database::restrict_db_file(std::path::Path::new(&db_path));
 
     let store = crate::services::secret_store::SecretStore::new();
     let _ = crate::services::secret_store::migrate_plaintext_tokens_to_keyring(&store, &conn);
+    let _ = crate::services::secret_store::migrate_collection_auth_to_keyring(&store, &conn);
 
     let timeout = cli.timeout;
     let insecure = cli.insecure;

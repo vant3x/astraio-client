@@ -100,6 +100,14 @@ impl AstraioApp {
             Ok(n) => log::info!("Migrated {n} plaintext tokens to OS keyring"),
             Err(e) => log::warn!("Keyring migration skipped: {e}"),
         }
+        match crate::services::secret_store::migrate_collection_auth_to_keyring(
+            &secret_store,
+            &db_conn,
+        ) {
+            Ok(0) => {}
+            Ok(n) => log::info!("Migrated auth secrets from {n} collection requests to keyring"),
+            Err(e) => log::warn!("Collection auth migration skipped: {e}"),
+        }
 
         // One-time scrub of credentials stored in history by older versions.
         if crate::persistence::database::get_app_setting(&db_conn, "history_redacted_v1").is_none()

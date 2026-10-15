@@ -31,3 +31,45 @@ pub fn merge_variables(
     }
     merged
 }
+
+/// Truncates `s` to at most `max_bytes` bytes without splitting a UTF-8
+/// character (a naive `&s[..max]` panics on multibyte text).
+pub fn truncate_str(s: &str, max_bytes: usize) -> &str {
+    let mut cut = max_bytes.min(s.len());
+    while cut > 0 && !s.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    &s[..cut]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_str_respects_byte_limit_for_ascii() {
+        assert_eq!(truncate_str("abcdefghij", 8), "abcdefgh");
+    }
+
+    #[test]
+    fn truncate_str_never_splits_multibyte_chars() {
+        // "ñ" is 2 bytes (positions 2..4); cutting at byte 3 would split it
+        // without the boundary guard.
+        assert_eq!(truncate_str("mañana!", 1), "m");
+        assert_eq!(truncate_str("mañana!", 2), "ma");
+        assert_eq!(truncate_str("mañana!", 3), "ma");
+        assert_eq!(truncate_str("mañana!", 4), "mañ");
+    }
+
+    #[test]
+    fn truncate_str_handles_emoji() {
+        assert_eq!(truncate_str("🚀🚀🚀", 5), "🚀");
+        assert_eq!(truncate_str("🚀🚀🚀", 8), "🚀🚀");
+    }
+
+    #[test]
+    fn truncate_str_shorter_than_limit_is_unchanged() {
+        assert_eq!(truncate_str("hola", 100), "hola");
+        assert_eq!(truncate_str("", 10), "");
+    }
+}

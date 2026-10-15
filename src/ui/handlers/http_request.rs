@@ -146,7 +146,16 @@ pub fn handle_http_request_msg(
                     }
                 }
                 if let Some(auth_json) = &auth_json {
-                    if let Ok(auth) = serde_json::from_str::<crate::data::auth::Auth>(auth_json) {
+                    if let Ok(mut auth) = serde_json::from_str::<crate::data::auth::Auth>(auth_json)
+                    {
+                        // auth_json is stripped; pull secrets from the keyring.
+                        if let Err(e) = app.secret_store.restore_auth_secrets(
+                            "auth",
+                            &format!("sess_{}", session_id),
+                            &mut auth,
+                        ) {
+                            log::warn!("Failed to restore session auth secrets: {e}");
+                        }
                         view.auth = auth;
                     }
                 }
@@ -851,7 +860,7 @@ pub fn handle_http_request_msg(
             let id = format!(
                 "{}-{}",
                 chrono::Utc::now().timestamp_millis(),
-                &name[..name.len().min(8)]
+                crate::utils::truncate_str(&name, 8)
             );
             let session = crate::persistence::database::Session {
                 id: id.clone(),
@@ -866,6 +875,14 @@ pub fn handle_http_request_msg(
                 app.toast_manager
                     .error(format!("Failed to save session: {e}"));
             } else {
+                // auth_json is stripped; keep the secrets in the keyring.
+                if let Err(e) = app.secret_store.store_auth_secrets(
+                    "auth",
+                    &format!("sess_{}", session.id),
+                    &view.auth,
+                ) {
+                    log::warn!("Failed to store session auth secrets: {e}");
+                }
                 view.sessions.insert(0, session);
                 view.new_session_name.clear();
                 app.toast_manager.success(format!("Session saved: {name}"));
