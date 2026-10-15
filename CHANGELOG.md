@@ -1,5 +1,26 @@
 # Changelog
 
+## v0.7.0 (2026-10-15)
+
+### Added
+- **AI Assistant** — New AI chat panel with support for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, and any OpenAI-compatible custom endpoint. API keys are stored in the OS keyring, never in the database.
+- **AI live streaming** — Chat responses stream token-by-token in real time.
+- **AI quick actions** — Generate requests, explain responses, generate scripts, debug errors, transform formats, and generate mock data directly from the AI panel.
+- **AI auto-context** — Optionally share the current request (method/URL) and non-secret environment variables with the model; secret environment variables are never sent.
+- **Mock server AI generation** — Generate mock endpoint response bodies from a text description using the configured AI provider.
+- **CLI async runner** — `run`, `collection`, and `quick` subcommands now execute asynchronously.
+
+### Changed
+- **History credential redaction** — Requests/responses are redacted before being written to SQLite; a one-time startup scrub removes credentials stored by older versions. Restoring a redacted history entry shows a warning to re-enter auth.
+- **DB file permissions** — The SQLite database and its WAL/SHM sidecars are restricted to owner-only access (`0600`); the data directory is restricted to `0700`.
+- **cURL import security** — Pasted cURL commands referencing local files with `@path` no longer read them until the user explicitly confirms.
+
+### Fixed
+- **Formatting and lints** — `cargo fmt` and `cargo clippy` cleanups across AI providers, UI handlers, and views.
+
+### Tests
+- 444 passing, 0 clippy warnings.
+
 ## v0.6.0 (2026-08-04)
 
 ### Added

@@ -1,3 +1,20 @@
+# v0.7.0 – 2026-10-15
+
+## New features
+- **AI Assistant** — Chat with AI directly inside Astraio. Supports OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, and any OpenAI-compatible endpoint. API keys are stored in your OS keyring, never in the database.
+- **AI live streaming** — Responses stream in real time as the model generates them.
+- **AI quick actions** — One-click prompts to generate requests, explain responses, create scripts, debug errors, transform formats, and generate mock data.
+- **AI auto-context** — Optionally share the current request and non-secret environment variables with the model to get sharper answers.
+- **Mock server AI generation** — Describe an endpoint response and let AI generate realistic mock bodies.
+- **Faster CLI** — The `run`, `collection`, and `quick` commands now run asynchronously.
+
+## Improvements
+- **Credential-safe history** — History entries are stored with credentials redacted; older rows are cleaned automatically on first launch, and reopening a redacted entry warns you to re-enter auth.
+- **Locked-down database** — The SQLite file and its sidecars are now owner-only (`0600`), like your keyring secrets.
+- **Safer cURL import** — Pasted cURL commands that reference local files ask for confirmation before reading them.
+
+---
+
 # v0.6.0 – 2026-08-04
 
 ## New features

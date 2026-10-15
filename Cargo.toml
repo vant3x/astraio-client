@@ -1,6 +1,6 @@
 [package]
 name = "astraio-client"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2021"
 authors = ["vant3x"]
 
@@ -70,7 +70,7 @@ winresource = "0.1"
 name = "Astraio"
 identifier = "com.astraio.client"
 icon = ["assets/icon.png", "assets/icon.ico"]
-version = "0.6.0"
+version = "0.7.0"
 copyright = "Copyright (C) Astraio 2026"
 category = "Developer Tool"
 short_description = "A simple HTTP client."
