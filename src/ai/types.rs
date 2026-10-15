@@ -36,6 +36,24 @@ impl AiProvider {
         ]
     }
 
+    /// Parses a provider from the strings that appear in the database.
+    ///
+    /// Accepts both the human-readable [`Display`] labels (`"OpenAI"`,
+    /// `"Google Gemini"`) written by older versions and the serde variant
+    /// names (`"OpenAi"`, `"Gemini"`), so existing rows keep working without
+    /// a migration. Unknown strings fall back to [`AiProvider::Custom`].
+    pub fn parse(s: &str) -> AiProvider {
+        match s {
+            "OpenAi" | "OpenAI" => AiProvider::OpenAi,
+            "Anthropic" => AiProvider::Anthropic,
+            "Gemini" | "Google Gemini" => AiProvider::Gemini,
+            "OpenRouter" => AiProvider::OpenRouter,
+            "Ollama" => AiProvider::Ollama,
+            "Custom" => AiProvider::Custom,
+            _ => AiProvider::Custom,
+        }
+    }
+
     pub fn default_base_url(&self) -> &str {
         match self {
             AiProvider::OpenAi => "https://api.openai.com/v1",
@@ -222,4 +240,37 @@ pub struct AiMessage {
     pub content: String,
     pub tokens_used: u32,
     pub created_at: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AiProvider;
+
+    #[test]
+    fn parse_accepts_display_and_variant_names() {
+        assert_eq!(AiProvider::parse("OpenAI"), AiProvider::OpenAi);
+        assert_eq!(AiProvider::parse("OpenAi"), AiProvider::OpenAi);
+        assert_eq!(AiProvider::parse("Google Gemini"), AiProvider::Gemini);
+        assert_eq!(AiProvider::parse("Gemini"), AiProvider::Gemini);
+        assert_eq!(AiProvider::parse("Anthropic"), AiProvider::Anthropic);
+        assert_eq!(AiProvider::parse("OpenRouter"), AiProvider::OpenRouter);
+        assert_eq!(AiProvider::parse("Ollama"), AiProvider::Ollama);
+        assert_eq!(AiProvider::parse("Custom"), AiProvider::Custom);
+    }
+
+    #[test]
+    fn parse_unknown_falls_back_to_custom() {
+        assert_eq!(AiProvider::parse("Something Else"), AiProvider::Custom);
+    }
+
+    #[test]
+    fn display_labels_roundtrip_through_parse() {
+        for provider in AiProvider::all() {
+            assert_eq!(
+                AiProvider::parse(&provider.to_string()),
+                *provider,
+                "Display label of {provider} must parse back"
+            );
+        }
+    }
 }

@@ -8,12 +8,7 @@ pub fn get_all_ai_providers(conn: &Connection) -> Result<Vec<AiProviderConfig>> 
     )?;
     let rows = stmt.query_map([], |row| {
         let provider_str: String = row.get(1)?;
-        let provider = match provider_str.as_str() {
-            "OpenAi" => crate::ai::types::AiProvider::OpenAi,
-            "Anthropic" => crate::ai::types::AiProvider::Anthropic,
-            "Ollama" => crate::ai::types::AiProvider::Ollama,
-            _ => crate::ai::types::AiProvider::Custom,
-        };
+        let provider = crate::ai::types::AiProvider::parse(&provider_str);
         Ok(AiProviderConfig {
             id: Some(row.get(0)?),
             provider,
@@ -73,4 +68,96 @@ pub fn update_ai_provider(conn: &Connection, id: i32, config: &AiProviderConfig)
 pub fn delete_ai_provider(conn: &Connection, id: i32) -> Result<()> {
     conn.execute("DELETE FROM ai_provider_configs WHERE id = ?1", [id])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::types::AiProvider;
+
+    fn test_conn() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::persistence::database::init_schema(&conn).unwrap();
+        conn
+    }
+
+    fn make_config(provider: AiProvider, name: &str) -> AiProviderConfig {
+        AiProviderConfig {
+            id: None,
+            provider,
+            name: name.to_string(),
+            base_url: "https://example.com/v1".to_string(),
+            model: "test-model".to_string(),
+            max_tokens: 1024,
+            temperature: 0.5,
+            is_default: false,
+        }
+    }
+
+    #[test]
+    fn roundtrip_preserves_all_provider_variants() {
+        let conn = test_conn();
+        for provider in AiProvider::all() {
+            let config = make_config(provider.clone(), &format!("test-{provider}"));
+            let id = insert_ai_provider(&conn, &config).unwrap();
+            let loaded = get_all_ai_providers(&conn).unwrap();
+            let found = loaded
+                .iter()
+                .find(|c| c.name == config.name)
+                .unwrap_or_else(|| panic!("provider row for {provider} not found"));
+            assert_eq!(found.id, Some(id));
+            assert_eq!(
+                found.provider, *provider,
+                "roundtrip corrupted provider type for {provider}"
+            );
+            assert_eq!(found.model, config.model);
+            assert_eq!(found.base_url, config.base_url);
+        }
+    }
+
+    #[test]
+    fn reads_legacy_display_strings_written_by_older_versions() {
+        let conn = test_conn();
+        conn.execute(
+            "INSERT INTO ai_provider_configs
+             (provider, name, base_url, model, max_tokens, temperature, is_default, created_at, updated_at)
+             VALUES
+             ('OpenAI', 'legacy-openai', 'https://api.openai.com/v1', 'gpt-4o', 4096, 0.7, 0, 'now', 'now'),
+             ('Google Gemini', 'legacy-gemini', 'https://gemini.example', 'gemini-2.0-flash', 4096, 0.7, 0, 'now', 'now'),
+             ('OpenRouter', 'legacy-openrouter', 'https://openrouter.ai', 'openai/gpt-4o', 4096, 0.7, 0, 'now', 'now')",
+            [],
+        )
+        .unwrap();
+
+        let loaded = get_all_ai_providers(&conn).unwrap();
+        let by_name = |n: &str| {
+            loaded
+                .iter()
+                .find(|c| c.name == n)
+                .unwrap_or_else(|| panic!("missing row {n}"))
+        };
+        assert_eq!(by_name("legacy-openai").provider, AiProvider::OpenAi);
+        assert_eq!(by_name("legacy-gemini").provider, AiProvider::Gemini);
+        assert_eq!(
+            by_name("legacy-openrouter").provider,
+            AiProvider::OpenRouter
+        );
+    }
+
+    #[test]
+    fn update_preserves_provider_type() {
+        let conn = test_conn();
+        let mut config = make_config(AiProvider::Gemini, "gemini-main");
+        config.is_default = true;
+        let id = insert_ai_provider(&conn, &config).unwrap();
+        config.id = Some(id);
+        config.model = "gemini-1.5-pro".to_string();
+        update_ai_provider(&conn, id, &config).unwrap();
+
+        let loaded = get_all_ai_providers(&conn).unwrap();
+        let found = loaded.iter().find(|c| c.id == Some(id)).unwrap();
+        assert_eq!(found.provider, AiProvider::Gemini);
+        assert_eq!(found.model, "gemini-1.5-pro");
+        assert!(found.is_default);
+    }
 }

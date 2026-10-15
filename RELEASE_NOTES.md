@@ -13,6 +13,11 @@
 - **Locked-down database** — The SQLite file and its sidecars are now owner-only (`0600`), like your keyring secrets.
 - **Safer cURL import** — Pasted cURL commands that reference local files ask for confirmation before reading them.
 
+## Bug fixes
+- **AI provider setup** — Saving a new AI provider failed because the Name field typed into the chat instead. Fixed.
+- **AI providers survive restart** — OpenAI, Gemini, and OpenRouter providers were loaded back as "Custom" (losing the API key) after restarting. All provider types now persist correctly.
+- **AI Mock Data tab** — The description, count, and format inputs did nothing and Generate never worked. The tab now generates mock data with your active provider.
+
 ---
 
 # v0.6.0 – 2026-08-04

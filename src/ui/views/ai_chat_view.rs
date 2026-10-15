@@ -21,6 +21,7 @@ pub enum Message {
     ModelChanged(String),
     ApiKeyChanged(String),
     BaseUrlChanged(String),
+    ProviderNameChanged(String),
     ToggleSettings,
     SaveProviderConfig,
     SetDefaultProvider(usize),
@@ -35,6 +36,11 @@ pub enum Message {
     DeleteConversation(usize),
     QuickAction(QuickAction),
     TabChanged(AiTab),
+    MockDescriptionChanged(String),
+    MockCountChanged(String),
+    MockFormatChanged(MockFormat),
+    GenerateMockData,
+    MockDataFinished(Result<String, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -638,7 +644,7 @@ impl AiChatView {
             ),
             text("Name").size(12).color(ThemeColors::TEXT_SECONDARY),
             text_input("My OpenAI", &self.editing_provider_name)
-                .on_input(Message::InputChanged)
+                .on_input(Message::ProviderNameChanged)
                 .size(13)
                 .padding(8),
             text("API Key").size(12).color(ThemeColors::TEXT_SECONDARY),
@@ -696,16 +702,13 @@ impl AiChatView {
             "Describe the data shape... (e.g. 'user profiles with name, email, avatar, created_at')",
             &self.mock_data.description,
         )
-        .on_input(|s| {
-            let mut config = self.mock_data.clone();
-            config.description = s;
-            Message::TabChanged(AiTab::MockData) // placeholder
-        })
+        .on_input(Message::MockDescriptionChanged)
         .size(13)
         .padding(10)
         .width(Length::Fill);
 
         let count_input = text_input("Count", &self.mock_data.count)
+            .on_input(Message::MockCountChanged)
             .size(13)
             .padding(8)
             .width(Length::Fixed(80.0));
@@ -713,7 +716,7 @@ impl AiChatView {
         let format_picker = iced::widget::pick_list(
             MockFormat::all().to_vec(),
             Some(self.mock_data.format),
-            |_f| Message::TabChanged(AiTab::MockData), // placeholder
+            Message::MockFormatChanged,
         );
 
         let generate_btn = if self.mock_data.is_generating || self.mock_data.description.is_empty()
@@ -723,7 +726,7 @@ impl AiChatView {
         } else {
             button(row![lucide::sparkles().size(14), text("Generate Mock Data")].spacing(4))
                 .style(accent_button_style())
-                .on_press(Message::QuickAction(QuickAction::GenerateMockData))
+                .on_press(Message::GenerateMockData)
         };
 
         let config_row = row![count_input, format_picker, generate_btn]

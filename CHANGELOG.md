@@ -16,10 +16,13 @@
 - **cURL import security** — Pasted cURL commands referencing local files with `@path` no longer read them until the user explicitly confirms.
 
 ### Fixed
+- **AI provider setup** — The provider "Name" field was writing into the chat input, making it impossible to save a new AI provider.
+- **AI provider persistence** — Providers saved as OpenAI, Gemini, or OpenRouter were reloaded as "Custom" after restart, which also broke API key lookup in the keyring (401 after restart). All six provider types now round-trip correctly, including rows written by older versions.
+- **AI Mock Data tab** — Description, count, and format inputs were non-functional placeholders and the Generate button never worked. The tab now generates mock data through the active provider and strips markdown fences from the output.
 - **Formatting and lints** — `cargo fmt` and `cargo clippy` cleanups across AI providers, UI handlers, and views.
 
 ### Tests
-- 444 passing, 0 clippy warnings.
+- 454 passing, 0 clippy warnings.
 
 ## v0.6.0 (2026-08-04)
 

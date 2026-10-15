@@ -53,6 +53,10 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
             app.ai_view.editing_base_url = url;
             Task::none()
         }
+        ai_chat_view::Message::ProviderNameChanged(name) => {
+            app.ai_view.editing_provider_name = name;
+            Task::none()
+        }
         ai_chat_view::Message::ToggleSettings => {
             app.ai_view.show_settings = !app.ai_view.show_settings;
             Task::none()
@@ -127,6 +131,32 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
         ai_chat_view::Message::QuickAction(action) => handle_quick_action(app, action),
         ai_chat_view::Message::TabChanged(tab) => {
             app.ai_view.active_tab = tab;
+            Task::none()
+        }
+        ai_chat_view::Message::MockDescriptionChanged(text) => {
+            app.ai_view.mock_data.description = text;
+            Task::none()
+        }
+        ai_chat_view::Message::MockCountChanged(text) => {
+            app.ai_view.mock_data.count = text;
+            Task::none()
+        }
+        ai_chat_view::Message::MockFormatChanged(format) => {
+            app.ai_view.mock_data.format = format;
+            Task::none()
+        }
+        ai_chat_view::Message::GenerateMockData => handle_generate_mock_data(app),
+        ai_chat_view::Message::MockDataFinished(result) => {
+            app.ai_view.mock_data.is_generating = false;
+            match result {
+                Ok(content) => {
+                    app.ai_view.mock_data.output = strip_markdown_fences(&content);
+                }
+                Err(e) => {
+                    app.toast_manager
+                        .error(format!("Mock generation failed: {e}"));
+                }
+            }
             Task::none()
         }
     }
@@ -481,4 +511,118 @@ fn rebuild_ai_service(app: &mut AstraioApp) {
         service.register_provider(config.clone(), api_key);
     }
     app.ai_service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
+}
+
+fn handle_generate_mock_data(app: &mut AstraioApp) -> Task<Message> {
+    let description = app.ai_view.mock_data.description.trim().to_string();
+    if description.is_empty() || app.ai_view.mock_data.is_generating {
+        return Task::none();
+    }
+
+    let count: u32 = app
+        .ai_view
+        .mock_data
+        .count
+        .trim()
+        .parse()
+        .unwrap_or(5)
+        .clamp(1, 100);
+    let format = app.ai_view.mock_data.format;
+
+    let Some(config) = get_active_provider_config(app) else {
+        app.toast_manager
+            .error("No AI provider configured. Open Settings to add one.");
+        return Task::none();
+    };
+
+    let prompt = build_mock_data_prompt(count, format, &description);
+    let request = AiChatRequest {
+        model: config.model.clone(),
+        messages: vec![AiChatMessage {
+            role: AiRole::User,
+            content: prompt,
+        }],
+        max_tokens: Some(config.max_tokens),
+        temperature: Some(config.temperature),
+        stream: false,
+    };
+
+    let provider_config = config.clone();
+    let ai_service = app.ai_service.clone();
+    app.ai_view.mock_data.is_generating = true;
+
+    Task::perform(
+        async move {
+            let service = ai_service.lock().await;
+            service
+                .chat(&provider_config, request)
+                .await
+                .map(|response| response.content)
+                .map_err(|e| e.to_string())
+        },
+        |result| Message::AiMsg(ai_chat_view::Message::MockDataFinished(result)),
+    )
+}
+
+fn build_mock_data_prompt(
+    count: u32,
+    format: crate::ui::views::ai_chat_view::MockFormat,
+    description: &str,
+) -> String {
+    format!(
+        "Generate {count} mock data records in {format} format: {description}. \
+         Return ONLY the data in {format} format with no explanation and no markdown code fences."
+    )
+}
+
+/// Strips an optional markdown code fence (and its language tag) from a model
+/// response so the output can be saved or inserted as raw data.
+fn strip_markdown_fences(text: &str) -> String {
+    let mut t = text.trim();
+    if let Some(rest) = t.strip_prefix("```") {
+        t = match rest.split_once('\n') {
+            Some((lang, body))
+                if !lang.trim().is_empty()
+                    && lang.trim().chars().all(|c| c.is_ascii_alphanumeric()) =>
+            {
+                body
+            }
+            _ => rest,
+        };
+    }
+    if let Some(end) = t.rfind("```") {
+        t = &t[..end];
+    }
+    t.trim().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::views::ai_chat_view::MockFormat;
+
+    #[test]
+    fn strip_fences_removes_json_fence_and_language_tag() {
+        let raw = "```json\n{\"id\": 1}\n```";
+        assert_eq!(strip_markdown_fences(raw), "{\"id\": 1}");
+    }
+
+    #[test]
+    fn strip_fences_handles_plain_text() {
+        assert_eq!(strip_markdown_fences("id,name\n1,Ada"), "id,name\n1,Ada");
+    }
+
+    #[test]
+    fn strip_fences_handles_fence_without_language() {
+        assert_eq!(strip_markdown_fences("```\n[1,2]\n```"), "[1,2]");
+    }
+
+    #[test]
+    fn mock_prompt_includes_count_format_and_description() {
+        let prompt = build_mock_data_prompt(3, MockFormat::Csv, "users with id and email");
+        assert!(prompt.contains("3 mock data records"));
+        assert!(prompt.contains("CSV"));
+        assert!(prompt.contains("users with id and email"));
+        assert!(prompt.contains("no markdown code fences"));
+    }
 }
