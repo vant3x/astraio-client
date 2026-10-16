@@ -101,15 +101,15 @@ impl AiProviderAdapter for GeminiProvider {
             }),
         };
 
-        let url = format!(
-            "{}/models/{}:generateContent?key={}",
-            self.base_url, request.model, self.api_key
-        );
+        // API key goes in a header, never in the URL: query strings end up in
+        // proxy logs, server logs and reqwest error messages.
+        let url = format!("{}/models/{}:generateContent", self.base_url, request.model);
 
         let response = self
             .http_client
             .post(&url)
             .header("Content-Type", "application/json")
+            .header("x-goog-api-key", &self.api_key)
             .json(&body)
             .send()
             .await
@@ -193,14 +193,15 @@ impl AiProviderAdapter for GeminiProvider {
         };
 
         let url = format!(
-            "{}/models/{}:streamGenerateContent?alt=sse&key={}",
-            self.base_url, request.model, self.api_key
+            "{}/models/{}:streamGenerateContent?alt=sse",
+            self.base_url, request.model
         );
 
         let response = self
             .http_client
             .post(&url)
             .header("Content-Type", "application/json")
+            .header("x-goog-api-key", &self.api_key)
             .json(&body)
             .send()
             .await

@@ -295,6 +295,31 @@ impl WebSocketView {
                 .on_toggle(|_checked| Message::ToggleSkipVerify)
                 .text_size(12);
 
+            let skip_verify_warning: Element<'_, Message, Theme, iced::Renderer> = if self
+                .config
+                .tls
+                .skip_verify
+            {
+                container(
+                    row![
+                        lucide::triangle_alert().size(14),
+                        text(" Certificate verification disabled. The connection may be intercepted.")
+                            .size(12)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding(8)
+                .style(move |_theme: &Theme| iced::widget::container::Style {
+                    background: Some(iced::Color::from_rgb(0.8, 0.2, 0.2).into()),
+                    text_color: Some(iced::Color::WHITE),
+                    ..Default::default()
+                })
+                .into()
+            } else {
+                column![].into()
+            };
+
             let status_info = match &self.status {
                 WsStatus::Connected => {
                     let dur = self.stats.format_duration();
@@ -310,7 +335,7 @@ impl WebSocketView {
                 _ => text("").size(11),
             };
 
-            column![skip_verify_toggle, status_info,].spacing(4)
+            column![skip_verify_toggle, skip_verify_warning, status_info,].spacing(4)
         } else {
             column![]
         };

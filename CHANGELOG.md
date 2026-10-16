@@ -24,6 +24,8 @@
 - **OAuth2 token exchange redirect_uri** — The token request now uses the loopback redirect URI the provider actually redirected to, instead of the static (often empty or stale) `config.redirect_uri`, which strict providers rejected.
 - **Auth secrets in SQLite** — Bearer tokens, Basic/Digest passwords, and API key values are no longer stored in plaintext in `collection_requests` and sessions. Secrets now live in the OS keyring and are restored automatically on load; a one-time startup migration sanitizes existing rows. DB usernames, header names, and OAuth2 client metadata are preserved.
 - **CLI database path** — The CLI defaulted to `~/.astraio/data.db` (a file the GUI never reads) and did not initialize the schema, so `run`/`collection`/`list`/`export`/`import` failed out of the box. The CLI now uses the GUI's database in the platform data directory by default and runs schema initialization and auth migrations.
+- **Gemini API key in URL** — The Gemini provider sent `?key=` in the query string, leaking the key into proxy/server logs and error messages. It now uses the `x-goog-api-key` header.
+- **WebSocket insecure-TLS warning** — Skipping certificate verification in the WebSocket settings now shows the same red warning banner as HTTP requests.
 - **Formatting and lints** — `cargo fmt` and `cargo clippy` cleanups across AI providers, UI handlers, and views.
 
 ### Tests
