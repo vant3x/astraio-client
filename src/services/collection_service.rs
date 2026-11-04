@@ -2,6 +2,7 @@ use crate::error::AppError;
 use crate::persistence::database::{
     self, Collection, CollectionFolder, CollectionRequest, SaveRequestParams,
 };
+use crate::services::secret_store::SecretStore;
 use rusqlite::Connection;
 
 pub fn get_all(conn: &Connection) -> Result<Vec<Collection>, AppError> {
@@ -25,22 +26,131 @@ pub fn create_and_refresh(conn: &Connection, name: &str) -> Result<Vec<Collectio
     get_all(conn)
 }
 
+#[allow(dead_code)]
 pub fn delete_and_refresh(conn: &Connection, id: i32) -> Result<Vec<Collection>, AppError> {
     delete(conn, id)?;
     get_all(conn)
 }
 
-pub fn update_variables(
+// ── Keyring-backed secret variables ──────────────────────────────────────────
+//
+// Variables whose key is listed in `Collection::secret_keys` never reach
+// SQLite: values are stored in the OS keyring under `collection:col_vars_<id>:<key>`
+// and blanked in the database row. `get_all_secure` fills them back in memory.
+
+pub fn secret_identifier(collection_id: i32) -> String {
+    format!("col_vars_{collection_id}")
+}
+
+fn stripped_variables(
+    variables: &[(String, String)],
+    secret_keys: &[String],
+) -> Vec<(String, String)> {
+    variables
+        .iter()
+        .map(|(key, value)| {
+            if secret_keys.contains(key) {
+                (key.clone(), String::new())
+            } else {
+                (key.clone(), value.clone())
+            }
+        })
+        .collect()
+}
+
+/// Fills blank secret variable values from the keyring (best-effort).
+pub fn restore_collection_secrets(store: &SecretStore, collection: &mut Collection) {
+    let missing: Vec<String> = collection
+        .variables
+        .iter()
+        .filter(|(key, value)| value.is_empty() && collection.secret_keys.contains(key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    for (key, value) in
+        store.load_named_secrets("collection", &secret_identifier(collection.id), &missing)
+    {
+        if let Some((_, entry)) = collection.variables.iter_mut().find(|(k, _)| *k == key) {
+            *entry = value;
+        }
+    }
+}
+
+/// Collections loaded from SQLite with keyring-backed secret values filled in.
+pub fn get_all_secure(conn: &Connection, store: &SecretStore) -> Result<Vec<Collection>, AppError> {
+    let mut collections = get_all(conn)?;
+    for collection in &mut collections {
+        restore_collection_secrets(store, collection);
+    }
+    Ok(collections)
+}
+
+/// Saves variables and the secret-key flags, keeping secret values in the OS
+/// keyring and out of SQLite.
+pub fn update_variables_secure(
     conn: &Connection,
+    store: &SecretStore,
     collection_id: i32,
     variables: &[(String, String)],
+    secret_keys: &[String],
 ) -> Result<(), AppError> {
-    let mut collections = database::get_collections(conn)?;
-    if let Some(col) = collections.iter_mut().find(|c| c.id == collection_id) {
-        col.variables = variables.to_vec();
-        database::update_collection(conn, col)?;
+    let identifier = secret_identifier(collection_id);
+
+    let secrets: Vec<(String, String)> = variables
+        .iter()
+        .filter(|(key, value)| !value.is_empty() && secret_keys.contains(key))
+        .cloned()
+        .collect();
+    store.store_named_secrets("collection", &identifier, &secrets);
+
+    // Drop keyring entries that are no longer referenced: keys untoggled since
+    // the last save plus secret keys the user emptied.
+    if let Some(previous) = database::get_collection_by_id(conn, collection_id)? {
+        let stale: Vec<String> = previous
+            .secret_keys
+            .into_iter()
+            .filter(|key| !secret_keys.contains(key))
+            .collect();
+        store.delete_named_secrets("collection", &identifier, &stale);
+    }
+    let emptied: Vec<String> = variables
+        .iter()
+        .filter(|(key, value)| value.is_empty() && secret_keys.contains(key))
+        .map(|(key, _)| key.clone())
+        .collect();
+    store.delete_named_secrets("collection", &identifier, &emptied);
+
+    if let Some(mut collection) = database::get_collection_by_id(conn, collection_id)? {
+        collection.variables = stripped_variables(variables, secret_keys);
+        collection.secret_keys = secret_keys.to_vec();
+        update(conn, &collection)?;
     }
     Ok(())
+}
+
+/// Deletes a collection and clears its keyring-backed secrets.
+pub fn delete_and_refresh_secure(
+    conn: &Connection,
+    store: &SecretStore,
+    id: i32,
+) -> Result<Vec<Collection>, AppError> {
+    let secret_keys = database::get_collection_by_id(conn, id)?
+        .map(|c| c.secret_keys)
+        .unwrap_or_default();
+    store.delete_named_secrets("collection", &secret_identifier(id), &secret_keys);
+
+    // Requests are removed by the database cascade; clear their keyring
+    // entries too so auth/proxy secrets do not linger.
+    if let Ok(request_ids) = database::get_collection_request_ids(conn, id) {
+        for request_id in request_ids {
+            store.delete_request_secrets(&format!("req_{request_id}"));
+        }
+    }
+
+    delete(conn, id)?;
+    get_all_secure(conn, store)
 }
 
 pub fn rename(conn: &Connection, collection: &Collection, new_name: &str) -> Result<(), AppError> {
@@ -170,7 +280,8 @@ mod tests {
                 name TEXT NOT NULL,
                 description TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0,
-                variables TEXT NOT NULL DEFAULT '[]'
+                variables TEXT NOT NULL DEFAULT '[]',
+                secret_keys TEXT NOT NULL DEFAULT '[]'
             )",
             [],
         )
@@ -332,6 +443,19 @@ mod tests {
         create(&conn, "Auth").unwrap();
         let cols = delete_and_refresh(&conn, col.id).unwrap();
         assert_eq!(cols.len(), 1);
+    }
+
+    #[test]
+    fn stripped_variables_blanks_flagged_keys() {
+        let variables = vec![
+            ("TOKEN".to_string(), "secret-value".to_string()),
+            ("HOST".to_string(), "example.com".to_string()),
+        ];
+        let secret_keys = vec!["TOKEN".to_string()];
+        let stripped = stripped_variables(&variables, &secret_keys);
+        assert_eq!(stripped[0], ("TOKEN".to_string(), String::new()));
+        assert_eq!(stripped[1], ("HOST".to_string(), "example.com".to_string()));
+        assert_eq!(variables[0].1, "secret-value");
     }
 
     #[test]

@@ -2,30 +2,57 @@ name: CI/CD Astraio
 
 on:
   push:
-    branches: [ main, develop, release/*, staging ]
+    branches: [ master, main, develop, release/*, staging ]
   pull_request:
-    branches: [ main, staging ]
+    branches: [ master, main, develop, staging, release/* ]
   release:
     types: [published]
 
 env:
   CARGO_TERM_COLOR: always
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
 jobs:
-  test:
-    name: Test Suite
+  version-check:
+    name: Version Consistency
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
     - uses: actions/checkout@v4
-    
+
+    - name: Check Cargo.toml vs bundle metadata
+      run: |
+        PKG_VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
+        BUNDLE_VERSION=$(awk '/^\[package\.metadata\.bundle\]/{in_section=1; next} /^\[/{in_section=0} in_section && /^version = /{gsub(/version = "|"|"|\r/,""); print; exit}' Cargo.toml)
+        echo "Cargo.toml: $PKG_VERSION | bundle: $BUNDLE_VERSION"
+        if [ "$PKG_VERSION" != "$BUNDLE_VERSION" ]; then
+          echo "::error::Version mismatch: Cargo.toml=$PKG_VERSION but [package.metadata.bundle]=$BUNDLE_VERSION"
+          exit 1
+        fi
+        if [ -f CHANGELOG.md ] && ! grep -q "## v$PKG_VERSION" CHANGELOG.md; then
+          echo "::warning::CHANGELOG.md has no section for v$PKG_VERSION"
+        fi
+
+  lint:
+    name: Lint (fmt + clippy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+    - uses: actions/checkout@v4
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
-      
-    - name: Install system dependencies (for Iced + clipboard)
+      with:
+        components: rustfmt, clippy
+
+    - name: Install system dependencies
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libglib2.0-dev libgtk-3-dev libxdo-dev
-    
+        sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi6 libxinerama-dev libglib2.0-dev libgtk-3-dev libxdo-dev
+
     - name: Cache dependencies
       uses: actions/cache@v4
       with:
@@ -33,26 +60,77 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-    
-    - name: Run tests
-      run: cargo test 
-    
+        key: ${{ runner.os }}-lint-cargo-${{ hashFiles('**/Cargo.lock') }}
+
     - name: Check formatting
       run: cargo fmt -- --check
-    
-    - name: Run clippy
-      run: cargo clippy -- -D warnings
 
-  # Build simple binaries (para desarrollo en main/develop)
+    - name: Run clippy
+      run: cargo clippy --all-targets -- -D warnings
+
+  test:
+    name: Test Suite
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Install system dependencies (Linux)
+      if: matrix.os == 'ubuntu-latest'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi6 libxinerama-dev libglib2.0-dev libgtk-3-dev libxdo-dev
+
+    - name: Cache dependencies
+      uses: actions/cache@v4
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git
+          target
+        key: ${{ runner.os }}-test-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+    - name: Run tests
+      run: cargo test --locked
+
+    - name: Run ignored keyring tests (macOS)
+      if: matrix.os == 'macos-latest'
+      run: cargo test --locked -- --ignored
+      continue-on-error: true
+
+  audit:
+    name: Security Audit
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+    - uses: actions/checkout@v4
+
+    - name: Install Rust
+      uses: dtolnay/rust-toolchain@stable
+
+    - name: Install cargo-audit
+      run: cargo install cargo-audit --locked
+
+    - name: Run cargo audit
+      run: cargo audit
+
+  # Build simple binaries (para desarrollo en master/main/develop)
   build-binaries:
     name: Build Binaries
     runs-on: ${{ matrix.os }}
-    needs: test
+    needs: [lint, test, version-check]
     if: |
-      (github.event_name == 'push' && 
+      (github.event_name == 'push' &&
        (github.ref == 'refs/heads/master' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop')) ||
       github.event_name == 'pull_request'
+    timeout-minutes: 90
     strategy:
       fail-fast: false # No cancelar otros jobs si uno falla
       matrix:
@@ -72,18 +150,18 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
       with:
         targets: ${{ matrix.target }}
-    
+
     - name: Install Linux dependencies
       if: matrix.os == 'ubuntu-latest'
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libglib2.0-dev libgtk-3-dev libxdo-dev
-    
+        sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi6 libxinerama-dev libglib2.0-dev libgtk-3-dev libxdo-dev
+
     - name: Cache dependencies
       uses: actions/cache@v4
       with:
@@ -92,22 +170,30 @@ jobs:
           ~/.cargo/git
           target
         key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-    
+
     - name: Build release
-      run: cargo build --release --target ${{ matrix.target }}
-    
+      run: cargo build --release --locked --target ${{ matrix.target }}
+
+    - name: Smoke test binary
+      shell: bash
+      run: |
+        BIN="target/${{ matrix.target }}/release/astraio-client"
+        if [ "${{ matrix.os }}" = "windows-latest" ]; then BIN="${BIN}.exe"; fi
+        "$BIN" --version
+        "$BIN" --help
+
     - name: Package binary (Unix)
       if: matrix.os != 'windows-latest'
       run: |
         cd target/${{ matrix.target }}/release
         tar -czf ../../../astraio-client-${{ matrix.name }}-binary.tar.gz astraio-client
-    
+
     - name: Package binary (Windows)
       if: matrix.os == 'windows-latest'
       run: |
         cd target/${{ matrix.target }}/release
         7z a ../../../astraio-client-${{ matrix.name }}-binary.zip astraio-client.exe
-    
+
     - name: Upload binary artifacts
       uses: actions/upload-artifact@v4
       with:
@@ -115,15 +201,17 @@ jobs:
         path: |
           astraio-client-*-binary.tar.gz
           astraio-client-*-binary.zip
+        if-no-files-found: error
 
   # Build native packages (para ramas release/* y releases oficiales)
   build-packages:
     name: Build Native Packages
     runs-on: ${{ matrix.os }}
-    needs: test
+    needs: [lint, test, version-check]
     if: |
       github.event_name == 'release' ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/'))
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -137,10 +225,10 @@ jobs:
 
     steps:
     - uses: actions/checkout@v4
-    
+
     - name: Install Rust
       uses: dtolnay/rust-toolchain@stable
-    
+
     - name: Install cargo-bundle
       run: cargo install cargo-bundle
 
@@ -161,8 +249,8 @@ jobs:
       if: matrix.os == 'ubuntu-latest'
       run: |
         sudo apt-get update
-        sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev build-essential libglib2.0-dev libgtk-3-dev libxdo-dev
-    
+        sudo apt-get install -y libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi6 libxinerama-dev build-essential libglib2.0-dev libgtk-3-dev libxdo-dev
+
     - name: Cache dependencies
       uses: actions/cache@v4
       with:
@@ -171,11 +259,11 @@ jobs:
           ~/.cargo/git
           target
         key: ${{ runner.os }}-bundle-cargo-${{ hashFiles('**/Cargo.lock') }}
-    
+
     - name: Build native package (non-Windows)
       if: matrix.os != 'windows-latest'
-      run: cargo bundle --release 
-    
+      run: cargo bundle --release --locked
+
     - name: Build native package (Windows)
       if: matrix.os == 'windows-latest'
       run: cargo wix -v
@@ -190,6 +278,17 @@ jobs:
         cd target/release/bundle/osx
         tar -czf Astraio.app.tgz Astraio.app
 
+    - name: Generate checksums
+      shell: bash
+      run: |
+        mkdir -p checksums
+        for f in target/release/bundle/deb/*.deb target/release/bundle/rpm/*.rpm target/release/bundle/osx/*.app.tgz target/wix/*.msi; do
+          if [ -f "$f" ]; then
+            (cd "$(dirname "$f")" && shasum -a 256 "$(basename "$f")") >> checksums/sha256sums.txt
+          fi
+        done
+        cat checksums/sha256sums.txt || true
+
     - name: Upload package artifacts
       uses: actions/upload-artifact@v4
       with:
@@ -199,7 +298,8 @@ jobs:
           target/release/bundle/rpm/*.rpm
           target/release/bundle/osx/*.app.tgz
           target/wix/*.msi
-        if-no-files-found: ignore
+          checksums/sha256sums.txt
+        if-no-files-found: error
 
   # Upload a release solo cuando hay packages
   upload-release:
@@ -209,12 +309,13 @@ jobs:
     if: github.event_name == 'release'
     permissions:
       contents: write
+    timeout-minutes: 15
     steps:
     - name: Download all package artifacts
       uses: actions/download-artifact@v4
       with:
         path: artifacts
-    
+
     - name: Upload to release
       uses: softprops/action-gh-release@v2
       with:
@@ -228,16 +329,17 @@ jobs:
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
     permissions:
       contents: write
+    timeout-minutes: 15
     steps:
     - name: Download all package artifacts
       uses: actions/download-artifact@v4
       with:
         path: artifacts
-    
+
     - name: Get branch name
       id: get_branch
       run: echo "name=${GITHUB_REF#refs/heads/}" >> $GITHUB_OUTPUT
-    
+
     - name: Create pre-release
       uses: softprops/action-gh-release@v2
       with:

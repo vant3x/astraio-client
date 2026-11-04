@@ -1,5 +1,5 @@
 use crate::persistence::database::CollectionRequest;
-use crate::ui::theme::ThemeColors;
+use crate::ui::theme::{self, ThemePalette};
 use iced::{
     widget::{button, column, container, progress_bar, row, scrollable, text},
     Alignment, Element, Length, Padding, Renderer, Theme,
@@ -122,15 +122,17 @@ impl CollectionRunnerState {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
+    pub fn view(&self, theme: &Theme) -> Element<'_, Message, Theme, Renderer> {
+        let c = theme::palette(theme);
+
         let progress = self.progress();
         let completed = self.results.len();
 
         let header = row![
-            lucide::play().size(14).color(ThemeColors::ACCENT),
+            lucide::play().size(14).color(c.accent),
             text(format!("Collection Runner: {}", self.collection_name))
                 .size(13)
-                .color(ThemeColors::TEXT_PRIMARY),
+                .color(c.text_primary),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -138,17 +140,14 @@ impl CollectionRunnerState {
         let progress_row = row![
             progress_bar(0.0..=1.0, progress)
                 .girth(Length::Fixed(8.0))
-                .style(|_theme: &Theme| iced::widget::progress_bar::Style {
-                    background: iced::Background::Color(ThemeColors::BG_DARK),
-                    bar: iced::Background::Color(ThemeColors::ACCENT),
-                    border: iced::Border::default()
-                        .rounded(4)
-                        .color(ThemeColors::BORDER)
-                        .width(1),
+                .style(move |_theme: &Theme| iced::widget::progress_bar::Style {
+                    background: iced::Background::Color(c.bg_dark),
+                    bar: iced::Background::Color(c.accent),
+                    border: iced::Border::default().rounded(4).color(c.border).width(1),
                 }),
             text(format!("{}/{}", completed, self.total))
                 .size(11)
-                .color(ThemeColors::TEXT_SECONDARY),
+                .color(c.text_secondary),
         ]
         .spacing(8)
         .align_y(Alignment::Center)
@@ -157,53 +156,52 @@ impl CollectionRunnerState {
         let mut results_col = column![].spacing(2);
         for (idx, req) in self.requests.iter().enumerate() {
             let status = self.status_for_index(idx);
-            results_col = results_col.push(self.render_request_row(req, idx, &status));
+            results_col = results_col.push(self.render_request_row(req, idx, &status, c));
         }
 
         let results_scroll = scrollable(results_col).height(Length::Fixed(300.0));
 
         let controls = row![
-            text("Delay (ms):")
-                .size(11)
-                .color(ThemeColors::TEXT_SECONDARY),
+            text("Delay (ms):").size(11).color(c.text_secondary),
             iced::widget::text_input("0", &self.delay_ms)
                 .on_input(Message::DelayChanged)
                 .size(11)
                 .padding(Padding::from([3, 6]))
                 .width(Length::Fixed(60.0))
-                .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                    let border_color = match status {
-                        iced::widget::text_input::Status::Focused { .. } => ThemeColors::ACCENT,
-                        _ => ThemeColors::BORDER,
-                    };
-                    iced::widget::text_input::Style {
-                        background: iced::Background::Color(ThemeColors::BG_DARK),
-                        border: iced::Border::default()
-                            .rounded(4)
-                            .color(border_color)
-                            .width(1),
-                        icon: ThemeColors::TEXT_MUTED,
-                        placeholder: ThemeColors::TEXT_DIM,
-                        value: ThemeColors::TEXT_PRIMARY,
-                        selection: ThemeColors::ACCENT_DIM,
+                .style(
+                    move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                        let border_color = match status {
+                            iced::widget::text_input::Status::Focused { .. } => c.accent,
+                            _ => c.border,
+                        };
+                        iced::widget::text_input::Style {
+                            background: iced::Background::Color(c.bg_dark),
+                            border: iced::Border::default()
+                                .rounded(4)
+                                .color(border_color)
+                                .width(1),
+                            icon: c.text_muted,
+                            placeholder: c.text_dim,
+                            value: c.text_primary,
+                            selection: c.accent_dim,
+                        }
                     }
-                }),
+                ),
             iced::widget::checkbox::Checkbox::new(self.stop_on_failure)
                 .label("Stop on failure")
                 .on_toggle(Message::ToggleStopOnFailure)
                 .size(12)
                 .text_size(11)
-                .style(|_theme: &Theme, _status: iced::widget::checkbox::Status| {
-                    iced::widget::checkbox::Style {
-                        background: iced::Background::Color(ThemeColors::BG_DARK),
-                        icon_color: ThemeColors::ACCENT,
-                        border: iced::Border::default()
-                            .rounded(3)
-                            .color(ThemeColors::BORDER)
-                            .width(1),
-                        text_color: Some(ThemeColors::TEXT_SECONDARY),
+                .style(
+                    move |_theme: &Theme, _status: iced::widget::checkbox::Status| {
+                        iced::widget::checkbox::Style {
+                            background: iced::Background::Color(c.bg_dark),
+                            icon_color: c.accent,
+                            border: iced::Border::default().rounded(3).color(c.border).width(1),
+                            text_color: Some(c.text_secondary),
+                        }
                     }
-                }),
+                ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -211,11 +209,7 @@ impl CollectionRunnerState {
         let summary = if self.is_running {
             text("").size(11)
         } else {
-            let summary_color = if self.failed == 0 {
-                ThemeColors::SUCCESS
-            } else {
-                ThemeColors::ERROR
-            };
+            let summary_color = if self.failed == 0 { c.success } else { c.error };
             text(format!(
                 "Total: {}  Passed: {}  Failed: {}",
                 self.total, self.passed, self.failed
@@ -260,12 +254,9 @@ impl CollectionRunnerState {
         )
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(|_theme: &Theme| iced::widget::container::Style {
-            background: Some(iced::Background::Color(ThemeColors::BG_DARK)),
-            border: iced::Border::default()
-                .rounded(6)
-                .color(ThemeColors::BORDER)
-                .width(1),
+        .style(move |_theme: &Theme| iced::widget::container::Style {
+            background: Some(iced::Background::Color(c.bg_dark)),
+            border: iced::Border::default().rounded(6).color(c.border).width(1),
             ..Default::default()
         })
         .into()
@@ -276,33 +267,26 @@ impl CollectionRunnerState {
         req: &CollectionRequest,
         idx: usize,
         status: &RunStatus,
+        c: ThemePalette,
     ) -> Element<'_, Message, Theme, Renderer> {
-        let method_color = crate::ui::theme::method_color(&req.method);
+        let method_color = c.method_color(&req.method);
 
         let (icon, status_color, status_text) = match status {
             RunStatus::Pending => (
-                lucide::circle().size(10).color(ThemeColors::TEXT_MUTED),
-                ThemeColors::TEXT_MUTED,
+                lucide::circle().size(10).color(c.text_muted),
+                c.text_muted,
                 "---",
             ),
-            RunStatus::Running => (
-                lucide::loader().size(10).color(ThemeColors::ACCENT),
-                ThemeColors::ACCENT,
-                "...",
-            ),
+            RunStatus::Running => (lucide::loader().size(10).color(c.accent), c.accent, "..."),
             RunStatus::Passed => (
-                lucide::circle_check().size(10).color(ThemeColors::SUCCESS),
-                ThemeColors::SUCCESS,
+                lucide::circle_check().size(10).color(c.success),
+                c.success,
                 "Pass",
             ),
-            RunStatus::Failed => (
-                lucide::circle_x().size(10).color(ThemeColors::ERROR),
-                ThemeColors::ERROR,
-                "Fail",
-            ),
+            RunStatus::Failed => (lucide::circle_x().size(10).color(c.error), c.error, "Fail"),
             RunStatus::Cancelled => (
-                lucide::ban().size(10).color(ThemeColors::TEXT_MUTED),
-                ThemeColors::TEXT_MUTED,
+                lucide::ban().size(10).color(c.text_muted),
+                c.text_muted,
                 "Skip",
             ),
         };
@@ -317,11 +301,11 @@ impl CollectionRunnerState {
 
             row![
                 text(status_str).size(10).color(status_color),
-                text(duration_str).size(10).color(ThemeColors::TEXT_MUTED),
+                text(duration_str).size(10).color(c.text_muted),
                 if error_str.is_empty() {
                     text("").size(9)
                 } else {
-                    text(error_str).size(9).color(ThemeColors::ERROR)
+                    text(error_str).size(9).color(c.error)
                 },
             ]
             .spacing(6)
@@ -333,9 +317,7 @@ impl CollectionRunnerState {
         row![
             icon,
             text(req.method.clone()).size(10).color(method_color),
-            text(req.name.clone())
-                .size(11)
-                .color(ThemeColors::TEXT_PRIMARY),
+            text(req.name.clone()).size(11).color(c.text_primary),
             result_info,
             text(status_text).size(10).color(status_color),
         ]

@@ -57,7 +57,7 @@ muda = { version = "0.17", default-features = false }
 muda = { version = "0.17", features = ["gtk"] }
 
 [dependencies.zbus]
-version = ">=5.0, <5.12"
+version = "5"
 default-features = false
 features = ["tokio"]
 

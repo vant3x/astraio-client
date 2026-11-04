@@ -124,7 +124,13 @@ impl MockState {
 }
 
 pub struct AiStreamState {
-    pub receiver: Option<Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<String>>>>>,
+    pub receiver: Option<
+        Arc<
+            tokio::sync::Mutex<
+                Option<tokio::sync::mpsc::Receiver<crate::ai::types::AiStreamEvent>>,
+            >,
+        >,
+    >,
     pub stream_id: u64,
 }
 
@@ -136,12 +142,31 @@ impl AiStreamState {
         }
     }
 
+    pub fn begin(&mut self) -> u64 {
+        self.stream_id += 1;
+        self.receiver = None;
+        self.stream_id
+    }
+
     pub fn set_receiver(
         &mut self,
-        rx: Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<String>>>>,
-    ) {
-        self.stream_id += 1;
+        stream_id: u64,
+        rx: Arc<
+            tokio::sync::Mutex<
+                Option<tokio::sync::mpsc::Receiver<crate::ai::types::AiStreamEvent>>,
+            >,
+        >,
+    ) -> bool {
+        if self.stream_id != stream_id {
+            return false;
+        }
         self.receiver = Some(rx);
+        true
+    }
+
+    pub fn clear(&mut self) {
+        self.stream_id += 1;
+        self.receiver = None;
     }
 }
 
@@ -158,6 +183,21 @@ mod tests {
     fn receiver() -> HttpStreamReceiver {
         let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(Mutex::new(Some(rx)))
+    }
+
+    #[test]
+    fn ai_stream_rejects_receivers_from_cancelled_generations() {
+        let mut state = AiStreamState::new();
+        let cancelled = state.begin();
+        state.clear();
+        let current = state.begin();
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
+        let receiver = Arc::new(tokio::sync::Mutex::new(Some(rx)));
+
+        assert!(!state.set_receiver(cancelled, receiver.clone()));
+        assert!(state.receiver.is_none());
+        assert!(state.set_receiver(current, receiver));
+        assert!(state.receiver.is_some());
     }
 
     #[test]

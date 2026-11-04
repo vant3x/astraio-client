@@ -1,8 +1,8 @@
-use crate::persistence::database::RequestHistoryEntry;
-use crate::ui::theme::{self, ThemeColors};
+use crate::persistence::database::{RequestHistoryEntry, RequestHistorySummary};
+use crate::ui::theme::{self, ThemePalette};
 use iced::{
     widget::{button, column, container, row, scrollable, text, text_input},
-    Alignment, Color, Element, Length, Padding, Renderer, Theme,
+    Alignment, Element, Length, Padding, Renderer, Theme,
 };
 use iced_aw::ContextMenu;
 use iced_fonts::lucide;
@@ -25,11 +25,15 @@ pub enum Message {
 
 #[derive(Debug, Default)]
 pub struct HistoryView {
-    pub entries: Vec<RequestHistoryEntry>,
+    /// Only metadata is kept in memory; full payloads are fetched on demand.
+    pub entries: Vec<RequestHistorySummary>,
     pub selected_index: Option<usize>,
     pub search_query: String,
     pub filter_method: String,
     pub viewing_response: Option<RequestHistoryEntry>,
+    /// Parsed copy of `viewing_response.response_data`, computed once when the
+    /// panel opens instead of re-parsing up to 50 KB of JSON every frame.
+    viewing_response_parsed: Option<crate::http_client::response::HttpResponse>,
     pub pending_delete_entry: Option<i32>,
     pub pending_clear_history: bool,
 }
@@ -42,9 +46,48 @@ impl Clone for HistoryView {
             search_query: self.search_query.clone(),
             filter_method: self.filter_method.clone(),
             viewing_response: self.viewing_response.clone(),
+            viewing_response_parsed: self.viewing_response_parsed.clone(),
             pending_delete_entry: self.pending_delete_entry,
             pending_clear_history: self.pending_clear_history,
         }
+    }
+}
+
+impl HistoryView {
+    /// Replaces the entry list with lightweight summaries.
+    pub fn set_entries(&mut self, entries: Vec<RequestHistorySummary>) {
+        self.entries = entries;
+    }
+
+    /// Inserts a new entry at the top (most recent first), trimming to 200.
+    pub fn push_entry(&mut self, entry: RequestHistoryEntry) {
+        let data = entry.request_data.as_deref().unwrap_or_default();
+        self.entries.insert(
+            0,
+            RequestHistorySummary {
+                id: entry.id,
+                method: entry.method,
+                url: entry.url,
+                status: entry.status,
+                duration_ms: entry.duration_ms,
+                timestamp: entry.timestamp,
+                has_body: data.contains("\"body\":"),
+                has_auth: data.contains("\"auth_type\":"),
+            },
+        );
+        if self.entries.len() > 200 {
+            self.entries.pop();
+        }
+    }
+
+    /// Shows a full entry in the response/details panel.
+    pub fn show_response(&mut self, entry: Option<RequestHistoryEntry>) {
+        self.viewing_response_parsed = entry.as_ref().and_then(|entry| {
+            entry.response_data.as_ref().and_then(|data| {
+                serde_json::from_str::<crate::http_client::response::HttpResponse>(data).ok()
+            })
+        });
+        self.viewing_response = entry;
     }
 }
 
@@ -53,33 +96,11 @@ impl HistoryView {
         Self::default()
     }
 
-    fn filtered_entries(&self) -> Vec<&RequestHistoryEntry> {
-        self.entries
-            .iter()
-            .filter(|e| {
-                let matches_search = if self.search_query.is_empty() {
-                    true
-                } else {
-                    let q = self.search_query.to_lowercase();
-                    e.url.to_lowercase().contains(&q)
-                        || e.method.to_lowercase().contains(&q)
-                        || e.request_data
-                            .as_ref()
-                            .map(|d| d.to_lowercase().contains(&q))
-                            .unwrap_or(false)
-                        || e.response_data
-                            .as_ref()
-                            .map(|d| d.to_lowercase().contains(&q))
-                            .unwrap_or(false)
-                };
-                let matches_method = if self.filter_method.is_empty() {
-                    true
-                } else {
-                    e.method.eq_ignore_ascii_case(&self.filter_method)
-                };
-                matches_search && matches_method
-            })
-            .collect()
+    fn filtered_entries(&self) -> Vec<&RequestHistorySummary> {
+        // The database already applied both the FTS query and the method
+        // filter. Filtering again here would scan payloads that are no longer
+        // in memory and drop body-only matches.
+        self.entries.iter().collect()
     }
 
     pub fn update(&mut self, message: Message) -> Option<i32> {
@@ -100,6 +121,7 @@ impl HistoryView {
                     .unwrap_or(false)
                 {
                     self.viewing_response = None;
+                    self.viewing_response_parsed = None;
                 }
                 None
             }
@@ -118,6 +140,7 @@ impl HistoryView {
                 self.search_query.clear();
                 self.filter_method.clear();
                 self.viewing_response = None;
+                self.viewing_response_parsed = None;
                 None
             }
             Message::CancelClearHistory => {
@@ -137,19 +160,22 @@ impl HistoryView {
                 None
             }
             Message::ExportHistory => None,
-            Message::ViewResponse(entry_id) => {
-                self.viewing_response = self.entries.iter().find(|e| e.id == entry_id).cloned();
-                None
-            }
+            // The handler fetches the full row and calls `show_response`.
+            Message::ViewResponse(_) => None,
             Message::CloseResponse => {
                 self.viewing_response = None;
+                self.viewing_response_parsed = None;
                 None
             }
         }
     }
 
-    fn build_response_panel(entry: &RequestHistoryEntry) -> Element<'_, Message, Theme, Renderer> {
-        let status_color = theme::status_color(entry.status.unwrap_or(0));
+    fn build_response_panel<'a>(
+        entry: &'a RequestHistoryEntry,
+        parsed: Option<&'a crate::http_client::response::HttpResponse>,
+        c: ThemePalette,
+    ) -> Element<'a, Message, Theme, Renderer> {
+        let status_color = c.status_color(entry.status.unwrap_or(0));
         let status_text = match entry.status {
             Some(s) => format!("{} {}", s, theme::status_label(s)),
             None => "N/A".to_string(),
@@ -161,13 +187,10 @@ impl HistoryView {
 
         let close_btn = button(row![lucide::x().size(12), text(" Close").size(11)].spacing(2))
             .padding(Padding::from([4, 10]))
-            .style(|_theme, _status| button::Style {
-                background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                text_color: ThemeColors::TEXT_SECONDARY,
-                border: iced::Border::default()
-                    .rounded(4)
-                    .color(ThemeColors::BORDER)
-                    .width(1),
+            .style(move |_theme, _status| button::Style {
+                background: Some(iced::Background::Color(c.bg_light)),
+                text_color: c.text_secondary,
+                border: iced::Border::default().rounded(4).color(c.border).width(1),
                 ..button::Style::default()
             })
             .on_press(Message::CloseResponse);
@@ -176,8 +199,8 @@ impl HistoryView {
             text("Response Details").size(14).color(status_color),
             text(format!("  {}  ", status_text))
                 .size(12)
-                .color(ThemeColors::TEXT_SECONDARY),
-            text(duration_text).size(11).color(ThemeColors::TEXT_MUTED),
+                .color(c.text_secondary),
+            text(duration_text).size(11).color(c.text_muted),
             close_btn,
         ]
         .spacing(8)
@@ -185,158 +208,131 @@ impl HistoryView {
 
         let mut response_content = column![header].spacing(8);
 
-        if let Some(response_data) = &entry.response_data {
-            if let Ok(resp) =
-                serde_json::from_str::<crate::http_client::response::HttpResponse>(response_data)
-            {
-                let headers = resp.headers.clone();
-                let body = resp.body.clone();
-                let size = resp.size;
+        if let Some(resp) = parsed {
+            let headers = resp.headers.clone();
+            let body = resp.body.clone();
+            let size = resp.size;
 
-                if !headers.is_empty() {
-                    let mut headers_col = column![].spacing(3);
-                    for (k, v) in headers {
-                        headers_col = headers_col.push(
-                            row![
-                                text(k.to_string())
-                                    .size(11)
-                                    .color(ThemeColors::ACCENT)
-                                    .font(iced::Font {
-                                        weight: iced::font::Weight::Medium,
-                                        ..iced::font::Font::default()
-                                    }),
-                                text(": ").size(11).color(ThemeColors::TEXT_MUTED),
-                                text(v).size(11).color(ThemeColors::TEXT_PRIMARY),
-                            ]
-                            .spacing(0),
-                        );
-                    }
-                    response_content = response_content
-                        .push(text("Headers").size(12).color(ThemeColors::TEXT_SECONDARY))
-                        .push(
-                            container(scrollable(headers_col).height(Length::Fixed(140.0)))
-                                .padding(8)
-                                .style(|_theme: &Theme| iced::widget::container::Style {
-                                    background: Some(iced::Background::Color(ThemeColors::BG_DARK)),
-                                    border: iced::Border::default()
-                                        .rounded(6)
-                                        .color(ThemeColors::BORDER)
-                                        .width(1),
-                                    ..iced::widget::container::Style::default()
-                                }),
-                        );
-                }
-
-                let body_display: String = body.chars().take(2000).collect();
-                let body_truncated = if body.len() > 2000 {
-                    format!("{}...", body_display)
-                } else {
-                    body_display
-                };
-                let size_label = if size > 1024 {
-                    format!("{:.1} KB", size as f64 / 1024.0)
-                } else {
-                    format!("{} B", size)
-                };
-                response_content = response_content
-                    .push(
-                        text(format!("Body ({})", size_label))
-                            .size(12)
-                            .color(ThemeColors::TEXT_SECONDARY),
-                    )
-                    .push(
-                        container(scrollable(
-                            text(body_truncated)
+            if !headers.is_empty() {
+                let mut headers_col = column![].spacing(3);
+                for (k, v) in headers {
+                    headers_col = headers_col.push(
+                        row![
+                            text(k.to_string())
                                 .size(11)
-                                .font(iced::Font::MONOSPACE)
-                                .color(ThemeColors::TEXT_PRIMARY),
-                        ))
-                        .height(Length::Fixed(200.0))
-                        .padding(8)
-                        .style(|_theme: &Theme| {
-                            iced::widget::container::Style {
-                                background: Some(iced::Background::Color(ThemeColors::BG_DARK)),
-                                border: iced::Border::default()
-                                    .rounded(6)
-                                    .color(ThemeColors::BORDER)
-                                    .width(1),
-                                ..iced::widget::container::Style::default()
-                            }
-                        }),
+                                .color(c.accent)
+                                .font(iced::Font {
+                                    weight: iced::font::Weight::Medium,
+                                    ..iced::font::Font::default()
+                                }),
+                            text(": ").size(11).color(c.text_muted),
+                            text(v).size(11).color(c.text_primary),
+                        ]
+                        .spacing(0),
                     );
-            } else {
+                }
                 response_content = response_content
+                    .push(text("Headers").size(12).color(c.text_secondary))
                     .push(
-                        text("Response data (raw)")
-                            .size(12)
-                            .color(ThemeColors::TEXT_SECONDARY),
-                    )
-                    .push(
-                        container(scrollable(
-                            text(response_data).size(11).font(iced::Font::MONOSPACE),
-                        ))
-                        .height(Length::Fixed(200.0))
-                        .padding(8)
-                        .style(|_theme: &Theme| {
-                            iced::widget::container::Style {
-                                background: Some(iced::Background::Color(ThemeColors::BG_DARK)),
-                                border: iced::Border::default()
-                                    .rounded(6)
-                                    .color(ThemeColors::BORDER)
-                                    .width(1),
+                        container(scrollable(headers_col).height(Length::Fixed(140.0)))
+                            .padding(8)
+                            .style(move |_theme: &Theme| iced::widget::container::Style {
+                                background: Some(iced::Background::Color(c.bg_dark)),
+                                border: iced::Border::default().rounded(6).color(c.border).width(1),
                                 ..iced::widget::container::Style::default()
-                            }
-                        }),
+                            }),
                     );
             }
+
+            let body_display: String = body.chars().take(2000).collect();
+            let body_truncated = if body.len() > 2000 {
+                format!("{}...", body_display)
+            } else {
+                body_display
+            };
+            let size_label = if size > 1024 {
+                format!("{:.1} KB", size as f64 / 1024.0)
+            } else {
+                format!("{} B", size)
+            };
+            response_content = response_content
+                .push(
+                    text(format!("Body ({})", size_label))
+                        .size(12)
+                        .color(c.text_secondary),
+                )
+                .push(
+                    container(scrollable(
+                        text(body_truncated)
+                            .size(11)
+                            .font(iced::Font::MONOSPACE)
+                            .color(c.text_primary),
+                    ))
+                    .height(Length::Fixed(200.0))
+                    .padding(8)
+                    .style(move |_theme: &Theme| {
+                        iced::widget::container::Style {
+                            background: Some(iced::Background::Color(c.bg_dark)),
+                            border: iced::Border::default().rounded(6).color(c.border).width(1),
+                            ..iced::widget::container::Style::default()
+                        }
+                    }),
+                );
+        } else if let Some(response_data) = &entry.response_data {
+            response_content = response_content
+                .push(text("Response data (raw)").size(12).color(c.text_secondary))
+                .push(
+                    container(scrollable(
+                        text(response_data).size(11).font(iced::Font::MONOSPACE),
+                    ))
+                    .height(Length::Fixed(200.0))
+                    .padding(8)
+                    .style(move |_theme: &Theme| {
+                        iced::widget::container::Style {
+                            background: Some(iced::Background::Color(c.bg_dark)),
+                            border: iced::Border::default().rounded(6).color(c.border).width(1),
+                            ..iced::widget::container::Style::default()
+                        }
+                    }),
+                );
         } else {
-            response_content = response_content.push(
-                text("No response data stored")
-                    .size(12)
-                    .color(ThemeColors::TEXT_MUTED),
-            );
+            response_content =
+                response_content.push(text("No response data stored").size(12).color(c.text_muted));
         }
 
         container(response_content)
             .padding(12)
-            .style(|_theme: &Theme| iced::widget::container::Style {
-                background: Some(iced::Background::Color(ThemeColors::BG_MEDIUM)),
-                border: iced::Border::default()
-                    .rounded(8)
-                    .color(ThemeColors::BORDER)
-                    .width(1),
+            .style(move |_theme: &Theme| iced::widget::container::Style {
+                background: Some(iced::Background::Color(c.bg_medium)),
+                border: iced::Border::default().rounded(8).color(c.border).width(1),
                 ..iced::widget::container::Style::default()
             })
             .width(Length::Fill)
             .into()
     }
 
-    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
+    pub fn view(&self, theme: &Theme) -> Element<'_, Message, Theme, Renderer> {
+        let c = theme::palette(theme);
+
         // ── Clear button with confirmation ──
         let clear_button: Element<'_, Message, Theme, Renderer> = if self.pending_clear_history {
             row![
-                text("Clear all?").size(12).color(ThemeColors::ERROR),
+                text("Clear all?").size(12).color(c.error),
                 button(row![lucide::check().size(11), text(" Yes").size(11)].spacing(2),)
                     .padding(Padding::from([3, 8]))
-                    .style(|_theme, _status| button::Style {
-                        background: Some(iced::Background::Color(ThemeColors::ERROR_DIM)),
-                        text_color: ThemeColors::ERROR,
-                        border: iced::Border::default()
-                            .rounded(4)
-                            .color(ThemeColors::ERROR)
-                            .width(1),
+                    .style(move |_theme, _status| button::Style {
+                        background: Some(iced::Background::Color(c.error_dim)),
+                        text_color: c.error,
+                        border: iced::Border::default().rounded(4).color(c.error).width(1),
                         ..button::Style::default()
                     })
                     .on_press(Message::ConfirmClearHistory),
                 button(row![lucide::x().size(11), text(" No").size(11)].spacing(2),)
                     .padding(Padding::from([3, 8]))
-                    .style(|_theme, _status| button::Style {
-                        background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                        text_color: ThemeColors::TEXT_SECONDARY,
-                        border: iced::Border::default()
-                            .rounded(4)
-                            .color(ThemeColors::BORDER)
-                            .width(1),
+                    .style(move |_theme, _status| button::Style {
+                        background: Some(iced::Background::Color(c.bg_light)),
+                        text_color: c.text_secondary,
+                        border: iced::Border::default().rounded(4).color(c.border).width(1),
                         ..button::Style::default()
                     })
                     .on_press(Message::CancelClearHistory),
@@ -347,17 +343,14 @@ impl HistoryView {
         } else {
             button(row![lucide::trash().size(13), text(" Clear").size(12)].spacing(4))
                 .padding(Padding::from([5, 10]))
-                .style(|_theme, _status| button::Style {
-                    background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
+                .style(move |_theme, _status| button::Style {
+                    background: Some(iced::Background::Color(c.bg_light)),
                     text_color: if self.entries.is_empty() {
-                        ThemeColors::TEXT_DIM
+                        c.text_dim
                     } else {
-                        ThemeColors::TEXT_SECONDARY
+                        c.text_secondary
                     },
-                    border: iced::Border::default()
-                        .rounded(4)
-                        .color(ThemeColors::BORDER)
-                        .width(1),
+                    border: iced::Border::default().rounded(4).color(c.border).width(1),
                     ..button::Style::default()
                 })
                 .on_press_maybe(if self.entries.is_empty() {
@@ -371,17 +364,14 @@ impl HistoryView {
         let export_button: Element<'_, Message, Theme, Renderer> =
             button(row![lucide::download().size(13), text(" Export").size(12)].spacing(4))
                 .padding(Padding::from([5, 10]))
-                .style(|_theme, _status| button::Style {
-                    background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
+                .style(move |_theme, _status| button::Style {
+                    background: Some(iced::Background::Color(c.bg_light)),
                     text_color: if self.entries.is_empty() {
-                        ThemeColors::TEXT_DIM
+                        c.text_dim
                     } else {
-                        ThemeColors::TEXT_SECONDARY
+                        c.text_secondary
                     },
-                    border: iced::Border::default()
-                        .rounded(4)
-                        .color(ThemeColors::BORDER)
-                        .width(1),
+                    border: iced::Border::default().rounded(4).color(c.border).width(1),
                     ..button::Style::default()
                 })
                 .on_press_maybe(if self.entries.is_empty() {
@@ -393,7 +383,7 @@ impl HistoryView {
 
         // ── Header ──
         let header = row![
-            text("History").size(16).color(ThemeColors::TEXT_PRIMARY),
+            text("History").size(16).color(c.text_primary),
             clear_button,
             export_button,
         ]
@@ -405,32 +395,34 @@ impl HistoryView {
             .on_input(Message::SearchChanged)
             .padding(Padding::from([8, 10]))
             .width(Length::Fill)
-            .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                let border_color = match status {
-                    iced::widget::text_input::Status::Focused { .. } => ThemeColors::ACCENT,
-                    _ => ThemeColors::BORDER,
-                };
-                iced::widget::text_input::Style {
-                    background: iced::Background::Color(ThemeColors::BG_DARK),
-                    border: iced::Border::default()
-                        .rounded(6)
-                        .color(border_color)
-                        .width(1),
-                    icon: ThemeColors::TEXT_MUTED,
-                    placeholder: ThemeColors::TEXT_DIM,
-                    value: ThemeColors::TEXT_PRIMARY,
-                    selection: ThemeColors::ACCENT_DIM,
-                }
-            });
+            .style(
+                move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                    let border_color = match status {
+                        iced::widget::text_input::Status::Focused { .. } => c.accent,
+                        _ => c.border,
+                    };
+                    iced::widget::text_input::Style {
+                        background: iced::Background::Color(c.bg_dark),
+                        border: iced::Border::default()
+                            .rounded(6)
+                            .color(border_color)
+                            .width(1),
+                        icon: c.text_muted,
+                        placeholder: c.text_dim,
+                        value: c.text_primary,
+                        selection: c.accent_dim,
+                    }
+                },
+            );
 
         // ── Method filter buttons ──
         let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
         let mut filter_buttons = row![].spacing(4);
         for method in methods {
             let is_active = self.filter_method.eq_ignore_ascii_case(method);
-            let method_col = theme::method_color(method);
+            let method_col = c.method_color(method);
             let btn = button(text(method).size(10).color(if is_active {
-                ThemeColors::TEXT_PRIMARY
+                c.text_primary
             } else {
                 method_col
             }))
@@ -438,8 +430,8 @@ impl HistoryView {
             .style(move |_theme, _status| {
                 if is_active {
                     button::Style {
-                        background: Some(iced::Background::Color(theme::method_color_dim(method))),
-                        text_color: ThemeColors::TEXT_PRIMARY,
+                        background: Some(iced::Background::Color(c.method_badge_bg(method))),
+                        text_color: c.text_primary,
                         border: iced::Border::default()
                             .rounded(4)
                             .color(method_col)
@@ -448,12 +440,9 @@ impl HistoryView {
                     }
                 } else {
                     button::Style {
-                        background: Some(iced::Background::Color(ThemeColors::BG_DARK)),
+                        background: Some(iced::Background::Color(c.bg_dark)),
                         text_color: method_col,
-                        border: iced::Border::default()
-                            .rounded(4)
-                            .color(ThemeColors::BORDER)
-                            .width(1),
+                        border: iced::Border::default().rounded(4).color(c.border).width(1),
                         ..button::Style::default()
                     }
                 }
@@ -462,14 +451,16 @@ impl HistoryView {
             filter_buttons = filter_buttons.push(btn);
         }
 
-        let count = self.filtered_entries().len();
+        // Filter once per frame and reuse for both the counter and the list.
+        let filtered = self.filtered_entries();
+        let count = filtered.len();
         let total = self.entries.len();
         let count_text = text(format!("{}/{}", count, total))
             .size(10)
-            .color(ThemeColors::TEXT_MUTED);
+            .color(c.text_muted);
 
         let filter_row = row![
-            text("Filter:").size(11).color(ThemeColors::TEXT_SECONDARY),
+            text("Filter:").size(11).color(c.text_secondary),
             filter_buttons,
             count_text,
         ]
@@ -484,13 +475,13 @@ impl HistoryView {
                     search_input,
                     filter_row,
                     column![
-                        lucide::history().size(40).color(ThemeColors::TEXT_DIM),
+                        lucide::history().size(40).color(c.text_dim),
                         text("No request history yet")
                             .size(15)
-                            .color(ThemeColors::TEXT_SECONDARY),
+                            .color(c.text_secondary),
                         text("Send a request to start building history")
                             .size(12)
-                            .color(ThemeColors::TEXT_MUTED),
+                            .color(c.text_muted),
                     ]
                     .spacing(8)
                     .align_x(Alignment::Center),
@@ -504,16 +495,15 @@ impl HistoryView {
         }
 
         // ── History entries ──
-        let filtered = self.filtered_entries();
         let mut list = column![].spacing(2);
 
         for entry in &filtered {
-            let method_color = theme::method_color(&entry.method);
-            let method_bg = theme::method_color_dim(&entry.method);
+            let method_color = c.method_color(&entry.method);
+            let method_bg = c.method_badge_bg(&entry.method);
 
             let status_val = entry.status.unwrap_or(0);
-            let status_color = theme::status_color(status_val);
-            let status_bg = theme::status_color_dim(status_val);
+            let status_color = c.status_color(status_val);
+            let status_bg = c.status_badge_bg(status_val);
             let status_text = match entry.status {
                 Some(s) => format!("{}", s),
                 None => "---".to_string(),
@@ -576,54 +566,33 @@ impl HistoryView {
                 });
 
             // ── Duration ──
-            let duration_label = text(duration_text.clone())
-                .size(11)
-                .color(ThemeColors::TEXT_MUTED);
+            let duration_label = text(duration_text.clone()).size(11).color(c.text_muted);
 
             // ── Timestamp ──
-            let timestamp_label = text(timestamp_display.clone())
-                .size(10)
-                .color(ThemeColors::TEXT_DIM);
+            let timestamp_label = text(timestamp_display.clone()).size(10).color(c.text_dim);
 
             // ── URL ──
-            let url_label = text(url_truncated.clone())
-                .size(12)
-                .color(ThemeColors::TEXT_PRIMARY);
+            let url_label = text(url_truncated.clone()).size(12).color(c.text_primary);
 
-            // ── Indicators (method features) ──
-            let has_body = entry
-                .request_data
-                .as_ref()
-                .map(|d| d.contains("\"body\":"))
-                .unwrap_or(false);
-            let has_auth = entry
-                .request_data
-                .as_ref()
-                .map(|d| d.contains("\"auth_type\":"))
-                .unwrap_or(false);
-
+            // ── Indicators (computed by the summary query) ──
             let mut indicators = row![].spacing(3);
-            if has_body {
+            if entry.has_body {
                 indicators = indicators.push(
-                    container(text("body").size(9).color(ThemeColors::CYAN))
+                    container(text("body").size(9).color(c.cyan))
                         .padding(Padding::from([1, 4]))
-                        .style(|_theme: &Theme| iced::widget::container::Style {
-                            background: Some(iced::Background::Color(Color::from_rgb(
-                                0.10, 0.20, 0.25,
-                            ))),
+                        .style(move |_theme: &Theme| iced::widget::container::Style {
+                            background: Some(iced::Background::Color(c.cyan_dim)),
                             border: iced::Border::default().rounded(3),
                             ..iced::widget::container::Style::default()
                         }),
                 );
             }
-            if has_auth {
+            if entry.has_auth {
                 indicators = indicators.push(
-                    container(text("auth").size(9).color(ThemeColors::ORANGE))
+                    container(text("auth").size(9).color(c.orange))
                         .padding(Padding::from([1, 4]))
-                        .style(|_theme: &Theme| iced::widget::container::Style {
-                            background: Some(iced::Background::Color(Color::from_rgb(
-                                0.25, 0.18, 0.08,
-                            ))),
+                        .style(move |_theme: &Theme| iced::widget::container::Style {
+                            background: Some(iced::Background::Color(c.orange_dim)),
                             border: iced::Border::default().rounded(3),
                             ..iced::widget::container::Style::default()
                         }),
@@ -646,12 +615,9 @@ impl HistoryView {
             let entry_button = button(entry_content)
                 .width(Length::Fill)
                 .padding(Padding::from([8, 10]))
-                .style(|_theme, _status| button::Style {
-                    background: Some(iced::Background::Color(ThemeColors::BG_MEDIUM)),
-                    border: iced::Border::default()
-                        .rounded(6)
-                        .color(ThemeColors::BORDER)
-                        .width(1),
+                .style(move |_theme, _status| button::Style {
+                    background: Some(iced::Background::Color(c.bg_medium)),
+                    border: iced::Border::default().rounded(6).color(c.border).width(1),
                     ..button::Style::default()
                 })
                 .on_press(Message::ResendEntry(entry.id));
@@ -667,25 +633,19 @@ impl HistoryView {
                     row![
                         button(row![lucide::check().size(10), text(" Yes").size(10)].spacing(2),)
                             .padding(Padding::from([3, 6]))
-                            .style(|_theme, _status| button::Style {
-                                background: Some(iced::Background::Color(ThemeColors::ERROR_DIM)),
-                                text_color: ThemeColors::ERROR,
-                                border: iced::Border::default()
-                                    .rounded(4)
-                                    .color(ThemeColors::ERROR)
-                                    .width(1),
+                            .style(move |_theme, _status| button::Style {
+                                background: Some(iced::Background::Color(c.error_dim)),
+                                text_color: c.error,
+                                border: iced::Border::default().rounded(4).color(c.error).width(1),
                                 ..button::Style::default()
                             })
                             .on_press(Message::ConfirmDeleteEntry(entry_id)),
                         button(row![lucide::x().size(10), text(" No").size(10)].spacing(2),)
                             .padding(Padding::from([3, 6]))
-                            .style(|_theme, _status| button::Style {
-                                background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                                text_color: ThemeColors::TEXT_SECONDARY,
-                                border: iced::Border::default()
-                                    .rounded(4)
-                                    .color(ThemeColors::BORDER)
-                                    .width(1),
+                            .style(move |_theme, _status| button::Style {
+                                background: Some(iced::Background::Color(c.bg_light)),
+                                text_color: c.text_secondary,
+                                border: iced::Border::default().rounded(4).color(c.border).width(1),
                                 ..button::Style::default()
                             })
                             .on_press(Message::CancelDeleteEntry),
@@ -704,14 +664,12 @@ impl HistoryView {
                             button(row![lucide::eye().size(12), text(" View").size(11)].spacing(4))
                                 .width(Length::Fill)
                                 .padding(Padding::from([6, 10]))
-                                .style(|_theme, _status| button::Style {
-                                    background: Some(iced::Background::Color(
-                                        ThemeColors::BG_LIGHT
-                                    )),
-                                    text_color: ThemeColors::TEXT_PRIMARY,
+                                .style(move |_theme, _status| button::Style {
+                                    background: Some(iced::Background::Color(c.bg_light)),
+                                    text_color: c.text_primary,
                                     border: iced::Border::default()
                                         .rounded(4)
-                                        .color(ThemeColors::BORDER)
+                                        .color(c.border)
                                         .width(1),
                                     ..button::Style::default()
                                 })
@@ -721,13 +679,10 @@ impl HistoryView {
                             )
                             .width(Length::Fill)
                             .padding(Padding::from([6, 10]))
-                            .style(|_theme, _status| button::Style {
-                                background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                                text_color: ThemeColors::TEXT_SECONDARY,
-                                border: iced::Border::default()
-                                    .rounded(4)
-                                    .color(ThemeColors::BORDER)
-                                    .width(1),
+                            .style(move |_theme, _status| button::Style {
+                                background: Some(iced::Background::Color(c.bg_light)),
+                                text_color: c.text_secondary,
+                                border: iced::Border::default().rounded(4).color(c.border).width(1),
                                 ..button::Style::default()
                             })
                             .on_press(Message::RequestDeleteEntry(entry_id)),
@@ -735,12 +690,9 @@ impl HistoryView {
                         .spacing(2),
                     )
                     .padding(4)
-                    .style(|_theme: &Theme| iced::widget::container::Style {
-                        background: Some(iced::Background::Color(ThemeColors::BG_DARK)),
-                        border: iced::Border::default()
-                            .rounded(6)
-                            .color(ThemeColors::BORDER)
-                            .width(1),
+                    .style(move |_theme: &Theme| iced::widget::container::Style {
+                        background: Some(iced::Background::Color(c.bg_dark)),
+                        border: iced::Border::default().rounded(6).color(c.border).width(1),
                         ..iced::widget::container::Style::default()
                     })
                     .width(Length::Fixed(150.0))
@@ -763,10 +715,10 @@ impl HistoryView {
             list = list.push(
                 container(
                     column![
-                        lucide::search().size(32).color(ThemeColors::TEXT_DIM),
+                        lucide::search().size(32).color(c.text_dim),
                         text(format!("No results for \"{}\"", self.search_query))
                             .size(13)
-                            .color(ThemeColors::TEXT_SECONDARY),
+                            .color(c.text_secondary),
                     ]
                     .spacing(8)
                     .align_x(Alignment::Center),
@@ -779,15 +731,18 @@ impl HistoryView {
         let mut content = column![header, search_input, filter_row].spacing(10);
 
         if let Some(ref entry) = self.viewing_response {
-            content =
-                content
-                    .push(container(text("")).height(1).width(Length::Fill).style(
-                        |_theme: &Theme| iced::widget::container::Style {
-                            background: Some(iced::Background::Color(ThemeColors::BORDER)),
-                            ..iced::widget::container::Style::default()
-                        },
-                    ))
-                    .push(Self::build_response_panel(entry));
+            content = content
+                .push(container(text("")).height(1).width(Length::Fill).style(
+                    move |_theme: &Theme| iced::widget::container::Style {
+                        background: Some(iced::Background::Color(c.border)),
+                        ..iced::widget::container::Style::default()
+                    },
+                ))
+                .push(Self::build_response_panel(
+                    entry,
+                    self.viewing_response_parsed.as_ref(),
+                    c,
+                ));
         }
 
         content = content.push(scrollable(list).height(Length::Fill));
@@ -795,10 +750,8 @@ impl HistoryView {
         container(content.padding(16))
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_theme: &Theme| iced::widget::container::Style {
-                background: Some(iced::Background::Color(
-                    iced::Theme::Dark.palette().background,
-                )),
+            .style(|theme: &Theme| iced::widget::container::Style {
+                background: Some(iced::Background::Color(theme.palette().background)),
                 ..iced::widget::container::Style::default()
             })
             .into()

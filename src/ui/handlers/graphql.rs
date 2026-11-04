@@ -26,19 +26,21 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
                     };
                     app.graphql_view.update(graphql_view::Message::SetLoading);
 
-                    if let Ok(jar) = app.cookie_jar.lock() {
-                        if let Some(cookie_header) = jar.to_cookie_header(&http_request.url) {
-                            http_request
-                                .headers
-                                .retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
-                            http_request
-                                .headers
-                                .push(("cookie".to_string(), cookie_header));
+                    if http_request.config.cookie_store {
+                        if let Ok(jar) = app.cookie_jar.lock() {
+                            if let Some(cookie_header) = jar.to_cookie_header(&http_request.url) {
+                                http_request
+                                    .headers
+                                    .retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+                                http_request
+                                    .headers
+                                    .push(("cookie".to_string(), cookie_header));
+                            }
+                        } else {
+                            log::error!(
+                                "Failed to acquire cookie_jar lock for GraphQL cookie injection"
+                            );
                         }
-                    } else {
-                        log::error!(
-                            "Failed to acquire cookie_jar lock for GraphQL cookie injection"
-                        );
                     }
 
                     let http_client = if needs_custom_client(&http_request.config) {
@@ -138,8 +140,21 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
             )
         }
         graphql_view::Message::SaveToHistory => {
+            let secret_values: Vec<String> = app
+                .active_environment
+                .as_ref()
+                .map(|env| {
+                    env.variables
+                        .iter()
+                        .filter(|(key, value)| !value.is_empty() && env.secret_keys.contains(key))
+                        .map(|(_, value)| value.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+
             let view = &app.graphql_view;
-            let url = view.url_input.clone();
+            let url =
+                crate::persistence::redact::redact_secret_values(&view.url_input, &secret_values);
             let query = view.query_input.text();
             let variables = view.variables_input.text();
             let operation_name = view.operation_name.clone();
@@ -160,13 +175,23 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
                 },
             };
 
-            let request_data = serde_json::to_string(&graphql_request).ok();
+            let request_data = serde_json::to_string(&graphql_request).ok().map(|d| {
+                crate::persistence::redact::redact_secret_values(
+                    &crate::persistence::redact::redact_json(&d),
+                    &secret_values,
+                )
+            });
 
             let response_data = view
                 .last_response
                 .as_ref()
                 .and_then(|r| serde_json::to_string(r).ok())
-                .map(|d| crate::persistence::redact::redact_json(&d));
+                .map(|d| {
+                    crate::persistence::redact::redact_secret_values(
+                        &crate::persistence::redact::redact_json(&d),
+                        &secret_values,
+                    )
+                });
 
             let result = crate::services::history_service::save_raw(
                 &app.db_conn,
@@ -179,13 +204,13 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
             );
 
             match result {
-                Ok(()) => {
+                Ok(id) => {
                     app.graphql_view
                         .update(graphql_view::Message::SavedToHistory(Ok(())));
                     let _ = crate::services::history_service::trim(&app.db_conn, 500);
                     // Append new entry in-memory instead of reloading 200 rows
                     let new_entry = crate::persistence::database::RequestHistoryEntry {
-                        id: app.db_conn.last_insert_rowid() as i32,
+                        id,
                         method: "GRAPHQL".to_string(),
                         url: url.clone(),
                         status: status_code,
@@ -194,10 +219,7 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
                         request_data: request_data.clone(),
                         response_data: response_data.clone(),
                     };
-                    app.history_view.entries.insert(0, new_entry);
-                    if app.history_view.entries.len() > 200 {
-                        app.history_view.entries.truncate(200);
-                    }
+                    app.history_view.push_entry(new_entry);
                 }
                 Err(e) => {
                     app.graphql_view
@@ -217,6 +239,9 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
                 .entries
                 .iter()
                 .filter(|h| !h.key.is_empty())
+                // Auth secrets belong in the keyring via `auth_data`, never in
+                // the plain headers column.
+                .filter(|h| !crate::persistence::redact::is_sensitive_header_name(&h.key))
                 .map(|h| (h.key.clone(), h.value.clone()))
                 .collect();
 
@@ -238,7 +263,10 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
             let auth_json = view.auth.to_safe_json().ok();
 
             let resolved_collection_id = if collection_id == 0 {
-                match crate::services::collection_service::get_all(&app.db_conn) {
+                match crate::services::collection_service::get_all_secure(
+                    &app.db_conn,
+                    &app.secret_store,
+                ) {
                     Ok(cols) => {
                         if let Some(first) = cols.first() {
                             first.id
@@ -304,8 +332,11 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
                     }
                     app.graphql_view
                         .update(graphql_view::Message::SavedToCollection(Ok(())));
-                    let cols = crate::services::collection_service::get_all(&app.db_conn)
-                        .unwrap_or_default();
+                    let cols = crate::services::collection_service::get_all_secure(
+                        &app.db_conn,
+                        &app.secret_store,
+                    )
+                    .unwrap_or_default();
                     app.collection_view.sync_collections(&cols);
                 }
                 Err(e) => {
@@ -365,178 +396,192 @@ pub fn handle_message(app: &mut AstraioApp, msg: graphql_view::Message) -> Task<
             })
         }
         graphql_view::Message::StartSubscription => {
+            app.graphql_view
+                .update(graphql_view::Message::StartSubscription);
+
+            if let Some(stop) = app.graphql_sub_stop.take() {
+                let _ = stop.send(());
+            }
+            if let Some(prev) = app.graphql_sub_abort.take() {
+                prev.abort();
+            }
+
             let mut temp_view = app.graphql_view.clone_for_send();
             if let Some(env) = &app.active_environment {
                 temp_view.apply_environment(env);
             }
 
-            match temp_view.build_request() {
-                Ok(graphql_request) => {
-                    let url = temp_view.url_input.clone();
-                    let headers: Vec<(String, String)> = temp_view
-                        .headers_editor
-                        .entries
-                        .iter()
-                        .filter(|h| !h.key.is_empty())
-                        .map(|h| (h.key.clone(), h.value.clone()))
-                        .collect();
-
-                    // Convert HTTP URL to WebSocket URL
-                    let ws_url = if url.starts_with("https://") {
-                        url.replacen("https://", "wss://", 1)
-                    } else if url.starts_with("http://") {
-                        url.replacen("http://", "ws://", 1)
-                    } else {
-                        url
-                    };
-
-                    let subscription_id = format!(
-                        "sub_{}",
-                        std::time::SystemTime::now()
-                            .duration_since(std::time::UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis()
-                    );
-                    app.graphql_view.subscription_id = Some(subscription_id.clone());
-
-                    Task::perform(
-                        async move {
-                            use crate::protocols::graphql::graphql_ws::{
-                                ClientMessage, SubscribePayload,
-                            };
-
-                            let request = crate::protocols::websocket::WsRequest {
-                                url: ws_url,
-                                headers,
-                                subprotocol: Some("graphql-transport-ws".to_string()),
-                                config: crate::protocols::websocket::WsConfig::default(),
-                            };
-
-                            let conn = crate::protocols::websocket::connect_ws(&request).await?;
-
-                            // Send ConnectionInit
-                            let init_msg = serde_json::to_string(&ClientMessage::ConnectionInit {
-                                payload: None,
-                            })
-                            .map_err(|e| crate::error::AppError::WebSocket(e.to_string()))?;
-
-                            let _ = conn.sender.send(&init_msg);
-
-                            // Wait for ConnectionAck (with timeout)
-                            let mut receiver = conn.receiver;
-                            tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                                    while let Some(event) = receiver.recv().await {
-                                        if let crate::protocols::websocket::WsEvent::Message(msg) =
-                                            event
-                                        {
-                                            if let Ok(server_msg) =
-                                                serde_json::from_str::<crate::protocols::graphql::graphql_ws::ServerMessage>(
-                                                    &msg.data,
-                                                )
-                                            {
-                                                match server_msg {
-                                                    crate::protocols::graphql::graphql_ws::ServerMessage::ConnectionAck { .. } => {
-                                                        return Ok(());
-                                                    }
-                                                    crate::protocols::graphql::graphql_ws::ServerMessage::ConnectionError { payload } => {
-                                                        return Err(crate::error::AppError::WebSocket(
-                                                            format!("Connection error: {}", payload.message),
-                                                        ));
-                                                    }
-                                                    _ => {}
-                                                }
-                                            }
-                                        }
-                                    }
-                                    Err(crate::error::AppError::WebSocket("Connection closed before ack".to_string()))
-                                })
-                                .await
-                                .map_err(|_| {
-                                    crate::error::AppError::WebSocket(
-                                        "Connection init timeout".to_string(),
-                                    )
-                                })??;
-
-                            // Send Subscribe
-                            let subscribe_msg = serde_json::to_string(&ClientMessage::Subscribe {
-                                id: subscription_id.clone(),
-                                payload: SubscribePayload {
-                                    query: graphql_request.query,
-                                    variables: graphql_request.variables,
-                                    operation_name: graphql_request.operation_name,
-                                },
-                            })
-                            .map_err(|e| crate::error::AppError::WebSocket(e.to_string()))?;
-
-                            let _ = conn.sender.send(&subscribe_msg);
-
-                            // Spawn a task to handle subscription events
-                            let _sub_id = subscription_id.clone();
-                            tokio::spawn(async move {
-                                while let Some(event) = receiver.recv().await {
-                                    if let crate::protocols::websocket::WsEvent::Message(msg) =
-                                        event
-                                    {
-                                        if let Ok(server_msg) = serde_json::from_str::<
-                                            crate::protocols::graphql::graphql_ws::ServerMessage,
-                                        >(
-                                            &msg.data
-                                        ) {
-                                            match server_msg {
-                                                crate::protocols::graphql::graphql_ws::ServerMessage::Next { payload, .. } => {
-                                                    let _response = crate::protocols::graphql::GraphQLResponse {
-                                                        data: Some(payload.data),
-                                                        errors: vec![],
-                                                    };
-                                                    // Note: We can't easily send back to the UI from here
-                                                    // The subscription events would need a channel
-                                                    log::debug!("Subscription data received");
-                                                }
-                                                crate::protocols::graphql::graphql_ws::ServerMessage::Error { payload, .. } => {
-                                                    log::error!("Subscription error: {payload:?}");
-                                                }
-                                                crate::protocols::graphql::graphql_ws::ServerMessage::Complete { .. } => {
-                                                    log::info!("Subscription completed");
-                                                    break;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                    }
-                                }
-                            });
-
-                            Ok(())
-                        },
-                        |result: Result<(), crate::error::AppError>| match result {
-                            Ok(()) => {
-                                Message::GraphQLMsg(graphql_view::Message::SubscriptionConnected)
-                            }
-                            Err(e) => Message::GraphQLMsg(
-                                graphql_view::Message::SubscriptionError(e.to_string()),
-                            ),
-                        },
-                    )
-                }
+            let graphql_request = match temp_view.build_request() {
+                Ok(request) => request,
                 Err(e) => {
                     app.graphql_view
                         .update(graphql_view::Message::SubscriptionError(e.to_string()));
-                    Task::none()
+                    return Task::none();
+                }
+            };
+            let mut http_request = match temp_view.build_http_request() {
+                Ok(request) => request,
+                Err(e) => {
+                    app.graphql_view
+                        .update(graphql_view::Message::SubscriptionError(e.to_string()));
+                    return Task::none();
+                }
+            };
+
+            if http_request.config.cookie_store {
+                if let Ok(jar) = app.cookie_jar.lock() {
+                    if let Some(cookie_header) = jar.to_cookie_header(&http_request.url) {
+                        http_request
+                            .headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+                        http_request
+                            .headers
+                            .push(("cookie".to_string(), cookie_header));
+                    }
+                } else {
+                    log::error!(
+                        "Failed to acquire cookie_jar lock for GraphQL subscription cookie injection"
+                    );
                 }
             }
+
+            let ws_url = http_to_ws_url(&http_request.url);
+            let mut headers: Vec<(String, String)> = http_request
+                .headers
+                .into_iter()
+                .filter(|(key, _)| !is_websocket_reserved_header(key))
+                .collect();
+            if !headers
+                .iter()
+                .any(|(key, _)| key.eq_ignore_ascii_case("user-agent"))
+            {
+                headers.push((
+                    "User-Agent".to_string(),
+                    http_request.config.user_agent.clone(),
+                ));
+            }
+
+            let subscription_id = format!(
+                "sub_{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+            );
+            app.graphql_view.subscription_id = Some(subscription_id.clone());
+
+            let ws_request = crate::protocols::websocket::WsRequest {
+                url: ws_url,
+                headers,
+                subprotocol: Some("graphql-transport-ws".to_string()),
+                config: subscription_ws_config(&http_request.config),
+            };
+
+            let (updates_tx, updates_rx) = tokio::sync::mpsc::unbounded_channel();
+            let (stop_tx, stop_rx) = tokio::sync::mpsc::unbounded_channel();
+            let task = tokio::spawn(crate::protocols::graphql::run_subscription(
+                ws_request,
+                graphql_request,
+                subscription_id,
+                updates_tx,
+                stop_rx,
+            ));
+            app.graphql_sub_abort = Some(task.abort_handle());
+            app.graphql_sub_stop = Some(stop_tx);
+
+            let stream = futures::stream::unfold(updates_rx, |mut rx| async move {
+                rx.recv().await.map(|update| (update, rx))
+            });
+            Task::run(stream, |update| {
+                use crate::protocols::graphql::SubscriptionUpdate;
+                let msg = match update {
+                    SubscriptionUpdate::Connected => graphql_view::Message::SubscriptionReady,
+                    SubscriptionUpdate::Data(response) => {
+                        graphql_view::Message::SubscriptionDataReceived(Ok(response))
+                    }
+                    SubscriptionUpdate::Error(error) => {
+                        graphql_view::Message::SubscriptionError(error)
+                    }
+                    SubscriptionUpdate::Completed => {
+                        graphql_view::Message::SubscriptionDisconnected(String::new())
+                    }
+                };
+                Message::GraphQLMsg(msg)
+            })
         }
         graphql_view::Message::StopSubscription => {
-            // Send Complete message if we have a subscription
-            if let Some(sub_id) = &app.graphql_view.subscription_id {
-                log::info!("Stopping subscription: {sub_id}");
+            // Ask the task to send `Complete` and close the socket gracefully;
+            // do not abort it, or the close frame would be lost.
+            if let Some(stop) = app.graphql_sub_stop.take() {
+                let _ = stop.send(());
             }
-            app.graphql_view.subscription_status = graphql_view::SubscriptionStatus::Disconnected;
-            app.graphql_view.subscription_id = None;
+            if let Some(sub_id) = &app.graphql_view.subscription_id {
+                log::info!("Stopped subscription: {sub_id}");
+            }
+            app.graphql_view
+                .update(graphql_view::Message::StopSubscription);
             Task::none()
         }
         other => {
             app.graphql_view.update(other);
             Task::none()
+        }
+    }
+}
+
+fn http_to_ws_url(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+fn is_websocket_reserved_header(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "upgrade"
+            | "content-length"
+            | "content-type"
+            | "transfer-encoding"
+            | "accept-encoding"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-protocol"
+            | "sec-websocket-extensions"
+    )
+}
+
+fn subscription_ws_config(
+    config: &crate::http_client::config::RequestConfig,
+) -> crate::protocols::websocket::WsConfig {
+    let timeout_ms = u64::try_from(config.timeout.as_millis()).unwrap_or(10_000);
+    crate::protocols::websocket::WsConfig {
+        connect_timeout_ms: if timeout_ms == 0 { 10_000 } else { timeout_ms },
+        ping_interval_ms: 30_000,
+        tls: crate::protocols::websocket::WsTlsConfig {
+            skip_verify: !config.tls.verify_ssl,
+            ca_cert_pem: read_pem_file(config.tls.ca_cert_path.as_deref(), "CA certificate"),
+            client_cert_pem: read_pem_file(
+                config.tls.client_cert_path.as_deref(),
+                "client certificate",
+            ),
+            client_key_pem: read_pem_file(config.tls.client_key_path.as_deref(), "client key"),
+        },
+    }
+}
+
+fn read_pem_file(path: Option<&str>, label: &str) -> Option<String> {
+    let path = path.filter(|path| !path.is_empty())?;
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Some(contents),
+        Err(e) => {
+            log::warn!("Failed to read {label} from {path}: {e}");
+            None
         }
     }
 }

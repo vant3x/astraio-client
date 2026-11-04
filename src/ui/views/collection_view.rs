@@ -1,5 +1,5 @@
 use crate::persistence::database::{Collection, CollectionFolder, CollectionRequest};
-use crate::ui::theme::{self, ThemeColors};
+use crate::ui::theme::{self, ThemePalette};
 use iced::{
     widget::{button, column, container, row, scrollable, text, text_input},
     Alignment, Color, Element, Length, Padding, Renderer, Theme,
@@ -70,6 +70,7 @@ pub enum Message {
     RemoveCollectionVariable(usize, usize),
     CollectionVariableKeyChanged(usize, usize, String),
     CollectionVariableValueChanged(usize, usize, String),
+    ToggleCollectionVariableSecret(usize, usize),
     SaveCollectionVariables(usize),
 }
 
@@ -105,7 +106,7 @@ pub struct CollectionView {
     pub moving_request: Option<i32>,
     pub moving_collection_id: Option<i32>,
     pub show_variables_for_collection: Option<usize>,
-    pub editing_variables: Vec<(String, String)>,
+    pub editing_variables: Vec<(String, String, bool)>,
 }
 
 impl Clone for CollectionView {
@@ -147,56 +148,51 @@ fn icon_btn_style<'a>(
 ) -> button::Button<'a, Message, Theme, Renderer> {
     button(icon)
         .padding(Padding::from([4, 6]))
-        .style(move |_theme, _status| button::Style {
-            background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-            text_color: color,
-            border: iced::Border::default()
-                .rounded(4)
-                .color(ThemeColors::BORDER)
-                .width(1),
-            ..button::Style::default()
+        .style(move |theme, _status| {
+            let c = theme::palette(theme);
+            button::Style {
+                background: Some(iced::Background::Color(c.bg_light)),
+                text_color: color,
+                border: iced::Border::default().rounded(4).color(c.border).width(1),
+                ..button::Style::default()
+            }
         })
 }
 
-fn context_menu_style() -> iced::widget::container::Style {
+fn context_menu_style(theme: &Theme) -> iced::widget::container::Style {
+    let c = theme::palette(theme);
     iced::widget::container::Style {
-        background: Some(iced::Background::Color(ThemeColors::BG_MEDIUM)),
-        border: iced::Border::default()
-            .rounded(8)
-            .color(ThemeColors::BORDER)
-            .width(1),
+        background: Some(iced::Background::Color(c.bg_medium)),
+        border: iced::Border::default().rounded(8).color(c.border).width(1),
         ..iced::widget::container::Style::default()
     }
 }
 
-fn context_menu_item(label: &str) -> button::Button<'static, Message, Theme, Renderer> {
+fn context_menu_item(
+    label: &str,
+    c: ThemePalette,
+) -> button::Button<'static, Message, Theme, Renderer> {
     let owned_label = label.to_string();
-    button(text(owned_label).size(12).color(ThemeColors::TEXT_PRIMARY))
+    button(text(owned_label).size(12).color(c.text_primary))
         .width(Length::Fill)
         .padding(Padding::from([6, 10]))
-        .style(|_theme, _status| button::Style {
-            background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-            text_color: ThemeColors::TEXT_PRIMARY,
-            border: iced::Border::default()
-                .rounded(4)
-                .color(ThemeColors::BORDER)
-                .width(1),
+        .style(move |_theme, _status| button::Style {
+            background: Some(iced::Background::Color(c.bg_light)),
+            text_color: c.text_primary,
+            border: iced::Border::default().rounded(4).color(c.border).width(1),
             ..button::Style::default()
         })
 }
 
-fn danger_item(label: &str) -> button::Button<'static, Message, Theme, Renderer> {
+fn danger_item(label: &str, c: ThemePalette) -> button::Button<'static, Message, Theme, Renderer> {
     let owned_label = label.to_string();
-    button(text(owned_label).size(12).color(ThemeColors::ERROR))
+    button(text(owned_label).size(12).color(c.error))
         .width(Length::Fill)
         .padding(Padding::from([6, 10]))
-        .style(|_theme, _status| button::Style {
-            background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-            text_color: ThemeColors::ERROR,
-            border: iced::Border::default()
-                .rounded(4)
-                .color(ThemeColors::BORDER)
-                .width(1),
+        .style(move |_theme, _status| button::Style {
+            background: Some(iced::Background::Color(c.bg_light)),
+            text_color: c.error,
+            border: iced::Border::default().rounded(4).color(c.border).width(1),
             ..button::Style::default()
         })
 }
@@ -306,7 +302,11 @@ impl CollectionView {
                     self.editing_variables.clear();
                 } else {
                     if let Some(col) = self.collections.get(col_idx) {
-                        self.editing_variables = col.variables.clone();
+                        self.editing_variables = col
+                            .variables
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone(), col.secret_keys.contains(k)))
+                            .collect();
                     }
                     self.show_variables_for_collection = Some(col_idx);
                 }
@@ -314,7 +314,8 @@ impl CollectionView {
             }
             Message::AddCollectionVariable(col_idx) => {
                 if self.show_variables_for_collection == Some(col_idx) {
-                    self.editing_variables.push((String::new(), String::new()));
+                    self.editing_variables
+                        .push((String::new(), String::new(), false));
                 }
                 None
             }
@@ -328,7 +329,7 @@ impl CollectionView {
             }
             Message::CollectionVariableKeyChanged(col_idx, var_idx, key) => {
                 if self.show_variables_for_collection == Some(col_idx) {
-                    if let Some((k, _)) = self.editing_variables.get_mut(var_idx) {
+                    if let Some((k, _, _)) = self.editing_variables.get_mut(var_idx) {
                         *k = key;
                     }
                 }
@@ -336,15 +337,33 @@ impl CollectionView {
             }
             Message::CollectionVariableValueChanged(col_idx, var_idx, value) => {
                 if self.show_variables_for_collection == Some(col_idx) {
-                    if let Some((_, v)) = self.editing_variables.get_mut(var_idx) {
+                    if let Some((_, v, _)) = self.editing_variables.get_mut(var_idx) {
                         *v = value;
+                    }
+                }
+                None
+            }
+            Message::ToggleCollectionVariableSecret(col_idx, var_idx) => {
+                if self.show_variables_for_collection == Some(col_idx) {
+                    if let Some((_, _, secret)) = self.editing_variables.get_mut(var_idx) {
+                        *secret = !*secret;
                     }
                 }
                 None
             }
             Message::SaveCollectionVariables(col_idx) => {
                 if let Some(col) = self.collections.get_mut(col_idx) {
-                    col.variables = self.editing_variables.clone();
+                    col.variables = self
+                        .editing_variables
+                        .iter()
+                        .map(|(k, v, _)| (k.clone(), v.clone()))
+                        .collect();
+                    col.secret_keys = self
+                        .editing_variables
+                        .iter()
+                        .filter(|(k, _, secret)| *secret && !k.is_empty())
+                        .map(|(k, _, _)| k.clone())
+                        .collect();
                 }
                 self.show_variables_for_collection = None;
                 self.editing_variables.clear();
@@ -462,7 +481,9 @@ impl CollectionView {
         self.folders.iter().position(|f| f.id == folder_id)
     }
 
-    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
+    pub fn view(&self, theme: &Theme) -> Element<'_, Message, Theme, Renderer> {
+        let c = theme::palette(theme);
+
         // ── Import buttons row ──
         let import_row = row![
             button(
@@ -471,13 +492,10 @@ impl CollectionView {
                     .align_y(Alignment::Center)
             )
             .padding(Padding::from([4, 8]))
-            .style(|_theme, _status| button::Style {
-                background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                text_color: ThemeColors::TEXT_PRIMARY,
-                border: iced::Border::default()
-                    .rounded(4)
-                    .color(ThemeColors::BORDER)
-                    .width(1),
+            .style(move |_theme, _status| button::Style {
+                background: Some(iced::Background::Color(c.bg_light)),
+                text_color: c.text_primary,
+                border: iced::Border::default().rounded(4).color(c.border).width(1),
                 ..button::Style::default()
             })
             .on_press(Message::ImportCollection),
@@ -487,13 +505,10 @@ impl CollectionView {
                     .align_y(Alignment::Center)
             )
             .padding(Padding::from([4, 8]))
-            .style(|_theme, _status| button::Style {
-                background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                text_color: ThemeColors::TEXT_PRIMARY,
-                border: iced::Border::default()
-                    .rounded(4)
-                    .color(ThemeColors::BORDER)
-                    .width(1),
+            .style(move |_theme, _status| button::Style {
+                background: Some(iced::Background::Color(c.bg_light)),
+                text_color: c.text_primary,
+                border: iced::Border::default().rounded(4).color(c.border).width(1),
                 ..button::Style::default()
             })
             .on_press(Message::ImportHar),
@@ -503,13 +518,10 @@ impl CollectionView {
                     .align_y(Alignment::Center)
             )
             .padding(Padding::from([4, 8]))
-            .style(|_theme, _status| button::Style {
-                background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                text_color: ThemeColors::TEXT_PRIMARY,
-                border: iced::Border::default()
-                    .rounded(4)
-                    .color(ThemeColors::BORDER)
-                    .width(1),
+            .style(move |_theme, _status| button::Style {
+                background: Some(iced::Background::Color(c.bg_light)),
+                text_color: c.text_primary,
+                border: iced::Border::default().rounded(4).color(c.border).width(1),
                 ..button::Style::default()
             })
             .on_press(Message::ImportOpenApi),
@@ -519,11 +531,9 @@ impl CollectionView {
 
         // ── Header ──
         let header = column![
-            row![text("Collections")
-                .size(15)
-                .color(ThemeColors::TEXT_PRIMARY),]
-            .spacing(8)
-            .align_y(Alignment::Center),
+            row![text("Collections").size(15).color(c.text_primary),]
+                .spacing(8)
+                .align_y(Alignment::Center),
             row![
                 button(row![lucide::plus().size(12), text(" New").size(11)].spacing(3),)
                     .padding(Padding::from([4, 10]))
@@ -539,38 +549,37 @@ impl CollectionView {
             .on_input(Message::NewCollectionNameChanged)
             .size(12)
             .padding(Padding::from([6, 8]))
-            .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                let border_color = match status {
-                    iced::widget::text_input::Status::Focused { .. } => ThemeColors::ACCENT,
-                    _ => ThemeColors::BORDER,
-                };
-                iced::widget::text_input::Style {
-                    background: iced::Background::Color(ThemeColors::BG_DARK),
-                    border: iced::Border::default()
-                        .rounded(4)
-                        .color(border_color)
-                        .width(1),
-                    icon: ThemeColors::TEXT_MUTED,
-                    placeholder: ThemeColors::TEXT_DIM,
-                    value: ThemeColors::TEXT_PRIMARY,
-                    selection: ThemeColors::ACCENT_DIM,
-                }
-            });
+            .style(
+                move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                    let border_color = match status {
+                        iced::widget::text_input::Status::Focused { .. } => c.accent,
+                        _ => c.border,
+                    };
+                    iced::widget::text_input::Style {
+                        background: iced::Background::Color(c.bg_dark),
+                        border: iced::Border::default()
+                            .rounded(4)
+                            .color(border_color)
+                            .width(1),
+                        icon: c.text_muted,
+                        placeholder: c.text_dim,
+                        value: c.text_primary,
+                        selection: c.accent_dim,
+                    }
+                },
+            );
 
         let save_button: Element<'_, Message, Theme, Renderer> =
             button(row![lucide::save().size(12), text(" Save Request").size(11)].spacing(4))
                 .padding(Padding::from([5, 10]))
-                .style(|_theme, _status| button::Style {
-                    background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
+                .style(move |_theme, _status| button::Style {
+                    background: Some(iced::Background::Color(c.bg_light)),
                     text_color: if self.collections.is_empty() {
-                        ThemeColors::TEXT_DIM
+                        c.text_dim
                     } else {
-                        ThemeColors::TEXT_SECONDARY
+                        c.text_secondary
                     },
-                    border: iced::Border::default()
-                        .rounded(4)
-                        .color(ThemeColors::BORDER)
-                        .width(1),
+                    border: iced::Border::default().rounded(4).color(c.border).width(1),
                     ..button::Style::default()
                 })
                 .on_press_maybe(if self.collections.is_empty() {
@@ -588,20 +597,18 @@ impl CollectionView {
                 .get(col_idx)
                 .copied()
                 .unwrap_or(false);
-            tree = self.render_collection(tree, col_idx, col, is_expanded);
+            tree = self.render_collection(tree, col_idx, col, is_expanded, c);
         }
 
         if self.collections.is_empty() {
             tree = tree.push(
                 container(
                     column![
-                        lucide::folder().size(32).color(ThemeColors::TEXT_DIM),
-                        text("No collections yet")
-                            .size(13)
-                            .color(ThemeColors::TEXT_SECONDARY),
+                        lucide::folder().size(32).color(c.text_dim),
+                        text("No collections yet").size(13).color(c.text_secondary),
                         text("Create a collection to organize your requests")
                             .size(11)
-                            .color(ThemeColors::TEXT_MUTED),
+                            .color(c.text_muted),
                     ]
                     .spacing(6)
                     .align_x(Alignment::Center),
@@ -615,7 +622,7 @@ impl CollectionView {
             let col_id = self.moving_collection_id.unwrap_or(0);
             let mut folder_buttons = column![].spacing(2);
             folder_buttons = folder_buttons.push(
-                context_menu_item("  Root (no folder)")
+                context_menu_item("  Root (no folder)", c)
                     .on_press(Message::MoveToFolder(moving_req_id, None)),
             );
             for folder in &self.folders {
@@ -629,37 +636,32 @@ impl CollectionView {
                     };
                     let label = format!("{}  {}", depth, fname);
                     folder_buttons = folder_buttons.push(
-                        context_menu_item(&label)
+                        context_menu_item(&label, c)
                             .on_press(Message::MoveToFolder(moving_req_id, Some(fid))),
                     );
                 }
             }
             folder_buttons = folder_buttons.push(
-                button(text("Cancel").size(11).color(ThemeColors::TEXT_SECONDARY))
+                button(text("Cancel").size(11).color(c.text_secondary))
                     .width(Length::Fill)
                     .padding(Padding::from([6, 10]))
-                    .style(|_theme, _status| button::Style {
-                        background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                        text_color: ThemeColors::TEXT_SECONDARY,
-                        border: iced::Border::default()
-                            .rounded(4)
-                            .color(ThemeColors::BORDER)
-                            .width(1),
+                    .style(move |_theme, _status| button::Style {
+                        background: Some(iced::Background::Color(c.bg_light)),
+                        text_color: c.text_secondary,
+                        border: iced::Border::default().rounded(4).color(c.border).width(1),
                         ..button::Style::default()
                     })
                     .on_press(Message::CancelMoveToFolder),
             );
             let picker = container(
                 column![
-                    text("Move to folder:")
-                        .size(12)
-                        .color(ThemeColors::TEXT_SECONDARY),
+                    text("Move to folder:").size(12).color(c.text_secondary),
                     scrollable(folder_buttons).height(Length::Fixed(200.0)),
                 ]
                 .spacing(6)
                 .padding(8),
             )
-            .style(|_theme: &Theme| context_menu_style())
+            .style(context_menu_style)
             .width(Length::Fill);
 
             column![
@@ -685,10 +687,8 @@ impl CollectionView {
         container(content)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(|_theme: &Theme| iced::widget::container::Style {
-                background: Some(iced::Background::Color(
-                    iced::Theme::Dark.palette().background,
-                )),
+            .style(|theme: &Theme| iced::widget::container::Style {
+                background: Some(iced::Background::Color(theme.palette().background)),
                 ..iced::widget::container::Style::default()
             })
             .into()
@@ -704,6 +704,7 @@ impl CollectionView {
         col_idx: usize,
         col: &'a Collection,
         is_expanded: bool,
+        c: ThemePalette,
     ) -> iced::widget::Column<'a, Message, Theme, Renderer> {
         let is_renaming = self.renaming_collection == Some(col_idx);
         let is_pending_delete = self.pending_delete_collection == Some(col_idx);
@@ -716,26 +717,28 @@ impl CollectionView {
                     .size(12)
                     .padding(Padding::from([4, 6]))
                     .width(Length::Fill)
-                    .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                        let border_color = match status {
-                            iced::widget::text_input::Status::Focused { .. } => ThemeColors::ACCENT,
-                            _ => ThemeColors::BORDER,
-                        };
-                        iced::widget::text_input::Style {
-                            background: iced::Background::Color(ThemeColors::BG_DARK),
-                            border: iced::Border::default()
-                                .rounded(4)
-                                .color(border_color)
-                                .width(1),
-                            icon: ThemeColors::TEXT_MUTED,
-                            placeholder: ThemeColors::TEXT_DIM,
-                            value: ThemeColors::TEXT_PRIMARY,
-                            selection: ThemeColors::ACCENT_DIM,
+                    .style(
+                        move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                            let border_color = match status {
+                                iced::widget::text_input::Status::Focused { .. } => c.accent,
+                                _ => c.border,
+                            };
+                            iced::widget::text_input::Style {
+                                background: iced::Background::Color(c.bg_dark),
+                                border: iced::Border::default()
+                                    .rounded(4)
+                                    .color(border_color)
+                                    .width(1),
+                                icon: c.text_muted,
+                                placeholder: c.text_dim,
+                                value: c.text_primary,
+                                selection: c.accent_dim,
+                            }
                         }
-                    }),
-                icon_btn_style(lucide::check().size(11).into(), ThemeColors::SUCCESS)
+                    ),
+                icon_btn_style(lucide::check().size(11).into(), c.success)
                     .on_press(Message::ConfirmRenameCollection),
-                icon_btn_style(lucide::x().size(11).into(), ThemeColors::TEXT_SECONDARY)
+                icon_btn_style(lucide::x().size(11).into(), c.text_secondary)
                     .on_press(Message::CancelRenameCollection),
             ]
             .spacing(4)
@@ -745,21 +748,21 @@ impl CollectionView {
             let expand_icon: Element<'_, Message, Theme, Renderer> = if is_expanded {
                 lucide::chevron_down()
                     .size(12)
-                    .color(ThemeColors::TEXT_SECONDARY)
+                    .color(c.text_secondary)
                     .into()
             } else {
                 lucide::chevron_right()
                     .size(12)
-                    .color(ThemeColors::TEXT_SECONDARY)
+                    .color(c.text_secondary)
                     .into()
             };
 
             let col_content = row![
                 expand_icon,
-                lucide::folder().size(13).color(ThemeColors::WARNING),
+                lucide::folder().size(13).color(c.warning),
                 text(&col.name)
                     .size(12)
-                    .color(ThemeColors::TEXT_PRIMARY)
+                    .color(c.text_primary)
                     .font(iced::Font {
                         weight: iced::font::Weight::Medium,
                         ..iced::font::Font::default()
@@ -772,7 +775,7 @@ impl CollectionView {
                         .count()
                 ))
                 .size(10)
-                .color(ThemeColors::TEXT_DIM),
+                .color(c.text_dim),
             ]
             .spacing(5)
             .align_y(Alignment::Center);
@@ -781,38 +784,29 @@ impl CollectionView {
             if is_pending_delete {
                 actions = actions
                     .push(
-                        icon_btn_style(
-                            text("Delete?").size(10).color(ThemeColors::ERROR).into(),
-                            ThemeColors::ERROR,
-                        )
-                        .on_press(Message::ConfirmDeleteCollection(col_idx)),
+                        icon_btn_style(text("Delete?").size(10).color(c.error).into(), c.error)
+                            .on_press(Message::ConfirmDeleteCollection(col_idx)),
                     )
                     .push(
-                        icon_btn_style(lucide::x().size(10).into(), ThemeColors::TEXT_SECONDARY)
+                        icon_btn_style(lucide::x().size(10).into(), c.text_secondary)
                             .on_press(Message::CancelDeleteCollection),
                     );
             } else {
                 actions = actions
                     .push(
-                        icon_btn_style(
-                            lucide::pencil().size(10).into(),
-                            ThemeColors::TEXT_SECONDARY,
-                        )
-                        .on_press(Message::StartRenameCollection(col_idx)),
+                        icon_btn_style(lucide::pencil().size(10).into(), c.text_secondary)
+                            .on_press(Message::StartRenameCollection(col_idx)),
                     )
                     .push(
-                        icon_btn_style(lucide::braces().size(10).into(), ThemeColors::PURPLE)
+                        icon_btn_style(lucide::braces().size(10).into(), c.purple)
                             .on_press(Message::ToggleVariablesPanel(col_idx)),
                     )
                     .push(
-                        icon_btn_style(
-                            lucide::download().size(10).into(),
-                            ThemeColors::TEXT_SECONDARY,
-                        )
-                        .on_press(Message::ExportCollection(col_idx)),
+                        icon_btn_style(lucide::download().size(10).into(), c.text_secondary)
+                            .on_press(Message::ExportCollection(col_idx)),
                     )
                     .push(
-                        icon_btn_style(lucide::trash().size(10).into(), ThemeColors::ERROR)
+                        icon_btn_style(lucide::trash().size(10).into(), c.error)
                             .on_press(Message::RequestDeleteCollection(col_idx)),
                     );
             }
@@ -824,12 +818,9 @@ impl CollectionView {
             let row_button = button(full_row)
                 .width(Length::Fill)
                 .padding(Padding::from([6, 8]))
-                .style(|_theme, _status| button::Style {
-                    background: Some(iced::Background::Color(ThemeColors::BG_MEDIUM)),
-                    border: iced::Border::default()
-                        .rounded(6)
-                        .color(ThemeColors::BORDER)
-                        .width(1),
+                .style(move |_theme, _status| button::Style {
+                    background: Some(iced::Background::Color(c.bg_medium)),
+                    border: iced::Border::default().rounded(6).color(c.border).width(1),
                     ..button::Style::default()
                 })
                 .on_press(Message::ToggleCollection(col_idx));
@@ -838,26 +829,27 @@ impl CollectionView {
             let context_menu = ContextMenu::new(row_button, move || {
                 container(
                     column![
-                        context_menu_item("New Folder")
+                        context_menu_item("New Folder", c)
                             .on_press(Message::ShowNewFolderInput(col_id, None)),
-                        context_menu_item("Variables")
+                        context_menu_item("Variables", c)
                             .on_press(Message::ToggleVariablesPanel(col_idx)),
-                        context_menu_item("Rename")
+                        context_menu_item("Rename", c)
                             .on_press(Message::StartRenameCollection(col_idx)),
-                        context_menu_item("Export as Postman")
+                        context_menu_item("Export as Postman", c)
                             .on_press(Message::ExportCollection(col_idx)),
-                        context_menu_item("Export as HAR")
+                        context_menu_item("Export as HAR", c)
                             .on_press(Message::ExportCollectionHar(col_idx)),
-                        context_menu_item("Export as OpenAPI")
+                        context_menu_item("Export as OpenAPI", c)
                             .on_press(Message::ExportCollectionOpenApi(col_idx)),
-                        context_menu_item("Run Collection")
+                        context_menu_item("Run Collection", c)
                             .on_press(Message::RunCollection(col_idx)),
-                        danger_item("Delete").on_press(Message::RequestDeleteCollection(col_idx)),
+                        danger_item("Delete", c)
+                            .on_press(Message::RequestDeleteCollection(col_idx)),
                     ]
                     .spacing(2)
                     .padding(4),
                 )
-                .style(|_theme: &Theme| context_menu_style())
+                .style(context_menu_style)
                 .width(Length::Fixed(180.0))
                 .into()
             });
@@ -874,28 +866,28 @@ impl CollectionView {
                         .size(12)
                         .padding(Padding::from([4, 6]))
                         .width(Length::Fill)
-                        .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                            let border_color = match status {
-                                iced::widget::text_input::Status::Focused { .. } => {
-                                    ThemeColors::ACCENT
+                        .style(
+                            move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                                let border_color = match status {
+                                    iced::widget::text_input::Status::Focused { .. } => c.accent,
+                                    _ => c.border,
+                                };
+                                iced::widget::text_input::Style {
+                                    background: iced::Background::Color(c.bg_dark),
+                                    border: iced::Border::default()
+                                        .rounded(4)
+                                        .color(border_color)
+                                        .width(1),
+                                    icon: c.text_muted,
+                                    placeholder: c.text_dim,
+                                    value: c.text_primary,
+                                    selection: c.accent_dim,
                                 }
-                                _ => ThemeColors::BORDER,
-                            };
-                            iced::widget::text_input::Style {
-                                background: iced::Background::Color(ThemeColors::BG_DARK),
-                                border: iced::Border::default()
-                                    .rounded(4)
-                                    .color(border_color)
-                                    .width(1),
-                                icon: ThemeColors::TEXT_MUTED,
-                                placeholder: ThemeColors::TEXT_DIM,
-                                value: ThemeColors::TEXT_PRIMARY,
-                                selection: ThemeColors::ACCENT_DIM,
                             }
-                        }),
-                    icon_btn_style(lucide::check().size(11).into(), ThemeColors::SUCCESS)
+                        ),
+                    icon_btn_style(lucide::check().size(11).into(), c.success)
                         .on_press(Message::CreateFolder),
-                    icon_btn_style(lucide::x().size(11).into(), ThemeColors::TEXT_SECONDARY)
+                    icon_btn_style(lucide::x().size(11).into(), c.text_secondary)
                         .on_press(Message::HideNewFolderInput),
                 ]
                 .spacing(4)
@@ -906,16 +898,19 @@ impl CollectionView {
             if self.show_variables_for_collection == Some(col_idx) {
                 let vars_header = row![
                     Self::indent(1),
-                    lucide::braces().size(11).color(ThemeColors::PURPLE),
-                    text("Variables")
-                        .size(11)
-                        .color(ThemeColors::TEXT_SECONDARY),
+                    lucide::braces().size(11).color(c.purple),
+                    text("Variables").size(11).color(c.text_secondary),
                 ]
                 .spacing(4)
                 .align_y(Alignment::Center);
                 tree = tree.push(vars_header);
 
-                for (v_idx, (key, value)) in self.editing_variables.iter().enumerate() {
+                for (v_idx, (key, value, secret)) in self.editing_variables.iter().enumerate() {
+                    let lock_icon: Element<'_, Message, Theme, Renderer> = if *secret {
+                        lucide::lock().size(10).into()
+                    } else {
+                        lucide::lock_open().size(10).into()
+                    };
                     let var_row = row![
                         Self::indent(2),
                         text_input("key", key)
@@ -927,55 +922,65 @@ impl CollectionView {
                             .size(11)
                             .padding(Padding::from([3, 5]))
                             .width(Length::FillPortion(1))
-                            .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                                let border_color = match status {
-                                    iced::widget::text_input::Status::Focused { .. } => {
-                                        ThemeColors::ACCENT
+                            .style(
+                                move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                                    let border_color = match status {
+                                        iced::widget::text_input::Status::Focused { .. } => {
+                                            c.accent
+                                        }
+                                        _ => c.border,
+                                    };
+                                    iced::widget::text_input::Style {
+                                        background: iced::Background::Color(c.bg_dark),
+                                        border: iced::Border::default()
+                                            .rounded(4)
+                                            .color(border_color)
+                                            .width(1),
+                                        icon: c.text_muted,
+                                        placeholder: c.text_dim,
+                                        value: c.text_primary,
+                                        selection: c.accent_dim,
                                     }
-                                    _ => ThemeColors::BORDER,
-                                };
-                                iced::widget::text_input::Style {
-                                    background: iced::Background::Color(ThemeColors::BG_DARK),
-                                    border: iced::Border::default()
-                                        .rounded(4)
-                                        .color(border_color)
-                                        .width(1),
-                                    icon: ThemeColors::TEXT_MUTED,
-                                    placeholder: ThemeColors::TEXT_DIM,
-                                    value: ThemeColors::TEXT_PRIMARY,
-                                    selection: ThemeColors::ACCENT_DIM,
                                 }
-                            }),
-                        text("=").size(11).color(ThemeColors::TEXT_DIM),
+                            ),
+                        text("=").size(11).color(c.text_dim),
                         text_input("value", value)
                             .on_input({
                                 let ci = col_idx;
                                 let vi = v_idx;
                                 move |s| Message::CollectionVariableValueChanged(ci, vi, s)
                             })
+                            .secure(*secret)
                             .size(11)
                             .padding(Padding::from([3, 5]))
                             .width(Length::FillPortion(2))
-                            .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                                let border_color = match status {
-                                    iced::widget::text_input::Status::Focused { .. } => {
-                                        ThemeColors::ACCENT
+                            .style(
+                                move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                                    let border_color = match status {
+                                        iced::widget::text_input::Status::Focused { .. } => {
+                                            c.accent
+                                        }
+                                        _ => c.border,
+                                    };
+                                    iced::widget::text_input::Style {
+                                        background: iced::Background::Color(c.bg_dark),
+                                        border: iced::Border::default()
+                                            .rounded(4)
+                                            .color(border_color)
+                                            .width(1),
+                                        icon: c.text_muted,
+                                        placeholder: c.text_dim,
+                                        value: c.text_primary,
+                                        selection: c.accent_dim,
                                     }
-                                    _ => ThemeColors::BORDER,
-                                };
-                                iced::widget::text_input::Style {
-                                    background: iced::Background::Color(ThemeColors::BG_DARK),
-                                    border: iced::Border::default()
-                                        .rounded(4)
-                                        .color(border_color)
-                                        .width(1),
-                                    icon: ThemeColors::TEXT_MUTED,
-                                    placeholder: ThemeColors::TEXT_DIM,
-                                    value: ThemeColors::TEXT_PRIMARY,
-                                    selection: ThemeColors::ACCENT_DIM,
                                 }
-                            }),
-                        icon_btn_style(lucide::trash().size(10).into(), ThemeColors::ERROR)
+                            ),
+                        icon_btn_style(
+                            lock_icon,
+                            if *secret { c.success } else { c.text_secondary },
+                        )
+                        .on_press(Message::ToggleCollectionVariableSecret(col_idx, v_idx)),
+                        icon_btn_style(lucide::trash().size(10).into(), c.error)
                             .on_press(Message::RemoveCollectionVariable(col_idx, v_idx)),
                     ]
                     .spacing(4)
@@ -987,37 +992,28 @@ impl CollectionView {
                     Self::indent(2),
                     button(row![lucide::plus().size(10), text(" Add").size(10)].spacing(2))
                         .padding(Padding::from([3, 6]))
-                        .style(|_theme, _status| button::Style {
-                            background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                            text_color: ThemeColors::ACCENT,
-                            border: iced::Border::default()
-                                .rounded(4)
-                                .color(ThemeColors::ACCENT)
-                                .width(1),
+                        .style(move |_theme, _status| button::Style {
+                            background: Some(iced::Background::Color(c.bg_light)),
+                            text_color: c.accent,
+                            border: iced::Border::default().rounded(4).color(c.accent).width(1),
                             ..button::Style::default()
                         })
                         .on_press(Message::AddCollectionVariable(col_idx)),
                     button(row![lucide::check().size(10), text(" Save").size(10)].spacing(2))
                         .padding(Padding::from([3, 6]))
-                        .style(|_theme, _status| button::Style {
-                            background: Some(iced::Background::Color(ThemeColors::SUCCESS_DIM)),
-                            text_color: ThemeColors::SUCCESS,
-                            border: iced::Border::default()
-                                .rounded(4)
-                                .color(ThemeColors::SUCCESS)
-                                .width(1),
+                        .style(move |_theme, _status| button::Style {
+                            background: Some(iced::Background::Color(c.success_dim)),
+                            text_color: c.success,
+                            border: iced::Border::default().rounded(4).color(c.success).width(1),
                             ..button::Style::default()
                         })
                         .on_press(Message::SaveCollectionVariables(col_idx)),
                     button(row![lucide::x().size(10), text(" Cancel").size(10)].spacing(2))
                         .padding(Padding::from([3, 6]))
-                        .style(|_theme, _status| button::Style {
-                            background: Some(iced::Background::Color(ThemeColors::BG_LIGHT)),
-                            text_color: ThemeColors::TEXT_SECONDARY,
-                            border: iced::Border::default()
-                                .rounded(4)
-                                .color(ThemeColors::BORDER)
-                                .width(1),
+                        .style(move |_theme, _status| button::Style {
+                            background: Some(iced::Background::Color(c.bg_light)),
+                            text_color: c.text_secondary,
+                            border: iced::Border::default().rounded(4).color(c.border).width(1),
                             ..button::Style::default()
                         })
                         .on_press(Message::ToggleVariablesPanel(col_idx)),
@@ -1034,7 +1030,7 @@ impl CollectionView {
                 .collect();
 
             for (f_idx, folder) in col_folders {
-                tree = self.render_folder_recursive(tree, f_idx, folder, 1);
+                tree = self.render_folder_recursive(tree, f_idx, folder, 1, c);
             }
 
             let root_requests: Vec<&CollectionRequest> = self
@@ -1044,7 +1040,7 @@ impl CollectionView {
                 .collect();
 
             for req in root_requests {
-                tree = self.render_request_item(tree, req, 1);
+                tree = self.render_request_item(tree, req, 1, c);
             }
         }
 
@@ -1057,6 +1053,7 @@ impl CollectionView {
         f_idx: usize,
         folder: &'a CollectionFolder,
         depth: usize,
+        c: ThemePalette,
     ) -> iced::widget::Column<'a, Message, Theme, Renderer> {
         let is_expanded = self.expanded_folders.get(f_idx).copied().unwrap_or(false);
         let is_renaming = self.renaming_folder == Some(folder.id);
@@ -1070,26 +1067,28 @@ impl CollectionView {
                     .size(12)
                     .padding(Padding::from([4, 6]))
                     .width(Length::Fill)
-                    .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                        let border_color = match status {
-                            iced::widget::text_input::Status::Focused { .. } => ThemeColors::ACCENT,
-                            _ => ThemeColors::BORDER,
-                        };
-                        iced::widget::text_input::Style {
-                            background: iced::Background::Color(ThemeColors::BG_DARK),
-                            border: iced::Border::default()
-                                .rounded(4)
-                                .color(border_color)
-                                .width(1),
-                            icon: ThemeColors::TEXT_MUTED,
-                            placeholder: ThemeColors::TEXT_DIM,
-                            value: ThemeColors::TEXT_PRIMARY,
-                            selection: ThemeColors::ACCENT_DIM,
+                    .style(
+                        move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                            let border_color = match status {
+                                iced::widget::text_input::Status::Focused { .. } => c.accent,
+                                _ => c.border,
+                            };
+                            iced::widget::text_input::Style {
+                                background: iced::Background::Color(c.bg_dark),
+                                border: iced::Border::default()
+                                    .rounded(4)
+                                    .color(border_color)
+                                    .width(1),
+                                icon: c.text_muted,
+                                placeholder: c.text_dim,
+                                value: c.text_primary,
+                                selection: c.accent_dim,
+                            }
                         }
-                    }),
-                icon_btn_style(lucide::check().size(11).into(), ThemeColors::SUCCESS)
+                    ),
+                icon_btn_style(lucide::check().size(11).into(), c.success)
                     .on_press(Message::ConfirmRenameFolder),
-                icon_btn_style(lucide::x().size(11).into(), ThemeColors::TEXT_SECONDARY)
+                icon_btn_style(lucide::x().size(11).into(), c.text_secondary)
                     .on_press(Message::CancelRenameFolder),
             ]
             .spacing(4)
@@ -1099,20 +1098,20 @@ impl CollectionView {
             let expand_icon: Element<'_, Message, Theme, Renderer> = if is_expanded {
                 lucide::chevron_down()
                     .size(11)
-                    .color(ThemeColors::TEXT_SECONDARY)
+                    .color(c.text_secondary)
                     .into()
             } else {
                 lucide::chevron_right()
                     .size(11)
-                    .color(ThemeColors::TEXT_SECONDARY)
+                    .color(c.text_secondary)
                     .into()
             };
 
             let folder_content = row![
                 Self::indent(depth),
                 expand_icon,
-                lucide::folder_open().size(12).color(ThemeColors::WARNING),
-                text(&folder.name).size(12).color(ThemeColors::TEXT_PRIMARY),
+                lucide::folder_open().size(12).color(c.warning),
+                text(&folder.name).size(12).color(c.text_primary),
             ]
             .spacing(3)
             .align_y(Alignment::Center);
@@ -1121,35 +1120,29 @@ impl CollectionView {
             if is_pending_delete {
                 actions = actions
                     .push(
-                        icon_btn_style(
-                            text("Delete?").size(10).color(ThemeColors::ERROR).into(),
-                            ThemeColors::ERROR,
-                        )
-                        .on_press(Message::ConfirmDeleteFolder(folder.id)),
+                        icon_btn_style(text("Delete?").size(10).color(c.error).into(), c.error)
+                            .on_press(Message::ConfirmDeleteFolder(folder.id)),
                     )
                     .push(
-                        icon_btn_style(lucide::x().size(10).into(), ThemeColors::TEXT_SECONDARY)
+                        icon_btn_style(lucide::x().size(10).into(), c.text_secondary)
                             .on_press(Message::CancelDeleteFolder),
                     );
             } else {
                 actions = actions
                     .push(
-                        icon_btn_style(
-                            lucide::pencil().size(10).into(),
-                            ThemeColors::TEXT_SECONDARY,
-                        )
-                        .on_press(Message::StartRenameFolder(folder.id)),
+                        icon_btn_style(lucide::pencil().size(10).into(), c.text_secondary)
+                            .on_press(Message::StartRenameFolder(folder.id)),
                     )
                     .push(
-                        icon_btn_style(lucide::trash().size(10).into(), ThemeColors::ERROR)
+                        icon_btn_style(lucide::trash().size(10).into(), c.error)
                             .on_press(Message::RequestDeleteFolder(folder.id)),
                     );
             }
 
             let row_button = button(folder_content)
                 .padding(Padding::from([4, 6]))
-                .style(|_theme, _status| button::Style {
-                    background: Some(iced::Background::Color(ThemeColors::BG_MEDIUM)),
+                .style(move |_theme, _status| button::Style {
+                    background: Some(iced::Background::Color(c.bg_medium)),
                     border: iced::Border::default()
                         .rounded(4)
                         .color(iced::Color::TRANSPARENT),
@@ -1167,15 +1160,16 @@ impl CollectionView {
             let context_menu = ContextMenu::new(full_row, move || {
                 container(
                     column![
-                        context_menu_item("New Sub-folder")
+                        context_menu_item("New Sub-folder", c)
                             .on_press(Message::ShowNewFolderInput(col_id, Some(folder_id))),
-                        context_menu_item("Rename").on_press(Message::StartRenameFolder(folder_id)),
-                        danger_item("Delete").on_press(Message::RequestDeleteFolder(folder_id)),
+                        context_menu_item("Rename", c)
+                            .on_press(Message::StartRenameFolder(folder_id)),
+                        danger_item("Delete", c).on_press(Message::RequestDeleteFolder(folder_id)),
                     ]
                     .spacing(2)
                     .padding(4),
                 )
-                .style(|_theme: &Theme| context_menu_style())
+                .style(context_menu_style)
                 .width(Length::Fixed(170.0))
                 .into()
             });
@@ -1194,28 +1188,28 @@ impl CollectionView {
                         .size(12)
                         .padding(Padding::from([4, 6]))
                         .width(Length::Fill)
-                        .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                            let border_color = match status {
-                                iced::widget::text_input::Status::Focused { .. } => {
-                                    ThemeColors::ACCENT
+                        .style(
+                            move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                                let border_color = match status {
+                                    iced::widget::text_input::Status::Focused { .. } => c.accent,
+                                    _ => c.border,
+                                };
+                                iced::widget::text_input::Style {
+                                    background: iced::Background::Color(c.bg_dark),
+                                    border: iced::Border::default()
+                                        .rounded(4)
+                                        .color(border_color)
+                                        .width(1),
+                                    icon: c.text_muted,
+                                    placeholder: c.text_dim,
+                                    value: c.text_primary,
+                                    selection: c.accent_dim,
                                 }
-                                _ => ThemeColors::BORDER,
-                            };
-                            iced::widget::text_input::Style {
-                                background: iced::Background::Color(ThemeColors::BG_DARK),
-                                border: iced::Border::default()
-                                    .rounded(4)
-                                    .color(border_color)
-                                    .width(1),
-                                icon: ThemeColors::TEXT_MUTED,
-                                placeholder: ThemeColors::TEXT_DIM,
-                                value: ThemeColors::TEXT_PRIMARY,
-                                selection: ThemeColors::ACCENT_DIM,
                             }
-                        }),
-                    icon_btn_style(lucide::check().size(11).into(), ThemeColors::SUCCESS)
+                        ),
+                    icon_btn_style(lucide::check().size(11).into(), c.success)
                         .on_press(Message::CreateFolder),
-                    icon_btn_style(lucide::x().size(11).into(), ThemeColors::TEXT_SECONDARY)
+                    icon_btn_style(lucide::x().size(11).into(), c.text_secondary)
                         .on_press(Message::HideNewFolderInput),
                 ]
                 .spacing(4)
@@ -1231,7 +1225,7 @@ impl CollectionView {
                 .collect();
 
             for (sub_f_idx, sub_folder) in sub_folders {
-                tree = self.render_folder_recursive(tree, sub_f_idx, sub_folder, depth + 1);
+                tree = self.render_folder_recursive(tree, sub_f_idx, sub_folder, depth + 1, c);
             }
 
             let folder_requests: Vec<&CollectionRequest> = self
@@ -1241,7 +1235,7 @@ impl CollectionView {
                 .collect();
 
             for req in folder_requests {
-                tree = self.render_request_item(tree, req, depth + 1);
+                tree = self.render_request_item(tree, req, depth + 1, c);
             }
         }
 
@@ -1253,9 +1247,10 @@ impl CollectionView {
         mut tree: iced::widget::Column<'a, Message, Theme, Renderer>,
         req: &'a CollectionRequest,
         depth: usize,
+        c: ThemePalette,
     ) -> iced::widget::Column<'a, Message, Theme, Renderer> {
-        let method_color = theme::method_color(&req.method);
-        let method_bg = theme::method_color_dim(&req.method);
+        let method_color = c.method_color(&req.method);
+        let method_bg = c.method_badge_bg(&req.method);
         let is_renaming = self.renaming_request == Some(req.id);
         let is_pending_delete = self.pending_delete_request == Some(req.id);
 
@@ -1267,26 +1262,28 @@ impl CollectionView {
                     .size(11)
                     .padding(Padding::from([3, 5]))
                     .width(Length::Fill)
-                    .style(|_theme: &Theme, status: iced::widget::text_input::Status| {
-                        let border_color = match status {
-                            iced::widget::text_input::Status::Focused { .. } => ThemeColors::ACCENT,
-                            _ => ThemeColors::BORDER,
-                        };
-                        iced::widget::text_input::Style {
-                            background: iced::Background::Color(ThemeColors::BG_DARK),
-                            border: iced::Border::default()
-                                .rounded(4)
-                                .color(border_color)
-                                .width(1),
-                            icon: ThemeColors::TEXT_MUTED,
-                            placeholder: ThemeColors::TEXT_DIM,
-                            value: ThemeColors::TEXT_PRIMARY,
-                            selection: ThemeColors::ACCENT_DIM,
+                    .style(
+                        move |_theme: &Theme, status: iced::widget::text_input::Status| {
+                            let border_color = match status {
+                                iced::widget::text_input::Status::Focused { .. } => c.accent,
+                                _ => c.border,
+                            };
+                            iced::widget::text_input::Style {
+                                background: iced::Background::Color(c.bg_dark),
+                                border: iced::Border::default()
+                                    .rounded(4)
+                                    .color(border_color)
+                                    .width(1),
+                                icon: c.text_muted,
+                                placeholder: c.text_dim,
+                                value: c.text_primary,
+                                selection: c.accent_dim,
+                            }
                         }
-                    }),
-                icon_btn_style(lucide::check().size(10).into(), ThemeColors::SUCCESS)
+                    ),
+                icon_btn_style(lucide::check().size(10).into(), c.success)
                     .on_press(Message::ConfirmRenameRequest),
-                icon_btn_style(lucide::x().size(10).into(), ThemeColors::TEXT_SECONDARY)
+                icon_btn_style(lucide::x().size(10).into(), c.text_secondary)
                     .on_press(Message::CancelRenameRequest),
             ]
             .spacing(4)
@@ -1313,7 +1310,7 @@ impl CollectionView {
             let req_content = row![
                 Self::indent(depth),
                 method_badge,
-                text(&req.name).size(11).color(ThemeColors::TEXT_PRIMARY),
+                text(&req.name).size(11).color(c.text_primary),
             ]
             .spacing(4)
             .align_y(Alignment::Center);
@@ -1322,27 +1319,21 @@ impl CollectionView {
             if is_pending_delete {
                 actions = actions
                     .push(
-                        icon_btn_style(
-                            text("Del?").size(9).color(ThemeColors::ERROR).into(),
-                            ThemeColors::ERROR,
-                        )
-                        .on_press(Message::ConfirmDeleteRequest(req.id)),
+                        icon_btn_style(text("Del?").size(9).color(c.error).into(), c.error)
+                            .on_press(Message::ConfirmDeleteRequest(req.id)),
                     )
                     .push(
-                        icon_btn_style(lucide::x().size(9).into(), ThemeColors::TEXT_SECONDARY)
+                        icon_btn_style(lucide::x().size(9).into(), c.text_secondary)
                             .on_press(Message::CancelDeleteRequest),
                     );
             } else {
                 actions = actions
                     .push(
-                        icon_btn_style(
-                            lucide::pencil().size(9).into(),
-                            ThemeColors::TEXT_SECONDARY,
-                        )
-                        .on_press(Message::StartRenameRequest(req.id)),
+                        icon_btn_style(lucide::pencil().size(9).into(), c.text_secondary)
+                            .on_press(Message::StartRenameRequest(req.id)),
                     )
                     .push(
-                        icon_btn_style(lucide::trash().size(9).into(), ThemeColors::ERROR)
+                        icon_btn_style(lucide::trash().size(9).into(), c.error)
                             .on_press(Message::RequestDeleteRequest(req.id)),
                     );
             }
@@ -1351,8 +1342,8 @@ impl CollectionView {
                 .on_press(Message::LoadRequest(req.id))
                 .width(Length::Fill)
                 .padding(Padding::from([5, 6]))
-                .style(|_theme, _status| button::Style {
-                    background: Some(iced::Background::Color(ThemeColors::BG_MEDIUM)),
+                .style(move |_theme, _status| button::Style {
+                    background: Some(iced::Background::Color(c.bg_medium)),
                     border: iced::Border::default()
                         .rounded(4)
                         .color(iced::Color::TRANSPARENT),
@@ -1368,17 +1359,19 @@ impl CollectionView {
             let context_menu = ContextMenu::new(full_row, move || {
                 container(
                     column![
-                        context_menu_item("Move Up").on_press(Message::MoveRequestUp(req_id)),
-                        context_menu_item("Move Down").on_press(Message::MoveRequestDown(req_id)),
-                        context_menu_item("Move to Folder...")
+                        context_menu_item("Move Up", c).on_press(Message::MoveRequestUp(req_id)),
+                        context_menu_item("Move Down", c)
+                            .on_press(Message::MoveRequestDown(req_id)),
+                        context_menu_item("Move to Folder...", c)
                             .on_press(Message::StartMoveToFolder(req_id)),
-                        context_menu_item("Rename").on_press(Message::StartRenameRequest(req_id)),
-                        danger_item("Delete").on_press(Message::RequestDeleteRequest(req_id)),
+                        context_menu_item("Rename", c)
+                            .on_press(Message::StartRenameRequest(req_id)),
+                        danger_item("Delete", c).on_press(Message::RequestDeleteRequest(req_id)),
                     ]
                     .spacing(2)
                     .padding(4),
                 )
-                .style(|_theme: &Theme| context_menu_style())
+                .style(context_menu_style)
                 .width(Length::Fixed(170.0))
                 .into()
             });

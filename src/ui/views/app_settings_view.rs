@@ -80,7 +80,7 @@ impl AppSettingsView {
             ca_cert_path: String::new(),
             client_cert_path: String::new(),
             client_key_path: String::new(),
-            user_agent: "Astraio/0.6.0".to_string(),
+            user_agent: concat!("Astraio/", env!("CARGO_PKG_VERSION")).to_string(),
             max_body_size: "10".to_string(),
             show_ai_button: true,
             saved: false,
@@ -343,6 +343,7 @@ impl AppSettingsView {
                     .padding(10),
                 text_input("Proxy Password", &self.proxy_password)
                     .on_input(Message::ProxyAuthPasswordChanged)
+                    .secure(true)
                     .padding(10),
             ]
             .spacing(10)
@@ -431,7 +432,7 @@ impl AppSettingsView {
         // ── About ───────────────────────────────────────────────
         let about_section = column![
             text("About").size(18),
-            row![text("Version:"), text("0.6.0")].spacing(10),
+            row![text("Version:"), text(env!("CARGO_PKG_VERSION"))].spacing(10),
             row![text("License:"), text("MIT / Commercial")].spacing(10),
         ]
         .spacing(8);

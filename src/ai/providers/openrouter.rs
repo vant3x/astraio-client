@@ -1,5 +1,10 @@
 use crate::ai::provider::AiProviderAdapter;
-use crate::ai::types::{AiChatRequest, AiChatResponse, AiProviderError, AiUsage};
+use crate::ai::providers::common::{
+    anthropic_supports_temperature, api_error_message, http_client, is_openai_reasoning_model,
+    normalize_models, stream_error_message,
+};
+use crate::ai::providers::sse::{sse_data, LineBuffer};
+use crate::ai::types::{AiChatRequest, AiChatResponse, AiProviderError, AiStreamEvent, AiUsage};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -14,8 +19,40 @@ impl OpenRouterProvider {
     pub fn new(api_key: String, base_url: String) -> Self {
         Self {
             api_key,
-            base_url,
-            http_client: reqwest::Client::new(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            http_client: http_client(),
+        }
+    }
+
+    fn auth(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.api_key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.api_key)
+        }
+    }
+
+    fn build_body(&self, request: &AiChatRequest, stream: bool) -> ChatCompletionRequest {
+        let bare_model = request.model.rsplit('/').next().unwrap_or(&request.model);
+        let omit_temperature = is_openai_reasoning_model(bare_model)
+            || (bare_model.starts_with("claude-") && !anthropic_supports_temperature(bare_model));
+
+        ChatCompletionRequest {
+            model: request.model.clone(),
+            messages: request
+                .messages
+                .iter()
+                .map(|message| ChatMessage {
+                    role: message.role.to_string(),
+                    content: message.content.clone(),
+                })
+                .collect(),
+            max_tokens: request.max_tokens,
+            temperature: (!omit_temperature).then_some(request.temperature).flatten(),
+            stream_options: stream.then_some(StreamOptions {
+                include_usage: true,
+            }),
+            stream,
         }
     }
 }
@@ -28,7 +65,14 @@ struct ChatCompletionRequest {
     max_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream_options: Option<StreamOptions>,
     stream: bool,
+}
+
+#[derive(Serialize)]
+struct StreamOptions {
+    include_usage: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -53,23 +97,36 @@ struct ChatMessageResponse {
     content: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Clone, Copy)]
 struct CompletionUsage {
+    #[serde(default)]
     prompt_tokens: u32,
+    #[serde(default)]
     completion_tokens: u32,
+    #[serde(default)]
     total_tokens: u32,
+}
+
+impl From<CompletionUsage> for AiUsage {
+    fn from(usage: CompletionUsage) -> Self {
+        Self {
+            prompt_tokens: usage.prompt_tokens,
+            completion_tokens: usage.completion_tokens,
+            total_tokens: usage.total_tokens,
+        }
+    }
 }
 
 #[derive(Deserialize)]
 struct StreamChunk {
+    #[serde(default)]
     choices: Vec<StreamChoice>,
+    usage: Option<CompletionUsage>,
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
 struct StreamChoice {
     delta: Option<StreamDelta>,
-    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -78,91 +135,57 @@ struct StreamDelta {
 }
 
 #[derive(Deserialize)]
-struct ApiError {
-    error: ApiErrorDetail,
+struct ModelsResponse {
+    #[serde(default)]
+    data: Vec<ModelEntry>,
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
-struct ApiErrorDetail {
-    message: String,
-    #[serde(rename = "type")]
-    error_type: Option<String>,
-    code: Option<String>,
+struct ModelEntry {
+    id: String,
 }
 
 #[async_trait]
 impl AiProviderAdapter for OpenRouterProvider {
     async fn chat(&self, request: AiChatRequest) -> Result<AiChatResponse, AiProviderError> {
-        let messages: Vec<ChatMessage> = request
-            .messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: m.role.to_string(),
-                content: m.content.clone(),
-            })
-            .collect();
-
-        let body = ChatCompletionRequest {
-            model: request.model,
-            messages,
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stream: false,
-        };
+        let body = self.build_body(&request, false);
 
         let response = self
-            .http_client
-            .post(format!("{}/chat/completions", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
+            .auth(
+                self.http_client
+                    .post(format!("{}/chat/completions", self.base_url)),
+            )
             .header("Content-Type", "application/json")
             .header("HTTP-Referer", "https://astraio.vercel.app")
             .header("X-Title", "Astraio Client")
             .json(&body)
             .send()
             .await
-            .map_err(|e| AiProviderError {
-                message: format!("Request failed: {e}"),
-                code: None,
-            })?;
+            .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
-        let text = response.text().await.map_err(|e| AiProviderError {
-            message: format!("Failed to read response: {e}"),
-            code: None,
-        })?;
+        let text = response
+            .text()
+            .await
+            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
 
         if !status.is_success() {
-            let api_err: Result<ApiError, _> = serde_json::from_str(&text);
-            return Err(AiProviderError {
-                message: api_err
-                    .as_ref()
-                    .map(|e| e.error.message.clone())
-                    .unwrap_or_else(|_| text.clone()),
-                code: Some(status.as_u16().to_string()),
-            });
+            return Err(AiProviderError::with_code(
+                api_error_message(&text),
+                status.as_u16().to_string(),
+            ));
         }
 
-        let completion: ChatCompletionResponse =
-            serde_json::from_str(&text).map_err(|e| AiProviderError {
-                message: format!("Failed to parse response: {e}"),
-                code: None,
-            })?;
+        let completion: ChatCompletionResponse = serde_json::from_str(&text)
+            .map_err(|e| AiProviderError::new(format!("Failed to parse response: {e}")))?;
 
         let content = completion
             .choices
             .first()
-            .and_then(|c| c.message.content.clone())
+            .and_then(|choice| choice.message.content.clone())
             .unwrap_or_default();
 
-        let usage = completion
-            .usage
-            .map(|u| AiUsage {
-                prompt_tokens: u.prompt_tokens,
-                completion_tokens: u.completion_tokens,
-                total_tokens: u.total_tokens,
-            })
-            .unwrap_or_default();
+        let usage = completion.usage.map(AiUsage::from).unwrap_or_default();
 
         Ok(AiChatResponse {
             content,
@@ -174,38 +197,21 @@ impl AiProviderAdapter for OpenRouterProvider {
     async fn chat_stream(
         &self,
         request: AiChatRequest,
-    ) -> Result<tokio::sync::mpsc::Receiver<String>, AiProviderError> {
-        let messages: Vec<ChatMessage> = request
-            .messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: m.role.to_string(),
-                content: m.content.clone(),
-            })
-            .collect();
-
-        let body = ChatCompletionRequest {
-            model: request.model,
-            messages,
-            max_tokens: request.max_tokens,
-            temperature: request.temperature,
-            stream: true,
-        };
+    ) -> Result<tokio::sync::mpsc::Receiver<AiStreamEvent>, AiProviderError> {
+        let body = self.build_body(&request, true);
 
         let response = self
-            .http_client
-            .post(format!("{}/chat/completions", self.base_url))
-            .header("Authorization", format!("Bearer {}", self.api_key))
+            .auth(
+                self.http_client
+                    .post(format!("{}/chat/completions", self.base_url)),
+            )
             .header("Content-Type", "application/json")
             .header("HTTP-Referer", "https://astraio.vercel.app")
             .header("X-Title", "Astraio Client")
             .json(&body)
             .send()
             .await
-            .map_err(|e| AiProviderError {
-                message: format!("Request failed: {e}"),
-                code: None,
-            })?;
+            .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -213,55 +219,68 @@ impl AiProviderAdapter for OpenRouterProvider {
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
-            let api_err: Result<ApiError, _> = serde_json::from_str(&text);
-            return Err(AiProviderError {
-                message: api_err
-                    .as_ref()
-                    .map(|e| e.error.message.clone())
-                    .unwrap_or_else(|_| text.clone()),
-                code: Some(status.as_u16().to_string()),
-            });
+            return Err(AiProviderError::with_code(
+                api_error_message(&text),
+                status.as_u16().to_string(),
+            ));
         }
 
-        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
         let stream = response.bytes_stream();
 
         tokio::spawn(async move {
-            let mut buffer = String::new();
+            let mut lines = LineBuffer::new();
+            let mut usage_sent = false;
             let mut stream = stream;
 
             while let Some(chunk_result) = stream.next().await {
                 let chunk = match chunk_result {
-                    Ok(c) => c,
+                    Ok(chunk) => chunk,
                     Err(e) => {
-                        log::warn!("OpenRouter stream chunk error: {e}");
-                        break;
+                        let _ = tx
+                            .send(AiStreamEvent::Error(format!("Stream error: {e}")))
+                            .await;
+                        return;
                     }
                 };
 
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                lines.push(&chunk);
 
-                while let Some(newline_pos) = buffer.find('\n') {
-                    let line = buffer[..newline_pos].trim().to_string();
-                    buffer = buffer[newline_pos + 1..].to_string();
+                while let Some(line) = lines.next_line() {
+                    let Some(data) = sse_data(&line) else {
+                        continue;
+                    };
+                    let data = data.trim();
 
-                    if line.is_empty() || !line.starts_with("data: ") {
+                    if data.is_empty() {
                         continue;
                     }
-
-                    let data = &line[6..];
                     if data == "[DONE]" {
                         return;
                     }
+                    if let Some(error) = stream_error_message(data) {
+                        let _ = tx.send(AiStreamEvent::Error(error)).await;
+                        return;
+                    }
 
-                    if let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) {
-                        if let Some(choice) = chunk.choices.first() {
-                            if let Some(delta) = &choice.delta {
-                                if let Some(content) = &delta.content {
-                                    if tx.send(content.clone()).await.is_err() {
-                                        return;
-                                    }
-                                }
+                    let Ok(chunk) = serde_json::from_str::<StreamChunk>(data) else {
+                        log::debug!("OpenRouter stream: could not parse chunk: {data}");
+                        continue;
+                    };
+
+                    if let Some(usage) = chunk.usage {
+                        if !usage_sent {
+                            usage_sent = true;
+                            let _ = tx.send(AiStreamEvent::Usage(usage.into())).await;
+                        }
+                    }
+
+                    for choice in chunk.choices {
+                        if let Some(content) = choice.delta.and_then(|delta| delta.content) {
+                            if !content.is_empty()
+                                && tx.send(AiStreamEvent::Delta(content)).await.is_err()
+                            {
+                                return;
                             }
                         }
                     }
@@ -272,20 +291,82 @@ impl AiProviderAdapter for OpenRouterProvider {
         Ok(rx)
     }
 
-    fn name(&self) -> &str {
-        "OpenRouter"
+    async fn fetch_models(&self) -> Result<Vec<String>, AiProviderError> {
+        let response = self
+            .auth(self.http_client.get(format!("{}/models", self.base_url)))
+            .send()
+            .await
+            .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
+
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
+
+        if !status.is_success() {
+            return Err(AiProviderError::with_code(
+                api_error_message(&text),
+                status.as_u16().to_string(),
+            ));
+        }
+
+        let models: ModelsResponse = serde_json::from_str(&text)
+            .map_err(|e| AiProviderError::new(format!("Failed to parse model list: {e}")))?;
+
+        Ok(normalize_models(
+            models.data.into_iter().map(|model| model.id).collect(),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ai::types::{AiChatMessage, AiRole};
+
+    fn request(model: &str) -> AiChatRequest {
+        AiChatRequest {
+            model: model.to_string(),
+            messages: vec![AiChatMessage {
+                role: AiRole::User,
+                content: "hi".to_string(),
+            }],
+            max_tokens: Some(1024),
+            temperature: Some(0.7),
+            stream: true,
+        }
     }
 
-    fn available_models(&self) -> Vec<&str> {
-        vec![
-            "openai/gpt-4o",
-            "openai/gpt-4o-mini",
-            "anthropic/claude-sonnet-4-20250514",
-            "anthropic/claude-3.5-sonnet",
-            "google/gemini-2.0-flash-001",
-            "meta-llama/llama-3.1-405b-instruct",
-            "mistralai/mixtral-8x7b-instruct",
-            "deepseek/deepseek-chat",
-        ]
+    #[test]
+    fn reasoning_models_omit_temperature_and_request_usage() {
+        let provider = OpenRouterProvider::new("key".into(), "https://openrouter.ai/api/v1".into());
+        let json = serde_json::to_value(provider.build_body(&request("openai/gpt-6.1-sol"), true))
+            .unwrap();
+
+        assert!(json.get("temperature").is_none());
+        assert_eq!(json["stream_options"]["include_usage"], true);
+        assert_eq!(json["max_tokens"], 1024);
+    }
+
+    #[test]
+    fn claude_5_models_omit_temperature() {
+        let provider = OpenRouterProvider::new("key".into(), "https://openrouter.ai/api/v1".into());
+        let json = serde_json::to_value(
+            provider.build_body(&request("anthropic/claude-sonnet-5-5"), true),
+        )
+        .unwrap();
+
+        assert!(json.get("temperature").is_none());
+    }
+
+    #[test]
+    fn older_models_keep_temperature() {
+        let provider = OpenRouterProvider::new("key".into(), "https://openrouter.ai/api/v1".into());
+        let json =
+            serde_json::to_value(provider.build_body(&request("openai/gpt-4.1"), false)).unwrap();
+
+        assert_eq!(json["temperature"].as_f64(), Some(0.7f32 as f64));
+        assert!(json.get("stream_options").is_none());
     }
 }

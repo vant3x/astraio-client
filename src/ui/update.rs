@@ -147,11 +147,14 @@ impl AstraioApp {
             Message::ToggleCollections => {
                 self.show_collections = !self.show_collections;
                 if self.show_collections {
-                    let cols = crate::services::collection_service::get_all(&self.db_conn)
-                        .unwrap_or_else(|e| {
-                            log::error!("Failed to refresh collections: {e}");
-                            Vec::new()
-                        });
+                    let cols = crate::services::collection_service::get_all_secure(
+                        &self.db_conn,
+                        &self.secret_store,
+                    )
+                    .unwrap_or_else(|e| {
+                        log::error!("Failed to refresh collections: {e}");
+                        Vec::new()
+                    });
                     self.collection_view.sync_collections(&cols);
                 }
                 Task::none()
@@ -182,6 +185,21 @@ impl AstraioApp {
                 }
                 Task::none()
             }
+            Message::HistorySaved(result) => {
+                match result {
+                    Ok(entry) => {
+                        if self.show_history {
+                            self.history_view.push_entry(entry);
+                        }
+                    }
+                    Err(e) => {
+                        log::error!("Failed to save history entry: {e}");
+                        self.toast_manager
+                            .warning(format!("History not saved: {e}"));
+                    }
+                }
+                Task::none()
+            }
             Message::HistorySearchDebounced => {
                 super::handlers::history::refresh_history_entries(self);
                 Task::none()
@@ -195,9 +213,22 @@ impl AstraioApp {
             Message::GraphQLMsg(msg) => super::handlers::graphql::handle_message(self, msg),
             Message::MockServerMsg(msg) => super::handlers::mock_server::handle_message(self, msg),
             Message::AiMsg(msg) => super::handlers::ai::handle_message(self, msg),
-            Message::AiStreamReady(rx) => {
-                self.ai_stream.set_receiver(rx);
+            Message::AiStreamReady(stream_id, rx) => {
+                self.ai_stream.set_receiver(stream_id, rx);
                 Task::none()
+            }
+            Message::AiStreamUpdate(stream_id, msg) => {
+                if stream_id != self.ai_stream.stream_id {
+                    return Task::none();
+                }
+                if matches!(
+                    &msg,
+                    crate::ui::views::ai_chat_view::Message::ReceiveStreamEnd
+                        | crate::ui::views::ai_chat_view::Message::ReceiveError(_)
+                ) {
+                    self.ai_stream.clear();
+                }
+                super::handlers::ai::handle_message(self, msg)
             }
             Message::AppSettingsMsg(msg) => {
                 super::handlers::app_settings::handle_message(self, msg)
@@ -222,11 +253,23 @@ impl AstraioApp {
                 Task::none()
             }
             Message::PollMockServerLogs => {
-                for handle in self.mock.handles.values() {
-                    if let Ok(mut rx) = handle.log_rx.try_lock() {
-                        while let Ok(log) = rx.try_recv() {
-                            self.mock.view.logs.push(log);
+                // Cap the in-memory log buffer so a chatty endpoint can't grow
+                // it without bound during a long session (only the last 50 are
+                // rendered anyway).
+                const MAX_MOCK_LOGS: usize = 500;
+                // Only touch the log channels while a mock server is actually
+                // running; with no handles there is nothing to drain.
+                if !self.mock.handles.is_empty() {
+                    for handle in self.mock.handles.values() {
+                        if let Ok(mut rx) = handle.log_rx.try_lock() {
+                            while let Ok(log) = rx.try_recv() {
+                                self.mock.view.logs.push(log);
+                            }
                         }
+                    }
+                    if self.mock.view.logs.len() > MAX_MOCK_LOGS {
+                        let excess = self.mock.view.logs.len() - MAX_MOCK_LOGS;
+                        self.mock.view.logs.drain(..excess);
                     }
                 }
 
@@ -312,11 +355,14 @@ impl AstraioApp {
             Message::OAuth2AutoPollToggle(index, enabled) => {
                 super::handlers::oauth2::handle_auto_poll_toggle(self, index, enabled)
             }
-            Message::SaveActiveScripts => super::handlers::http_request::handle_http_request_msg(
-                self,
-                self.active_request_tab_index,
-                http_request_view::Message::SaveScripts,
-            ),
+            Message::ToggleImportCurl => {
+                self.active_protocol = Protocol::Http;
+                self.current_view = View::Main;
+                if let Some(view) = self.request_tabs.get_mut(self.active_request_tab_index) {
+                    view.update(http_request_view::Message::ImportCurlToggle);
+                }
+                Task::none()
+            }
             Message::ToggleResponseSearch => {
                 if let Some(view) = self.request_tabs.get_mut(self.active_request_tab_index) {
                     view.update(http_request_view::Message::ToggleResponseSearch);
@@ -582,7 +628,8 @@ impl AstraioApp {
                 Task::none()
             }
             Message::ShowAbout => {
-                self.toast_manager.info("Astraio Client v0.6.0");
+                self.toast_manager
+                    .info(concat!("Astraio Client v", env!("CARGO_PKG_VERSION")));
                 Task::none()
             }
             Message::Quit => {

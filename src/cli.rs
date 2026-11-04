@@ -189,6 +189,10 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
     let store = crate::services::secret_store::SecretStore::new();
     let _ = crate::services::secret_store::migrate_plaintext_tokens_to_keyring(&store, &conn);
     let _ = crate::services::secret_store::migrate_collection_auth_to_keyring(&store, &conn);
+    let _ = crate::services::secret_store::migrate_environment_secrets_to_keyring(&store, &conn);
+    let _ = crate::services::secret_store::migrate_global_proxy_password_to_keyring(&store, &conn);
+    let _ =
+        crate::services::secret_store::migrate_collection_proxy_passwords_to_keyring(&store, &conn);
 
     let timeout = cli.timeout;
     let insecure = cli.insecure;
@@ -214,6 +218,7 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
                 insecure,
                 &format,
                 environment.as_deref(),
+                &store,
             )
             .await?;
         }
@@ -248,7 +253,7 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
             list_items(&conn, &r#type, collection)?;
         }
         Commands::Export { id, output } => {
-            export_collection(&conn, id, output)?;
+            export_collection(&conn, id, output, &store)?;
         }
         Commands::Import { file, name } => {
             import_collection(&conn, file, name)?;
@@ -289,6 +294,7 @@ async fn run_single_request(
     insecure: bool,
     format: &OutputFormat,
     environment: Option<&str>,
+    store: &crate::services::secret_store::SecretStore,
 ) -> Result<(), AppError> {
     let entry = database::get_collection_request_by_id(conn, id)?
         .ok_or_else(|| AppError::Parse(format!("Request with ID {} not found", id)))?;
@@ -319,7 +325,7 @@ async fn run_single_request(
 
     // Apply environment variables if specified
     if let Some(env_name) = environment {
-        if let Some(env) = get_environment_by_name(conn, env_name) {
+        if let Some(env) = get_environment_by_name(conn, store, env_name) {
             apply_environment_to_request(&mut request, &env);
         }
     }
@@ -515,9 +521,17 @@ fn list_items(conn: &Connection, r#type: &str, collection_id: Option<i32>) -> Re
     Ok(())
 }
 
-fn export_collection(conn: &Connection, id: i32, output: Option<String>) -> Result<(), AppError> {
-    let collection = database::get_collection_by_id(conn, id)?
+fn export_collection(
+    conn: &Connection,
+    id: i32,
+    output: Option<String>,
+    store: &crate::services::secret_store::SecretStore,
+) -> Result<(), AppError> {
+    let mut collection = database::get_collection_by_id(conn, id)?
         .ok_or_else(|| AppError::Parse(format!("Collection {} not found", id)))?;
+    // Secret variable values live in the keyring; include them in the export
+    // like the desktop UI does.
+    crate::services::collection_service::restore_collection_secrets(store, &mut collection);
     let requests = database::get_collection_requests(conn, id, None)?;
 
     let export_data = serde_json::json!({
@@ -643,11 +657,17 @@ fn apply_environment_to_request(request: &mut HttpRequest, env: &Environment) {
     }
 }
 
-fn get_environment_by_name(conn: &Connection, name: &str) -> Option<Environment> {
-    database::get_environments(conn)
+fn get_environment_by_name(
+    conn: &Connection,
+    store: &crate::services::secret_store::SecretStore,
+    name: &str,
+) -> Option<Environment> {
+    let mut env = database::get_environments(conn)
         .ok()?
         .into_iter()
-        .find(|e| e.name == name)
+        .find(|e| e.name == name)?;
+    crate::services::environment_service::restore_env_secrets(store, &mut env);
+    Some(env)
 }
 
 async fn execute_request(

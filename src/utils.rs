@@ -42,6 +42,19 @@ pub fn truncate_str(s: &str, max_bytes: usize) -> &str {
     &s[..cut]
 }
 
+/// Returns the last `max_bytes` bytes of `s` without splitting a UTF-8
+/// character (a naive `&s[s.len() - max..]` panics on multibyte text).
+pub fn tail_str(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut start = s.len() - max_bytes;
+    while start < s.len() && !s.is_char_boundary(start) {
+        start += 1;
+    }
+    &s[start..]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

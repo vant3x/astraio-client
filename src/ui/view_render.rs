@@ -193,7 +193,7 @@ impl AstraioApp {
                         column![
                             toolbar,
                             env_help_section,
-                            self.ai_view.view().map(Message::AiMsg),
+                            self.ai_view.view(&self.theme()).map(Message::AiMsg),
                         ]
                     }
                 };
@@ -206,9 +206,13 @@ impl AstraioApp {
                 let content: Element<'_, Message> = {
                     let history_panel_opt = if self.show_history {
                         Some(
-                            container(self.history_view.view().map(Message::HistoryMsg))
-                                .width(Length::FillPortion(1))
-                                .height(Length::Fill),
+                            container(
+                                self.history_view
+                                    .view(&self.theme())
+                                    .map(Message::HistoryMsg),
+                            )
+                            .width(Length::FillPortion(1))
+                            .height(Length::Fill),
                         )
                     } else {
                         None
@@ -216,9 +220,13 @@ impl AstraioApp {
 
                     let collections_panel_opt = if self.show_collections {
                         Some(
-                            container(self.collection_view.view().map(Message::CollectionMsg))
-                                .width(Length::FillPortion(1))
-                                .height(Length::Fill),
+                            container(
+                                self.collection_view
+                                    .view(&self.theme())
+                                    .map(Message::CollectionMsg),
+                            )
+                            .width(Length::FillPortion(1))
+                            .height(Length::Fill),
                         )
                     } else {
                         None
@@ -247,7 +255,8 @@ impl AstraioApp {
 
                     if self.show_collection_runner {
                         if let Some(runner) = &self.collection_runner_state {
-                            let runner_view = runner.view().map(Message::CollectionRunnerMsg);
+                            let runner_view =
+                                runner.view(&self.theme()).map(Message::CollectionRunnerMsg);
                             let overlay = container(runner_view)
                                 .width(Length::Fill)
                                 .height(Length::Fill)
@@ -266,7 +275,7 @@ impl AstraioApp {
             View::EnvironmentManager => self.env_manager_view.view().map(Message::EnvManagerMsg),
             View::CookieManager => self
                 .cookie_manager_view
-                .view()
+                .view(&self.theme())
                 .map(Message::CookieManagerMsg),
             View::AppSettings => self.app_settings_view.view().map(Message::AppSettingsMsg),
         }

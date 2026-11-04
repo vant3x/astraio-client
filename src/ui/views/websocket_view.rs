@@ -39,7 +39,7 @@ pub enum Message {
     ToggleSkipVerify,
     ToggleShowTls,
     ToggleShowAdvanced,
-    ToggleMessageExpand(String, String),
+    ToggleMessageExpand(u64, String, String),
     CopyMessage(String),
     ReSendMessage(String),
 }
@@ -92,7 +92,7 @@ pub struct WebSocketView {
     pub show_tls: bool,
     pub show_advanced: bool,
     pub max_messages: usize,
-    pub expanded_message: Option<(String, String)>,
+    pub expanded_message: Option<(u64, String, String)>,
     pub last_sent_message: String,
 }
 
@@ -153,7 +153,7 @@ impl Default for WebSocketView {
             stats: WsStats::default(),
             show_tls: false,
             show_advanced: false,
-            max_messages: 10000,
+            max_messages: 1000,
             expanded_message: None,
             last_sent_message: String::new(),
         }
@@ -177,6 +177,9 @@ impl WebSocketView {
         let status_text = match &self.status {
             WsStatus::Disconnected => text("Disconnected").color(Color::from_rgb(0.5, 0.5, 0.5)),
             WsStatus::Connecting => text("Connecting...").color(Color::from_rgb(0.8, 0.7, 0.1)),
+            WsStatus::Disconnecting => {
+                text("Disconnecting...").color(Color::from_rgb(0.8, 0.7, 0.1))
+            }
             WsStatus::Connected => text("Connected").color(Color::from_rgb(0.2, 0.7, 0.3)),
             WsStatus::Error(e) => text(format!("Error: {e}")).color(Color::from_rgb(0.8, 0.2, 0.2)),
         };
@@ -188,6 +191,10 @@ impl WebSocketView {
             }
             WsStatus::Connecting => {
                 button(row![lucide::loader().size(14), text(" Connecting...")].spacing(4))
+            }
+            WsStatus::Disconnecting => {
+                button(row![lucide::loader().size(14), text(" Disconnecting...")].spacing(4))
+                    .on_press(Message::Disconnect)
             }
             WsStatus::Connected => {
                 button(row![lucide::plug_zap().size(14), text(" Disconnect")].spacing(4))
@@ -427,7 +434,9 @@ impl WebSocketView {
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let filtered_messages: Vec<_> = self
+        // Hoist lowercased query out of the per-message closure.
+        let query_lower = self.search_query.to_lowercase();
+        let filtered_messages: Vec<&WsMessage> = self
             .messages
             .iter()
             .filter(|m| {
@@ -440,20 +449,21 @@ impl WebSocketView {
                             | (MessageTypeFilter::Pong, WsMessageType::Pong)
                             | (MessageTypeFilter::Close, WsMessageType::Close)
                     );
-                let matches_search = self.search_query.is_empty()
-                    || m.data
-                        .to_lowercase()
-                        .contains(&self.search_query.to_lowercase())
-                    || m.direction
-                        .to_lowercase()
-                        .contains(&self.search_query.to_lowercase());
+                let matches_search = query_lower.is_empty()
+                    || m.data.to_lowercase().contains(&query_lower)
+                    || m.direction.to_lowercase().contains(&query_lower);
                 matches_type && matches_search
             })
-            .cloned()
             .collect();
 
         let total_messages = self.messages.len();
         let filtered_count = filtered_messages.len();
+
+        // Render only the most recent messages: building widgets for thousands
+        // of rows every frame is what made this panel expensive.
+        const MAX_RENDERED_MESSAGES: usize = 200;
+        let render_start = filtered_count.saturating_sub(MAX_RENDERED_MESSAGES);
+        let rendered_messages = &filtered_messages[render_start..];
 
         let mut message_list = column![].spacing(4);
         if filtered_messages.is_empty() {
@@ -463,6 +473,7 @@ impl WebSocketView {
                         text("No messages yet. Enter a WebSocket URL and click Connect.")
                     }
                     WsStatus::Connecting => text("Connecting..."),
+                    WsStatus::Disconnecting => text("Disconnecting..."),
                     WsStatus::Connected => text("Connected. Send a message to begin."),
                 }
             } else {
@@ -476,7 +487,18 @@ impl WebSocketView {
                     .align_y(Alignment::Center),
             );
         } else {
-            for msg in &filtered_messages {
+            if render_start > 0 {
+                message_list = message_list.push(
+                    text(format!(
+                        "Showing last {} of {} matching messages",
+                        rendered_messages.len(),
+                        filtered_count
+                    ))
+                    .size(10)
+                    .color(Color::from_rgb(0.5, 0.5, 0.5)),
+                );
+            }
+            for msg in rendered_messages {
                 let dir_color = if msg.direction == ">" {
                     Color::from_rgb(0.2, 0.4, 0.8)
                 } else {
@@ -501,7 +523,7 @@ impl WebSocketView {
 
                 let formatted = msg.formatted_data();
                 let is_expanded = self.expanded_message.as_ref()
-                    == Some(&(msg.timestamp.clone(), msg.direction.clone()));
+                    == Some(&(msg.id, msg.timestamp.clone(), msg.direction.clone()));
                 let data_display = if is_expanded {
                     formatted.clone()
                 } else {
@@ -513,16 +535,7 @@ impl WebSocketView {
                     }
                 };
 
-                let byte_size = match msg.message_type {
-                    WsMessageType::Binary => {
-                        // msg.data is space-separated hex bytes, so count them
-                        msg.data
-                            .split_whitespace()
-                            .filter(|s| !s.is_empty())
-                            .count()
-                    }
-                    _ => msg.data.len(),
-                };
+                let byte_size = msg.payload_len();
                 let size_label = if byte_size >= 1024 {
                     format!("{:.1}KB", byte_size as f64 / 1024.0)
                 } else {
@@ -601,6 +614,7 @@ impl WebSocketView {
                             .align_y(Alignment::Start),
                     )
                     .on_press(Message::ToggleMessageExpand(
+                        msg.id,
                         msg.timestamp.clone(),
                         msg.direction.clone(),
                     ))

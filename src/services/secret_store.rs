@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::http_client::config::RequestConfig;
 use rusqlite::params;
 
 const SERVICE_NAME: &str = "com.astraio.client";
@@ -158,12 +159,162 @@ impl SecretStore {
         self.get_secret("proxy", identifier, "pass")
     }
 
+    /// Moves every proxy credential in `config` into the keyring and strips it
+    /// in place, leaving a config that is safe to persist to SQLite.
+    ///
+    /// Covers the `proxy.auth.password` field and `user:pass@` credentials
+    /// embedded in either proxy URL. Best-effort: returns how many values could
+    /// not be stored.
+    pub fn store_proxy_secrets(&self, identifier: &str, config: &mut RequestConfig) -> u32 {
+        let mut failures = 0;
+
+        let had_password = config.proxy_password().is_some();
+        if let Some(password) = config.proxy_password() {
+            // Never re-store a redaction placeholder as if it were a secret.
+            if !crate::persistence::redact::is_redacted(&password) {
+                if let Err(e) = self.store_proxy_password(identifier, &password) {
+                    log::warn!("Failed to store proxy password for '{identifier}': {e}");
+                    failures += 1;
+                }
+            }
+        }
+        config.strip_proxy_password();
+
+        let removed = config.strip_embedded_proxy_credentials();
+        for (field, original) in &removed {
+            if let Err(e) = self.store_secret("proxy", identifier, field, original) {
+                log::warn!("Failed to store proxy URL for '{identifier}': {e}");
+                failures += 1;
+            }
+        }
+
+        // Drop keyring entries that no longer apply to this config.
+        if !had_password {
+            if let Err(e) = self.delete_secret("proxy", identifier, "pass") {
+                log::warn!("Failed to delete stale proxy password for '{identifier}': {e}");
+            }
+        }
+        for field in ["url", "proxy_url"] {
+            if !removed.iter().any(|(kept, _)| *kept == field) {
+                if let Err(e) = self.delete_secret("proxy", identifier, field) {
+                    log::warn!("Failed to delete stale proxy URL for '{identifier}': {e}");
+                }
+            }
+        }
+
+        failures
+    }
+
+    /// Re-injects proxy credentials stripped by [`Self::store_proxy_secrets`],
+    /// clearing legacy redaction placeholders instead of using them.
+    pub fn restore_proxy_secrets(&self, identifier: &str, config: &mut RequestConfig) {
+        match self.get_proxy_password(identifier) {
+            Ok(Some(password)) if !crate::persistence::redact::is_redacted(&password) => {
+                config.set_proxy_password(&password);
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("Failed to restore proxy password for '{identifier}': {e}"),
+        }
+
+        let proxy_url = self.get_proxy_secret_field(identifier, "url");
+        let flat_proxy_url = self.get_proxy_secret_field(identifier, "proxy_url");
+        config.restore_embedded_proxy_credentials(proxy_url, flat_proxy_url);
+
+        if config
+            .proxy_password()
+            .is_some_and(|password| crate::persistence::redact::is_redacted(&password))
+        {
+            config.strip_proxy_password();
+        }
+    }
+
+    fn get_proxy_secret_field(&self, identifier: &str, field: &str) -> Option<String> {
+        match self.get_secret("proxy", identifier, field) {
+            Ok(value) => value,
+            Err(e) => {
+                log::warn!("Failed to restore proxy '{field}' for '{identifier}': {e}");
+                None
+            }
+        }
+    }
+
     pub fn store_pkce_verifier(&self, identifier: &str, verifier: &str) -> Result<(), AppError> {
         self.store_secret("oauth2", identifier, "pkce_verifier", verifier)
     }
 
     pub fn get_pkce_verifier(&self, identifier: &str) -> Result<Option<String>, AppError> {
         self.get_secret("oauth2", identifier, "pkce_verifier")
+    }
+
+    /// Stores every non-empty `(key, value)` pair under
+    /// `category:identifier:key`.
+    ///
+    /// Best-effort: a failing entry is logged, not fatal, so one unavailable
+    /// keyring entry cannot block the rest. Returns how many values could not
+    /// be stored.
+    pub fn store_named_secrets(
+        &self,
+        category: &str,
+        identifier: &str,
+        secrets: &[(String, String)],
+    ) -> u32 {
+        let mut failures = 0;
+        for (key, value) in secrets {
+            if value.is_empty() {
+                continue;
+            }
+            if let Err(e) = self.store_secret(category, identifier, key, value) {
+                log::warn!("Failed to store {category} secret '{key}' for '{identifier}': {e}");
+                failures += 1;
+            }
+        }
+        failures
+    }
+
+    /// Reads the given keys back from the keyring. Missing or unreadable
+    /// entries are skipped (with a log for the latter).
+    pub fn load_named_secrets(
+        &self,
+        category: &str,
+        identifier: &str,
+        keys: &[String],
+    ) -> Vec<(String, String)> {
+        let mut found = Vec::new();
+        for key in keys {
+            match self.get_secret(category, identifier, key) {
+                Ok(Some(value)) if !value.is_empty() => found.push((key.clone(), value)),
+                Ok(_) => {}
+                Err(e) => {
+                    log::warn!("Failed to read {category} secret '{key}' for '{identifier}': {e}");
+                }
+            }
+        }
+        found
+    }
+
+    /// Deletes the given secret keys for an identifier, best-effort.
+    pub fn delete_named_secrets(&self, category: &str, identifier: &str, keys: &[String]) {
+        for key in keys {
+            if let Err(e) = self.delete_secret(category, identifier, key) {
+                log::warn!("Failed to delete {category} secret '{key}' for '{identifier}': {e}");
+            }
+        }
+    }
+
+    /// Clears every keyring entry associated with a saved collection request
+    /// (auth material plus the per-request proxy password).
+    pub fn delete_request_secrets(&self, identifier: &str) {
+        const AUTH_FIELDS: &[&str] = &[
+            "token",
+            "pass",
+            "value",
+            "access_token",
+            "refresh_token",
+            "client_secret",
+        ];
+        let auth_fields: Vec<String> = AUTH_FIELDS.iter().map(|f| f.to_string()).collect();
+        self.delete_named_secrets("auth", identifier, &auth_fields);
+        self.delete_named_secrets("proxy", identifier, &["pass".to_string()]);
     }
 
     /// Stores the secret values of an `Auth` under `category:identifier:*`.
@@ -482,6 +633,182 @@ pub fn migrate_collection_auth_to_keyring(
 
     log::info!("Collection auth migration complete: {migrated} rows migrated");
     let _ = crate::persistence::database::set_app_setting(conn, "auth_secrets_keyring_v1", "true");
+    Ok(migrated)
+}
+
+/// One-time move of environment variables flagged as secret from SQLite into
+/// the keyring, followed by blanking their values in the database row.
+///
+/// Per environment, values are only stripped after every one of them was
+/// stored successfully; otherwise the plaintext row is kept so nothing is
+/// lost. The `env_secrets_keyring_v1` flag is only set when no environment
+/// had failures, so a temporary keyring outage is retried on the next launch
+/// (already-stripped rows have no plaintext left to move and are skipped).
+pub fn migrate_environment_secrets_to_keyring(
+    store: &SecretStore,
+    conn: &rusqlite::Connection,
+) -> Result<u32, AppError> {
+    let already = crate::persistence::database::get_app_setting(conn, "env_secrets_keyring_v1")
+        .is_some_and(|v| v == "true");
+    if already {
+        return Ok(0);
+    }
+
+    let environments = crate::persistence::database::get_environments(conn)?;
+    let mut migrated = 0u32;
+    let mut all_ok = true;
+
+    for env in environments {
+        let secrets: Vec<(String, String)> = env
+            .variables
+            .iter()
+            .filter(|(key, value)| !value.is_empty() && env.secret_keys.contains(key))
+            .cloned()
+            .collect();
+        if secrets.is_empty() {
+            continue;
+        }
+
+        let identifier = crate::services::environment_service::secret_identifier(env.id);
+        let failures = store.store_named_secrets("env", &identifier, &secrets);
+        if failures > 0 {
+            all_ok = false;
+            log::warn!(
+                "Keeping plaintext secrets for environment {}: {failures} values could not be stored in the keyring",
+                env.id
+            );
+            continue;
+        }
+
+        let stripped = crate::services::environment_service::stripped_for_storage(&env);
+        if let Err(e) = crate::persistence::database::update_environment(conn, &stripped) {
+            log::warn!(
+                "Failed to strip secret variables for environment {}: {e}",
+                env.id
+            );
+        } else {
+            migrated += 1;
+        }
+    }
+
+    if all_ok {
+        let _ =
+            crate::persistence::database::set_app_setting(conn, "env_secrets_keyring_v1", "true");
+    }
+    log::info!("Environment secrets migration complete: {migrated} environments migrated");
+    Ok(migrated)
+}
+
+/// One-time move of the global proxy credentials (auth password and any
+/// `user:pass@` embedded in the proxy URLs) from the `global_config` app
+/// setting into the keyring, stripping them from SQLite.
+///
+/// If the keyring is unavailable the flag is not set, so the plaintext row is
+/// kept and the migration retried on the next launch.
+pub fn migrate_global_proxy_password_to_keyring(
+    store: &SecretStore,
+    conn: &rusqlite::Connection,
+) -> Result<bool, AppError> {
+    let already = crate::persistence::database::get_app_setting(conn, "proxy_secret_keyring_v1")
+        .is_some_and(|v| v == "true");
+    if already {
+        return Ok(false);
+    }
+
+    let mut config = crate::http_client::config::GlobalConfig::load(conn);
+    let had_credentials =
+        config.proxy_password().is_some() || config.request_config.has_embedded_proxy_credentials();
+    if had_credentials {
+        let failures = store.store_proxy_secrets("global_config", &mut config.request_config);
+        if failures > 0 {
+            log::warn!(
+                "Keeping plaintext global proxy credentials: {failures} values could not be stored in the keyring"
+            );
+            return Ok(false);
+        }
+        config.save(conn)?;
+    }
+    crate::persistence::database::set_app_setting(conn, "proxy_secret_keyring_v1", "true")?;
+    Ok(had_credentials)
+}
+
+/// One-time move of per-request proxy credentials (auth password and
+/// `user:pass@` inside the proxy URLs) from `collection_requests.config_json`
+/// into the keyring.
+///
+/// Also clears legacy `__redacted__` placeholders: newer builds may have
+/// redacted the password in place without storing it anywhere, and restoring
+/// that placeholder as a real password would break proxy auth.
+pub fn migrate_collection_proxy_passwords_to_keyring(
+    store: &SecretStore,
+    conn: &rusqlite::Connection,
+) -> Result<u32, AppError> {
+    let already =
+        crate::persistence::database::get_app_setting(conn, "collection_proxy_keyring_v1")
+            .is_some_and(|v| v == "true");
+    if already {
+        return Ok(0);
+    }
+
+    let mut rows: Vec<(i32, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, config_json FROM collection_requests WHERE config_json IS NOT NULL",
+        )?;
+        let mapped = stmt.query_map([], |row| {
+            Ok((row.get::<_, i32>(0)?, row.get::<_, String>(1)?))
+        })?;
+        for row in mapped.flatten() {
+            rows.push(row);
+        }
+    }
+
+    let mut migrated = 0u32;
+    let mut all_ok = true;
+
+    for (id, json) in rows {
+        let Ok(mut config) =
+            serde_json::from_str::<crate::http_client::config::RequestConfig>(&json)
+        else {
+            continue;
+        };
+        if config.proxy_password().is_none() && !config.has_embedded_proxy_credentials() {
+            continue;
+        }
+
+        let identifier = format!("req_{id}");
+        let failures = store.store_proxy_secrets(&identifier, &mut config);
+        if failures > 0 {
+            log::warn!(
+                "Keeping plaintext proxy credentials for request {id}: {failures} values could not be stored in the keyring"
+            );
+            all_ok = false;
+            continue;
+        }
+
+        match serde_json::to_string(&config) {
+            Ok(clean) => {
+                if let Err(e) = conn.execute(
+                    "UPDATE collection_requests SET config_json = ?1 WHERE id = ?2",
+                    params![clean, id],
+                ) {
+                    log::warn!("Failed to strip proxy credentials for request {id}: {e}");
+                } else {
+                    migrated += 1;
+                }
+            }
+            Err(e) => log::warn!("Failed to serialize config for request {id}: {e}"),
+        }
+    }
+
+    if all_ok {
+        let _ = crate::persistence::database::set_app_setting(
+            conn,
+            "collection_proxy_keyring_v1",
+            "true",
+        );
+    }
+    log::info!("Collection proxy password migration complete: {migrated} rows migrated");
     Ok(migrated)
 }
 

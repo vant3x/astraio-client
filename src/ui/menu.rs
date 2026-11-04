@@ -3,7 +3,12 @@ use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu};
 
 pub struct MenuIds {
     pub new_tab: muda::MenuId,
+    pub open_collection: muda::MenuId,
     pub save: muda::MenuId,
+    pub import_curl: muda::MenuId,
+    pub import_postman: muda::MenuId,
+    pub import_openapi: muda::MenuId,
+    pub import_har: muda::MenuId,
     pub find: muda::MenuId,
     pub toggle_sidebar: muda::MenuId,
     pub toggle_history: muda::MenuId,
@@ -43,16 +48,10 @@ fn build_menu() -> (MenuIds, Menu) {
         Some(acc(CMD_OR_CTRL, Code::KeyO)),
     );
     let save = MenuItem::new("Save", true, Some(acc(CMD_OR_CTRL, Code::KeyS)));
-    let save_as = MenuItem::new(
-        "Save to Collection...",
-        true,
-        Some(acc(CMD_OR_CTRL | Modifiers::SHIFT, Code::KeyS)),
-    );
     let import_curl = MenuItem::new("Import cURL...", true, None);
     let import_postman = MenuItem::new("Import Postman Collection...", true, None);
     let import_openapi = MenuItem::new("Import OpenAPI/Swagger...", true, None);
-    let export_postman = MenuItem::new("Export as Postman...", true, None);
-    let export_har = MenuItem::new("Export as HAR...", true, None);
+    let import_har = MenuItem::new("Import HAR...", true, None);
     let quit = MenuItem::new("Quit Astraio", true, Some(acc(CMD_OR_CTRL, Code::KeyQ)));
 
     let import_submenu = Submenu::new("Import", true);
@@ -61,13 +60,9 @@ fn build_menu() -> (MenuIds, Menu) {
             &import_curl as &dyn muda::IsMenuItem,
             &import_postman,
             &import_openapi,
+            &import_har,
         ])
         .expect("failed to append import submenu items");
-
-    let export_submenu = Submenu::new("Export", true);
-    export_submenu
-        .append_items(&[&export_postman as &dyn muda::IsMenuItem, &export_har])
-        .expect("failed to append export submenu items");
 
     let file_menu = Submenu::new("File", true);
     file_menu
@@ -77,10 +72,8 @@ fn build_menu() -> (MenuIds, Menu) {
             &open_collection,
             &PredefinedMenuItem::separator(),
             &save,
-            &save_as,
             &PredefinedMenuItem::separator(),
             &import_submenu,
-            &export_submenu,
             &PredefinedMenuItem::separator(),
             &quit,
         ])
@@ -88,18 +81,13 @@ fn build_menu() -> (MenuIds, Menu) {
 
     let find = MenuItem::new("Find...", true, Some(acc(CMD_OR_CTRL, Code::KeyF)));
 
-    let cut_item = MenuItem::new("Cut", true, None);
-    let copy_item = MenuItem::new("Copy", true, None);
-    let paste_item = MenuItem::new("Paste", true, None);
-    let select_all_item = MenuItem::new("Select All", true, None);
-
     let edit_menu = Submenu::new("Edit", true);
     edit_menu
         .append_items(&[
-            &cut_item as &dyn muda::IsMenuItem,
-            &copy_item,
-            &paste_item,
-            &select_all_item,
+            &PredefinedMenuItem::cut(None) as &dyn muda::IsMenuItem,
+            &PredefinedMenuItem::copy(None),
+            &PredefinedMenuItem::paste(None),
+            &PredefinedMenuItem::select_all(None),
             &PredefinedMenuItem::separator(),
             &find,
         ])
@@ -119,11 +107,6 @@ fn build_menu() -> (MenuIds, Menu) {
         true,
         Some(acc(CMD_OR_CTRL | Modifiers::SHIFT, Code::KeyK)),
     );
-    let new_window = MenuItem::new(
-        "New Window",
-        true,
-        Some(acc(CMD_OR_CTRL | Modifiers::SHIFT, Code::KeyN)),
-    );
 
     let view_menu = Submenu::new("View", true);
     view_menu
@@ -134,8 +117,6 @@ fn build_menu() -> (MenuIds, Menu) {
             &cookie_manager,
             &PredefinedMenuItem::separator(),
             &toggle_dark_mode,
-            &PredefinedMenuItem::separator(),
-            &new_window,
         ])
         .expect("failed to append view menu items");
 
@@ -179,7 +160,12 @@ fn build_menu() -> (MenuIds, Menu) {
 
     let menu_ids = MenuIds {
         new_tab: new_tab.id().clone(),
+        open_collection: open_collection.id().clone(),
         save: save.id().clone(),
+        import_curl: import_curl.id().clone(),
+        import_postman: import_postman.id().clone(),
+        import_openapi: import_openapi.id().clone(),
+        import_har: import_har.id().clone(),
         find: find.id().clone(),
         toggle_sidebar: toggle_sidebar.id().clone(),
         toggle_history: toggle_history.id().clone(),
@@ -222,8 +208,24 @@ pub fn handle_menu_event(event: &MenuEvent) -> Option<super::message::Message> {
 
     if event.id == i.new_tab {
         Some(Message::AddRequestTab)
+    } else if event.id == i.open_collection || event.id == i.import_postman {
+        Some(Message::CollectionMsg(
+            crate::ui::views::collection_view::Message::ImportCollection,
+        ))
+    } else if event.id == i.import_curl {
+        Some(Message::ToggleImportCurl)
+    } else if event.id == i.import_openapi {
+        Some(Message::CollectionMsg(
+            crate::ui::views::collection_view::Message::ImportOpenApi,
+        ))
+    } else if event.id == i.import_har {
+        Some(Message::CollectionMsg(
+            crate::ui::views::collection_view::Message::ImportHar,
+        ))
     } else if event.id == i.save {
-        Some(Message::SaveActiveScripts)
+        Some(Message::CollectionMsg(
+            crate::ui::views::collection_view::Message::SaveCurrentRequest,
+        ))
     } else if event.id == i.find {
         Some(Message::ToggleResponseSearch)
     } else if event.id == i.toggle_sidebar {

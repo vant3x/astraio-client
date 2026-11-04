@@ -293,6 +293,7 @@ mod tests {
             description: Some("A test API".to_string()),
             sort_order: 0,
             variables: vec![],
+            secret_keys: vec![],
         }
     }
 

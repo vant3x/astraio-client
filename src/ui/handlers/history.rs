@@ -67,12 +67,38 @@ pub fn handle_message(app: &mut AstraioApp, msg: history_view::Message) -> Task<
             app.history_view.update(msg);
             refresh_history_entries(app);
         }
-        history_view::Message::ViewResponse(_) | history_view::Message::CloseResponse => {
+        history_view::Message::ViewResponse(entry_id) => {
+            match crate::services::history_service::get_by_id(&app.db_conn, entry_id) {
+                Ok(entry) => app.history_view.show_response(entry),
+                Err(e) => {
+                    log::error!("Failed to load history entry {entry_id}: {e}");
+                    app.toast_manager
+                        .error(format!("Failed to load history entry: {e}"));
+                    app.history_view.show_response(None);
+                }
+            }
+        }
+        history_view::Message::CloseResponse => {
             app.history_view.update(msg);
         }
         history_view::Message::ExportHistory => {
-            let entries: Vec<crate::persistence::database::RequestHistoryEntry> =
-                app.history_view.entries.clone();
+            // The list only keeps summaries; load the full payloads for the
+            // selected filter at export time.
+            let query = app.history_view.search_query.clone();
+            let method = app.history_view.filter_method.clone();
+            let entries = match crate::services::history_service::search(
+                &app.db_conn,
+                &query,
+                &method,
+                500,
+            ) {
+                Ok(entries) => entries,
+                Err(e) => {
+                    log::error!("Failed to load history for export: {e}");
+                    app.toast_manager.error(format!("Export failed: {e}"));
+                    return Task::none();
+                }
+            };
             return Task::perform(
                 async move {
                     let file = rfd::AsyncFileDialog::new()
@@ -123,12 +149,13 @@ pub fn handle_message(app: &mut AstraioApp, msg: history_view::Message) -> Task<
 pub(crate) fn refresh_history_entries(app: &mut AstraioApp) {
     let query = app.history_view.search_query.clone();
     let method = app.history_view.filter_method.clone();
-    app.history_view.entries =
-        crate::services::history_service::search(&app.db_conn, &query, &method, 500)
+    let entries =
+        crate::services::history_service::search_summaries(&app.db_conn, &query, &method, 500)
             .unwrap_or_else(|e| {
                 log::error!("Failed to search history: {e}");
                 Vec::new()
             });
+    app.history_view.set_entries(entries);
 }
 
 fn export_json(entries: &[crate::persistence::database::RequestHistoryEntry]) -> String {

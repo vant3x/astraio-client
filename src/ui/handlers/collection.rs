@@ -90,8 +90,11 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
         collection_view::Message::ConfirmDeleteCollection(idx) => {
             if let Some(col) = app.collection_view.collections.get(idx) {
                 let col_id = col.id;
-                match crate::services::collection_service::delete_and_refresh(&app.db_conn, col_id)
-                {
+                match crate::services::collection_service::delete_and_refresh_secure(
+                    &app.db_conn,
+                    &app.secret_store,
+                    col_id,
+                ) {
                     Ok(cols) => {
                         app.collection_view.sync_collections(&cols);
                         refresh_all_data(app);
@@ -586,6 +589,8 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
             if let Some(req) = app.collection_view.requests.iter().find(|r| r.id == req_id) {
                 let col_id = req.collection_id;
                 let folder_id = req.folder_id;
+                app.secret_store
+                    .delete_request_secrets(&format!("req_{req_id}"));
                 match crate::services::collection_service::delete_request_and_refresh(
                     &app.db_conn,
                     col_id,
@@ -610,10 +615,13 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
             if let Some(col) = app.collection_view.collections.get(col_idx) {
                 let col_id = col.id;
                 let variables = col.variables.clone();
-                if let Err(e) = crate::services::collection_service::update_variables(
+                let secret_keys = col.secret_keys.clone();
+                if let Err(e) = crate::services::collection_service::update_variables_secure(
                     &app.db_conn,
+                    &app.secret_store,
                     col_id,
                     &variables,
+                    &secret_keys,
                 ) {
                     log::error!("Failed to save collection variables: {e}");
                 }
@@ -714,7 +722,8 @@ fn refresh_collection_data(app: &mut AstraioApp, col_id: i32) {
 }
 
 fn refresh_all_data(app: &mut AstraioApp) {
-    let cols = crate::services::collection_service::get_all(&app.db_conn).unwrap_or_default();
+    let cols = crate::services::collection_service::get_all_secure(&app.db_conn, &app.secret_store)
+        .unwrap_or_default();
     app.collection_view.sync_collections(&cols);
 
     let expanded_indices: Vec<usize> = app
@@ -754,6 +763,9 @@ fn load_collection_request(app: &mut AstraioApp, req_id: i32) {
     ) {
         log::warn!("Failed to restore auth secrets for request {}: {e}", req.id);
     }
+    // Proxy credentials are stripped from config_json too.
+    app.secret_store
+        .restore_proxy_secrets(&format!("req_{}", req.id), &mut new_view.request_config);
     app.request_tabs.push(new_view);
     app.active_request_tab_index = app.request_tabs.len() - 1;
 }
@@ -941,11 +953,19 @@ fn save_current_to_collection(app: &mut AstraioApp) {
         .ok()
         .and_then(|s| s.to_json().ok());
 
+    // Proxy credentials (auth password and user:pass@ URLs) live in the OS
+    // keyring; never let them reach SQLite. `redact_json` is a backstop.
+    let mut proxy_secrets = view.request_config.clone();
     let config_json = if view.request_config == crate::http_client::config::RequestConfig::default()
     {
         None
     } else {
-        serde_json::to_string(&view.request_config).ok()
+        let mut sanitized = view.request_config.clone();
+        sanitized.strip_embedded_proxy_credentials();
+        sanitized.strip_proxy_password();
+        serde_json::to_string(&sanitized)
+            .ok()
+            .map(|json| crate::persistence::redact::redact_json(&json))
     };
 
     match crate::services::collection_service::save_request(
@@ -956,7 +976,15 @@ fn save_current_to_collection(app: &mut AstraioApp) {
             name,
             method: request.method.to_string(),
             url: request.url,
-            headers: request.headers,
+            // `build_request()` injects Authorization / X-Api-Key headers from
+            // the auth panel. The auth secret itself is persisted separately
+            // (keyring) and re-injected on load, so the derived header must not
+            // be stored in SQLite.
+            headers: request
+                .headers
+                .into_iter()
+                .filter(|(k, _)| !crate::persistence::redact::is_sensitive_header_name(k))
+                .collect(),
             body: request.body,
             body_type,
             auth_type,
@@ -974,6 +1002,16 @@ fn save_current_to_collection(app: &mut AstraioApp) {
                 &view.auth,
             ) {
                 log::warn!("Failed to store auth secrets for request {}: {e}", saved.id);
+            }
+            // Same for the per-request proxy credentials stripped from config_json.
+            let failures = app
+                .secret_store
+                .store_proxy_secrets(&format!("req_{}", saved.id), &mut proxy_secrets);
+            if failures > 0 {
+                log::warn!(
+                    "{failures} proxy credential(s) for request {} could not be stored in the keyring",
+                    saved.id
+                );
             }
         }
         Err(e) => {

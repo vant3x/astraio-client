@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::persistence::redact;
 use rusqlite::{params, Connection, Result};
 
 use super::{Collection, CollectionFolder, CollectionRequest, SaveRequestParams};
@@ -9,11 +10,19 @@ pub fn create_collection(
     description: Option<&str>,
 ) -> Result<Collection> {
     let variables: Vec<(String, String)> = Vec::new();
+    let secret_keys: Vec<String> = Vec::new();
     let variables_json = serde_json::to_value(&variables)
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    let secret_keys_json = serde_json::to_value(&secret_keys)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
     conn.execute(
-        "INSERT INTO collections (name, description, variables) VALUES (?1, ?2, ?3)",
-        params![name, description, &variables_json.to_string()],
+        "INSERT INTO collections (name, description, variables, secret_keys) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            name,
+            description,
+            &variables_json.to_string(),
+            &secret_keys_json.to_string()
+        ],
     )?;
     let id = conn.last_insert_rowid();
     let max_order: i32 = conn
@@ -29,23 +38,27 @@ pub fn create_collection(
         description: description.map(std::string::ToString::to_string),
         sort_order: max_order + 1,
         variables,
+        secret_keys,
     })
 }
 
 pub fn get_collections(conn: &Connection) -> Result<Vec<Collection>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, sort_order, variables FROM collections ORDER BY sort_order, name",
+        "SELECT id, name, description, sort_order, variables, secret_keys FROM collections ORDER BY sort_order, name",
     )?;
     let rows = stmt.query_map([], |row| {
         let variables_json: String = row.get(4)?;
         let variables: Vec<(String, String)> =
             serde_json::from_str(&variables_json).unwrap_or_default();
+        let secret_keys_json: String = row.get(5)?;
+        let secret_keys: Vec<String> = serde_json::from_str(&secret_keys_json).unwrap_or_default();
         Ok(Collection {
             id: row.get(0)?,
             name: row.get(1)?,
             description: row.get(2)?,
             sort_order: row.get(3)?,
             variables,
+            secret_keys,
         })
     })?;
     rows.collect()
@@ -54,12 +67,15 @@ pub fn get_collections(conn: &Connection) -> Result<Vec<Collection>> {
 pub fn update_collection(conn: &Connection, collection: &Collection) -> Result<()> {
     let variables_json = serde_json::to_value(&collection.variables)
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    let secret_keys_json = serde_json::to_value(&collection.secret_keys)
+        .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
     conn.execute(
-        "UPDATE collections SET name = ?1, description = ?2, variables = ?3 WHERE id = ?4",
+        "UPDATE collections SET name = ?1, description = ?2, variables = ?3, secret_keys = ?4 WHERE id = ?5",
         params![
             collection.name,
             collection.description,
             &variables_json.to_string(),
+            &secret_keys_json.to_string(),
             collection.id,
         ],
     )?;
@@ -131,7 +147,18 @@ pub fn save_collection_request(
     conn: &Connection,
     params: &SaveRequestParams,
 ) -> Result<CollectionRequest> {
-    let headers_json = serde_json::to_string(&params.headers)
+    // Single write choke point for every collection request (manual save,
+    // Postman/HAR/OpenAPI import, GraphQL). Imported collections can carry
+    // `Authorization`, `Cookie` or `X-Api-Key` headers verbatim; auth secrets
+    // belong in the OS keyring, so strip credential headers here instead of
+    // letting them reach SQLite and later exports.
+    let headers: Vec<(String, String)> = params
+        .headers
+        .iter()
+        .filter(|(name, _)| !redact::is_sensitive_header_name(name))
+        .cloned()
+        .collect();
+    let headers_json = serde_json::to_string(&headers)
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
     let params_json = serde_json::to_string(&params.params)
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
@@ -173,7 +200,7 @@ pub fn save_collection_request(
         name: params.name.clone(),
         method: params.method.clone(),
         url: params.url.clone(),
-        headers: params.headers.clone(),
+        headers: headers.clone(),
         body: params.body.clone(),
         body_type: params.body_type.clone(),
         auth_type: params.auth_type.clone(),
@@ -196,6 +223,13 @@ pub fn get_collection_requests(
     let rows = stmt.query_map(params![collection_id, folder_id], |row| {
         parse_collection_request(row)
     })?;
+    rows.collect()
+}
+
+/// Ids of every request in a collection, including those inside folders.
+pub fn get_collection_request_ids(conn: &Connection, collection_id: i32) -> Result<Vec<i32>> {
+    let mut stmt = conn.prepare("SELECT id FROM collection_requests WHERE collection_id = ?1")?;
+    let rows = stmt.query_map([collection_id], |row| row.get(0))?;
     rows.collect()
 }
 
@@ -241,18 +275,21 @@ pub fn get_collection_request_by_id(
 #[allow(dead_code)]
 pub fn get_collection_by_id(conn: &Connection, id: i32) -> Result<Option<Collection>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, sort_order, variables FROM collections WHERE id = ?1",
+        "SELECT id, name, description, sort_order, variables, secret_keys FROM collections WHERE id = ?1",
     )?;
     let mut rows = stmt.query_map([id], |row| {
         let variables_json: String = row.get(4)?;
         let variables: Vec<(String, String)> =
             serde_json::from_str(&variables_json).unwrap_or_default();
+        let secret_keys_json: String = row.get(5)?;
+        let secret_keys: Vec<String> = serde_json::from_str(&secret_keys_json).unwrap_or_default();
         Ok(Collection {
             id: row.get(0)?,
             name: row.get(1)?,
             description: row.get(2)?,
             sort_order: row.get(3)?,
             variables,
+            secret_keys,
         })
     })?;
     match rows.next() {
@@ -264,18 +301,21 @@ pub fn get_collection_by_id(conn: &Connection, id: i32) -> Result<Option<Collect
 #[allow(dead_code)]
 pub fn get_collection_by_name(conn: &Connection, name: &str) -> Result<Option<Collection>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, sort_order, variables FROM collections WHERE name = ?1",
+        "SELECT id, name, description, sort_order, variables, secret_keys FROM collections WHERE name = ?1",
     )?;
     let mut rows = stmt.query_map([name], |row| {
         let variables_json: String = row.get(4)?;
         let variables: Vec<(String, String)> =
             serde_json::from_str(&variables_json).unwrap_or_default();
+        let secret_keys_json: String = row.get(5)?;
+        let secret_keys: Vec<String> = serde_json::from_str(&secret_keys_json).unwrap_or_default();
         Ok(Collection {
             id: row.get(0)?,
             name: row.get(1)?,
             description: row.get(2)?,
             sort_order: row.get(3)?,
             variables,
+            secret_keys,
         })
     })?;
     match rows.next() {

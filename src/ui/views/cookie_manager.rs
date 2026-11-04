@@ -1,5 +1,5 @@
 use crate::cookie::CookieJar;
-use crate::ui::theme::ThemeColors;
+use crate::ui::theme;
 use iced::{
     widget::{button, column, container, row, rule, scrollable, text, text_input},
     Alignment, Element, Length, Theme,
@@ -184,7 +184,9 @@ impl CookieManagerView {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
+    pub fn view(&self, theme: &Theme) -> Element<'_, Message> {
+        let c = theme::palette(theme);
+
         let filtered_domains: Vec<_> = if self.search_query.is_empty() {
             self.domains.clone()
         } else {
@@ -197,11 +199,9 @@ impl CookieManagerView {
         };
 
         let domain_list: Element<Message> = if filtered_domains.is_empty() {
-            column![text("No cookies stored")
-                .size(13)
-                .color(ThemeColors::TEXT_MUTED)]
-            .spacing(8)
-            .into()
+            column![text("No cookies stored").size(13).color(c.text_muted)]
+                .spacing(8)
+                .into()
         } else {
             let mut list = column![].spacing(2);
             for (domain, count) in &filtered_domains {
@@ -217,9 +217,9 @@ impl CookieManagerView {
                 .width(Length::Fill)
                 .on_press(Message::DomainSelected(domain.clone()))
                 .style(if is_selected {
-                    |_theme: &Theme, _status: button::Status| button::Style {
+                    |theme: &Theme, _status: button::Status| button::Style {
                         background: Some(iced::Background::Color(
-                            ThemeColors::ACCENT.scale_alpha(0.2),
+                            theme::palette(theme).accent.scale_alpha(0.2),
                         )),
                         ..button::Style::default()
                     }
@@ -245,7 +245,7 @@ impl CookieManagerView {
             rule::horizontal(1),
             text(format!("{} total cookies", self.total_count))
                 .size(11)
-                .color(ThemeColors::TEXT_MUTED),
+                .color(c.text_muted),
         ]
         .spacing(8)
         .width(Length::FillPortion(1));
@@ -289,7 +289,7 @@ impl CookieManagerView {
                         .align_y(Alignment::Center)
                     } else if is_pending_delete {
                         row![
-                            text("Delete?").size(12).color(ThemeColors::ERROR),
+                            text("Delete?").size(12).color(c.error),
                             button(text("Yes").size(12)).on_press(Message::ConfirmDeleteCookie(
                                 domain.clone(),
                                 cookie.name.clone(),
@@ -302,15 +302,15 @@ impl CookieManagerView {
                     } else {
                         let mut badges = row![].spacing(4);
                         if cookie.secure {
-                            badges = badges.push(render_badge("Secure", ThemeColors::SUCCESS));
+                            badges = badges.push(render_badge("Secure", c.success));
                         }
                         if cookie.http_only {
-                            badges = badges.push(render_badge("HttpOnly", ThemeColors::INFO));
+                            badges = badges.push(render_badge("HttpOnly", c.info));
                         }
                         let ss_color = match cookie.same_site.as_str() {
-                            "Strict" => ThemeColors::PURPLE,
-                            "Lax" => ThemeColors::ORANGE,
-                            _ => ThemeColors::TEXT_MUTED,
+                            "Strict" => c.purple,
+                            "Lax" => c.orange,
+                            _ => c.text_muted,
                         };
                         badges =
                             badges.push(render_badge(format!("SS:{}", cookie.same_site), ss_color));
@@ -319,15 +319,13 @@ impl CookieManagerView {
                             column![
                                 row![
                                     text(&cookie.name).size(13),
-                                    text(" = ").size(12).color(ThemeColors::TEXT_MUTED),
-                                    text(&cookie.value)
-                                        .size(12)
-                                        .color(ThemeColors::TEXT_SECONDARY),
+                                    text(" = ").size(12).color(c.text_muted),
+                                    text(&cookie.value).size(12).color(c.text_secondary),
                                 ]
                                 .spacing(4),
                                 row![text(format!("Path: {}", cookie.path))
                                     .size(11)
-                                    .color(ThemeColors::TEXT_MUTED),],
+                                    .color(c.text_muted),],
                                 badges,
                             ]
                             .spacing(4)
@@ -367,19 +365,15 @@ impl CookieManagerView {
             }
             None => column![text("Select a domain to view cookies")
                 .size(13)
-                .color(ThemeColors::TEXT_MUTED),]
+                .color(c.text_muted),]
             .spacing(8)
             .into(),
         };
 
         let clear_all_btn = if self.pending_clear_all {
             row![
-                button(
-                    text("Confirm clear all?")
-                        .size(12)
-                        .color(ThemeColors::ERROR)
-                )
-                .on_press(Message::ClearAll),
+                button(text("Confirm clear all?").size(12).color(c.error))
+                    .on_press(Message::ClearAll),
                 button(lucide::x().size(12)).on_press(Message::CancelClearAll),
             ]
             .spacing(6)

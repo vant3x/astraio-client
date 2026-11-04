@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 pub(crate) struct AiStreamRecipe {
-    pub receiver: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<String>>>>,
+    pub receiver: Arc<tokio::sync::Mutex<Option<mpsc::Receiver<crate::ai::types::AiStreamEvent>>>>,
     pub stream_id: u64,
 }
 
@@ -23,9 +23,11 @@ impl Recipe for AiStreamRecipe {
         use futures::stream::StreamExt;
 
         let receiver_arc = self.receiver;
+        let stream_id = self.stream_id;
 
         async fn poll_next(
-            arc: &Arc<tokio::sync::Mutex<Option<mpsc::Receiver<String>>>>,
+            arc: &Arc<tokio::sync::Mutex<Option<mpsc::Receiver<crate::ai::types::AiStreamEvent>>>>,
+            stream_id: u64,
         ) -> Option<Message> {
             let mut guard = arc.lock().await;
             let mut receiver = guard.take()?;
@@ -37,22 +39,40 @@ impl Recipe for AiStreamRecipe {
             {
                 let mut guard = arc.lock().await;
                 match result {
-                    Ok(Some(text)) => {
+                    Ok(Some(crate::ai::types::AiStreamEvent::Delta(text))) => {
                         *guard = Some(receiver);
-                        Some(Message::AiMsg(
+                        Some(Message::AiStreamUpdate(
+                            stream_id,
                             crate::ui::views::ai_chat_view::Message::ReceiveStreamChunk(text),
+                        ))
+                    }
+                    Ok(Some(crate::ai::types::AiStreamEvent::Usage(usage))) => {
+                        *guard = Some(receiver);
+                        Some(Message::AiStreamUpdate(
+                            stream_id,
+                            crate::ui::views::ai_chat_view::Message::ReceiveUsage(usage),
+                        ))
+                    }
+                    Ok(Some(crate::ai::types::AiStreamEvent::Error(error))) => {
+                        // The provider stopped after this event; do not put the
+                        // receiver back, so the subscription finishes too.
+                        Some(Message::AiStreamUpdate(
+                            stream_id,
+                            crate::ui::views::ai_chat_view::Message::ReceiveError(error),
                         ))
                     }
                     Ok(None) => {
                         // Stream finished normally
-                        Some(Message::AiMsg(
+                        Some(Message::AiStreamUpdate(
+                            stream_id,
                             crate::ui::views::ai_chat_view::Message::ReceiveStreamEnd,
                         ))
                     }
                     Err(_) => {
                         // Timeout - receiver took too long, force end
                         log::warn!("AI stream timed out after 5 minutes");
-                        Some(Message::AiMsg(
+                        Some(Message::AiStreamUpdate(
+                            stream_id,
                             crate::ui::views::ai_chat_view::Message::ReceiveError(
                                 "Stream timed out".to_string(),
                             ),
@@ -62,8 +82,10 @@ impl Recipe for AiStreamRecipe {
             }
         }
 
-        futures::stream::unfold(receiver_arc, |arc| async move {
-            poll_next(&arc).await.map(|msg| (msg, arc))
+        futures::stream::unfold((receiver_arc, stream_id), |(arc, stream_id)| async move {
+            poll_next(&arc, stream_id)
+                .await
+                .map(|msg| (msg, (arc, stream_id)))
         })
         .boxed()
     }

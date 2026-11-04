@@ -1,9 +1,10 @@
 use super::config::RequestConfig;
-use super::request::{HttpRequest, MultipartField, MultipartValue};
+use super::request::{HttpMethod, HttpRequest, MultipartField, MultipartValue};
 use super::response::{BodyEncoding, HttpResponse, HttpStreamEvent};
 use crate::data::auth::Auth;
 use crate::error::AppError;
 use base64::Engine;
+use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
@@ -25,7 +26,7 @@ fn is_binary_content_type(content_type: &str) -> bool {
 }
 
 async fn read_response_body(
-    res: reqwest::Response,
+    mut res: reqwest::Response,
 ) -> Result<(String, BodyEncoding, u64), AppError> {
     let content_type = res
         .headers()
@@ -33,29 +34,44 @@ async fn read_response_body(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let declared_size = res.content_length();
+    let binary = is_binary_content_type(&content_type);
 
-    if is_binary_content_type(&content_type) {
-        let bytes = res.bytes().await?;
-        let size = bytes.len() as u64;
-        if bytes.len() > MAX_BODY_SIZE {
-            let truncated = bytes.slice(..MAX_BODY_SIZE);
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&truncated);
-            Ok((encoded, BodyEncoding::Base64, size))
-        } else {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
-            Ok((encoded, BodyEncoding::Base64, size))
+    // Read incrementally and retain at most MAX_BODY_SIZE bytes. A huge
+    // response used to be fully buffered by `res.bytes()`/`res.text()` and
+    // only then truncated, which could exhaust memory.
+    let mut retained = Vec::new();
+    let mut total_size = 0u64;
+    while let Some(chunk) = res.chunk().await? {
+        total_size += chunk.len() as u64;
+        if retained.len() < MAX_BODY_SIZE {
+            let remaining = MAX_BODY_SIZE - retained.len();
+            let take = remaining.min(chunk.len());
+            retained.extend_from_slice(&chunk[..take]);
         }
+        // If the server declared a body larger than the cap, we already have
+        // everything we need and can stop reading early.
+        if declared_size.is_some_and(|len| len as usize > MAX_BODY_SIZE)
+            && retained.len() >= MAX_BODY_SIZE
+        {
+            break;
+        }
+    }
+
+    let size = declared_size.unwrap_or(total_size).max(total_size);
+    if binary {
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&retained);
+        Ok((encoded, BodyEncoding::Base64, size))
     } else {
-        let text = res.text().await?;
-        let size = text.len() as u64;
-        if text.len() > MAX_BODY_SIZE {
-            let truncated: String = text.chars().take(MAX_BODY_SIZE).collect();
+        let text = String::from_utf8_lossy(&retained);
+        if size > MAX_BODY_SIZE as u64 {
+            let truncated = crate::utils::truncate_str(&text, MAX_BODY_SIZE);
             let display = format!(
                 "{truncated}\n\n--- Response truncated ({size} bytes total, showing first {MAX_BODY_SIZE} bytes) ---"
             );
             Ok((display, BodyEncoding::Text, size))
         } else {
-            Ok((text, BodyEncoding::Text, size))
+            Ok((text.into_owned(), BodyEncoding::Text, size))
         }
     }
 }
@@ -169,10 +185,6 @@ async fn build_multipart_form(
     Ok(form)
 }
 
-/// Headers that must never be forwarded automatically to a different origin
-/// when following a redirect (mirrors browser/reqwest-default behavior).
-const SENSITIVE_REDIRECT_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
-
 /// Returns true if `a` and `b` share scheme + host + (explicit or default) port.
 fn same_origin(a: &str, b: &str) -> bool {
     match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
@@ -199,11 +211,11 @@ async fn build_request_builder(
 
     // If a redirect took us to a different origin, drop credential-bearing
     // headers so they aren't leaked to a host the user didn't explicitly
-    // target with them.
+    // target with them. Shares the sensitive-header list with redaction.
     let cross_origin = current_url != original_url && !same_origin(original_url, current_url);
 
     for (key, value) in &request.headers {
-        if cross_origin && SENSITIVE_REDIRECT_HEADERS.contains(&key.to_lowercase().as_str()) {
+        if cross_origin && crate::persistence::redact::is_sensitive_header_name(key) {
             log::warn!(
                 "Stripping '{key}' header on cross-origin redirect ({original_url} -> {current_url})"
             );
@@ -230,44 +242,75 @@ async fn attempt_digest_auth(
     user: &str,
     pass: &str,
 ) -> Result<Option<(u16, Vec<(String, String)>, String, BodyEncoding, u64)>, AppError> {
-    if let Some(digest_header) = compute_digest_auth(
-        www_auth,
-        user,
-        pass,
-        &request.method.to_string(),
-        current_url,
-    ) {
-        let mut retry_builder =
-            client.request(request.method.to_string().parse()?, current_url.to_string());
-        retry_builder = retry_builder.timeout(request.config.timeout);
-        for (key, value) in &request.headers {
-            retry_builder = retry_builder.header(key, value);
-        }
-        retry_builder = retry_builder.header("Authorization", digest_header);
-        match retry_builder.send().await {
-            Ok(retry_res) => {
-                let response_status = retry_res.status().as_u16();
-                let response_headers = retry_res
-                    .headers()
-                    .iter()
-                    .map(|(name, value)| {
-                        (name.to_string(), value.to_str().unwrap_or("").to_string())
-                    })
-                    .collect();
-                let (body, encoding, size) = read_response_body(retry_res).await?;
-                Ok(Some((
-                    response_status,
-                    response_headers,
-                    body,
-                    encoding,
-                    size,
-                )))
+    let mut challenge = www_auth.to_string();
+    let mut nonce_count = 1u32;
+
+    // A server may answer 401 with `stale=true` after the nonce expires.
+    // Retry once with the fresh challenge instead of surfacing the 401.
+    for _ in 0..2 {
+        let Some(digest_header) = compute_digest_auth(
+            &challenge,
+            user,
+            pass,
+            &request.method.to_string(),
+            current_url,
+            request.body.as_deref(),
+            !request.multipart_fields.is_empty(),
+            nonce_count,
+        ) else {
+            return Ok(None);
+        };
+
+        // Reuse the normal builder so the retry keeps the body, multipart
+        // fields, timeout and cross-origin header filtering.
+        let mut retry_request = request.clone();
+        retry_request
+            .headers
+            .retain(|(key, _)| !key.eq_ignore_ascii_case("authorization"));
+        retry_request
+            .headers
+            .push(("Authorization".to_string(), digest_header));
+        let retry_builder =
+            build_request_builder(client, &retry_request, current_url, &request.url).await?;
+
+        let retry_res = retry_builder.send().await.map_err(AppError::from)?;
+        let response_status = retry_res.status().as_u16();
+
+        if response_status == 401
+            && nonce_count == 1
+            && retry_res
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(digest_challenge_is_stale)
+        {
+            if let Some(next_challenge) = retry_res
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok())
+            {
+                challenge = next_challenge.to_string();
+                nonce_count += 1;
+                continue;
             }
-            Err(e) => Err(AppError::from(e)),
         }
-    } else {
-        Ok(None)
+
+        let response_headers = retry_res
+            .headers()
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_string()))
+            .collect();
+        let (body, encoding, size) = read_response_body(retry_res).await?;
+        return Ok(Some((
+            response_status,
+            response_headers,
+            body,
+            encoding,
+            size,
+        )));
     }
+
+    Ok(None)
 }
 
 pub async fn send_request(
@@ -278,18 +321,33 @@ pub async fn send_request(
     let method_for_log = request.method.clone();
     let max_retries = request.config.retry.max_retries;
     let backoff_ms = request.config.retry.backoff_ms;
-    let max_redirects = request.config.max_redirects as usize;
+    let max_redirects = match request.config.redirect_policy {
+        crate::http_client::config::RedirectPolicy::NoFollow => 0,
+        crate::http_client::config::RedirectPolicy::Limited(limit) => limit as usize,
+        crate::http_client::config::RedirectPolicy::Follow => request.config.max_redirects as usize,
+    };
 
     let mut last_error = String::new();
+    let mut retry_delay_override: Option<Duration> = None;
 
     for attempt in 0..=max_retries {
+        last_error.clear();
         if attempt > 0 {
-            log::info!("Retry attempt {attempt}/{max_retries} after {backoff_ms}ms backoff");
-            tokio::time::sleep(Duration::from_millis(backoff_ms * u64::from(attempt))).await;
+            let default_delay =
+                Duration::from_millis(backoff_ms.saturating_mul(u64::from(attempt)));
+            let delay = retry_delay_override
+                .take()
+                .map_or(default_delay, |delay| delay.max(default_delay));
+            log::info!(
+                "Retry attempt {attempt}/{max_retries} after {}ms backoff",
+                delay.as_millis()
+            );
+            tokio::time::sleep(delay).await;
         }
 
         let mut redirect_chain: Vec<String> = Vec::new();
         let mut current_url = request.url.clone();
+        let mut current_request = request.clone();
         let mut response_status = 0u16;
         let mut response_headers = Vec::new();
         let mut response_body = String::new();
@@ -299,7 +357,9 @@ pub async fn send_request(
 
         loop {
             let req_builder =
-                match build_request_builder(client, &request, &current_url, &request.url).await {
+                match build_request_builder(client, &current_request, &current_url, &request.url)
+                    .await
+                {
                     Ok(b) => b,
                     Err(e) => {
                         last_error = e.to_string();
@@ -309,7 +369,7 @@ pub async fn send_request(
 
             log::info!(
                 "Sending {} request to: {} (attempt {}/{})",
-                method_for_log,
+                current_request.method,
                 current_url,
                 attempt + 1,
                 max_retries + 1
@@ -327,8 +387,13 @@ pub async fn send_request(
                         .collect();
 
                     if status == 401 {
-                        if let Some(Auth::Digest { user, pass }) = &request.auth {
-                            if let Some(www_auth) = res
+                        if let Some(Auth::Digest { user, pass }) = &current_request.auth {
+                            if !same_origin(&request.url, &current_url) {
+                                log::warn!(
+                                    "Refusing to send Digest credentials across origins ({} -> {current_url})",
+                                    request.url
+                                );
+                            } else if let Some(www_auth) = res
                                 .headers()
                                 .get("www-authenticate")
                                 .and_then(|v| v.to_str().ok())
@@ -336,7 +401,7 @@ pub async fn send_request(
                                 if www_auth.starts_with("Digest ") {
                                     match attempt_digest_auth(
                                         client,
-                                        &request,
+                                        &current_request,
                                         &current_url,
                                         www_auth,
                                         user,
@@ -400,6 +465,22 @@ pub async fn send_request(
                         redirect_chain.push(current_url.clone());
                         log::debug!("Redirect {status} -> {location}");
 
+                        // 303 always switches to GET (except HEAD). 301/302
+                        // are widely treated as POST -> GET. 307/308 preserve
+                        // both method and body.
+                        let switch_to_get = (status == 303
+                            && current_request.method != HttpMethod::Head)
+                            || (matches!(status, 301 | 302)
+                                && current_request.method == HttpMethod::Post);
+                        if switch_to_get {
+                            current_request.method = HttpMethod::Get;
+                            current_request.body = None;
+                            current_request.multipart_fields.clear();
+                            current_request
+                                .headers
+                                .retain(|(name, _)| !is_body_header(name));
+                        }
+
                         current_url = if location.starts_with("http://")
                             || location.starts_with("https://")
                         {
@@ -454,9 +535,9 @@ pub async fn send_request(
             let total_duration = total_start.elapsed();
             log::debug!("Total request completed in: {total_duration:?}");
 
-            return Ok(HttpResponse {
-                url: url_for_log,
-                method: method_for_log,
+            let response = HttpResponse {
+                url: url_for_log.clone(),
+                method: method_for_log.clone(),
                 status: response_status,
                 headers: response_headers,
                 body: response_body,
@@ -464,7 +545,26 @@ pub async fn send_request(
                 duration: total_duration,
                 size: response_size,
                 redirect_chain,
-            });
+            };
+
+            // Retry retryable statuses only when the user configured retries.
+            if attempt < max_retries && is_retryable_status(response.status) {
+                let default_delay =
+                    Duration::from_millis(backoff_ms.saturating_mul(u64::from(attempt + 1)));
+                retry_delay_override = Some(
+                    retry_after_delay(&response.headers)
+                        .map_or(default_delay, |delay| delay.max(default_delay)),
+                );
+                log::warn!(
+                    "Retrying after HTTP {} (attempt {}/{})",
+                    response.status,
+                    attempt + 1,
+                    max_retries + 1
+                );
+                continue;
+            }
+
+            return Ok(response);
         }
 
         if attempt == max_retries {
@@ -544,48 +644,175 @@ pub async fn send_request_stream(
     Ok(())
 }
 
+fn is_retryable_status(status: u16) -> bool {
+    matches!(status, 408 | 425 | 429 | 500 | 502 | 503 | 504)
+}
+
+fn retry_after_delay(headers: &[(String, String)]) -> Option<Duration> {
+    let value = headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("retry-after"))
+        .map(|(_, value)| value.trim())?;
+
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds.min(60)));
+    }
+
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    let delay = at.with_timezone(&chrono::Utc) - chrono::Utc::now();
+    delay
+        .to_std()
+        .ok()
+        .map(|delay| delay.min(Duration::from_secs(60)))
+}
+
+fn is_body_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "content-type" | "content-length" | "content-encoding" | "transfer-encoding"
+    )
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DigestAlgorithm {
+    Md5,
+    Md5Sess,
+    Sha256,
+    Sha256Sess,
+}
+
+impl DigestAlgorithm {
+    fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_uppercase().as_str() {
+            "MD5" => Some(Self::Md5),
+            "MD5-SESS" => Some(Self::Md5Sess),
+            "SHA-256" => Some(Self::Sha256),
+            "SHA-256-SESS" => Some(Self::Sha256Sess),
+            _ => None,
+        }
+    }
+
+    fn is_session(self) -> bool {
+        matches!(self, Self::Md5Sess | Self::Sha256Sess)
+    }
+
+    fn hash(self, input: &str) -> String {
+        match self {
+            Self::Md5 | Self::Md5Sess => md5_hex(input),
+            Self::Sha256 | Self::Sha256Sess => sha256_hex(input),
+        }
+    }
+}
+
+fn digest_uri(url: &str) -> String {
+    reqwest::Url::parse(url).ok().map_or_else(
+        || "/".to_string(),
+        |parsed| {
+            let mut uri = parsed.path().to_string();
+            if uri.is_empty() {
+                uri.push('/');
+            }
+            if let Some(query) = parsed.query() {
+                uri.push('?');
+                uri.push_str(query);
+            }
+            uri
+        },
+    )
+}
+
+fn escape_digest_value(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+#[allow(clippy::too_many_arguments)]
 fn compute_digest_auth(
     www_authenticate: &str,
     username: &str,
     password: &str,
     method: &str,
     url: &str,
+    body: Option<&str>,
+    has_multipart: bool,
+    nonce_count: u32,
 ) -> Option<String> {
     let params = parse_digest_params(www_authenticate);
     let realm = params.get("realm")?.clone();
     let nonce = params.get("nonce")?.clone();
-    let qop = params
-        .get("qop")
-        .cloned()
-        .unwrap_or_else(|| "auth".to_string());
     let opaque = params.get("opaque").cloned();
-    let uri = url.split('?').next().unwrap_or("/").to_string();
-    let nc = "00000001";
+    let algorithm_name = params
+        .get("algorithm")
+        .cloned()
+        .unwrap_or_else(|| "MD5".to_string());
+    let algorithm = DigestAlgorithm::parse(&algorithm_name)?;
+
+    let qop = match params.get("qop") {
+        None => None,
+        Some(options) => {
+            let has_auth = options
+                .split(',')
+                .any(|option| option.trim().eq_ignore_ascii_case("auth"));
+            let has_auth_int = options
+                .split(',')
+                .any(|option| option.trim().eq_ignore_ascii_case("auth-int"));
+            if has_auth {
+                Some("auth")
+            } else if has_auth_int && !has_multipart {
+                Some("auth-int")
+            } else {
+                return None;
+            }
+        }
+    };
+
+    let uri = digest_uri(url);
     let cnonce = format!(
-        "{:x}",
+        "{:x}{:x}",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_nanos()
+            .as_nanos(),
+        nonce_count
     );
+    let nc = format!("{nonce_count:08x}");
 
-    let ha1 = md5_hex(&format!("{username}:{realm}:{password}"));
-    let ha2 = md5_hex(&format!("{method}:{uri}"));
-    let response_hash = md5_hex(&format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop}:{ha2}"));
+    let mut ha1 = algorithm.hash(&format!("{username}:{realm}:{password}"));
+    if algorithm.is_session() {
+        ha1 = algorithm.hash(&format!("{ha1}:{nonce}:{cnonce}"));
+    }
+
+    let ha2 = match qop {
+        Some("auth-int") => {
+            let entity_hash = algorithm.hash(body.unwrap_or(""));
+            algorithm.hash(&format!("{method}:{uri}:{entity_hash}"))
+        }
+        _ => algorithm.hash(&format!("{method}:{uri}")),
+    };
+
+    let response_hash = if let Some(qop_value) = qop {
+        algorithm.hash(&format!("{ha1}:{nonce}:{nc}:{cnonce}:{qop_value}:{ha2}"))
+    } else {
+        algorithm.hash(&format!("{ha1}:{nonce}:{ha2}"))
+    };
 
     let mut parts = vec![
-        format!("username=\"{}\"", username),
-        format!("realm=\"{}\"", realm),
-        format!("nonce=\"{}\"", nonce),
-        format!("uri=\"{}\"", uri),
-        format!("response=\"{}\"", response_hash),
-        format!("qop={}", qop),
-        format!("nc={}", nc),
-        format!("cnonce=\"{}\"", cnonce),
+        format!("username=\"{}\"", escape_digest_value(username)),
+        format!("realm=\"{}\"", escape_digest_value(&realm)),
+        format!("nonce=\"{}\"", escape_digest_value(&nonce)),
+        format!("uri=\"{}\"", escape_digest_value(&uri)),
+        format!("response=\"{response_hash}\""),
     ];
 
-    if let Some(opaque_val) = &opaque {
-        parts.push(format!("opaque=\"{opaque_val}\""));
+    if let Some(qop_value) = qop {
+        parts.push(format!("qop={qop_value}"));
+        parts.push(format!("nc={nc}"));
+        parts.push(format!("cnonce=\"{cnonce}\""));
+    }
+    if let Some(opaque_value) = &opaque {
+        parts.push(format!("opaque=\"{}\"", escape_digest_value(opaque_value)));
+    }
+    if params.contains_key("algorithm") {
+        parts.push(format!("algorithm={algorithm_name}"));
     }
 
     Some(format!("Digest {}", parts.join(", ")))
@@ -595,15 +822,41 @@ fn parse_digest_params(header: &str) -> HashMap<String, String> {
     let mut params = HashMap::new();
     let header = header.strip_prefix("Digest ").unwrap_or(header);
 
-    for part in header.split(',') {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut escaped = false;
+
+    for ch in header.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' if in_quotes => escaped = true,
+            '"' => in_quotes = !in_quotes,
+            ',' if !in_quotes => {
+                parts.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    parts.push(current);
+
+    for part in parts {
         let part = part.trim();
         if let Some((key, value)) = part.split_once('=') {
-            let key = key.trim().to_string();
-            let value = value.trim().trim_matches('"').to_string();
-            params.insert(key, value);
+            params.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
         }
     }
     params
+}
+
+fn digest_challenge_is_stale(header: &str) -> bool {
+    parse_digest_params(header)
+        .get("stale")
+        .is_some_and(|value| value.eq_ignore_ascii_case("true"))
 }
 
 fn md5_hex(input: &str) -> String {
@@ -611,9 +864,70 @@ fn md5_hex(input: &str) -> String {
     format!("{hash:x}")
 }
 
+fn sha256_hex(input: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::auth::Auth;
+    use crate::http_client::config::RetryConfig;
+    use crate::http_client::request::HttpMethod;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_http_request(stream: &mut tokio::net::TcpStream) -> (String, Vec<u8>) {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 1024];
+        let header_end = loop {
+            let read = stream.read(&mut chunk).await.unwrap();
+            assert!(read > 0, "connection closed before request headers");
+            buffer.extend_from_slice(&chunk[..read]);
+            if let Some(position) = buffer.windows(4).position(|window| window == b"\r\n\r\n") {
+                break position;
+            }
+        };
+
+        let headers = String::from_utf8_lossy(&buffer[..header_end]).to_string();
+        let mut body = buffer[header_end + 4..].to_vec();
+        let content_length = headers
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                if name.eq_ignore_ascii_case("content-length") {
+                    value.trim().parse::<usize>().ok()
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0);
+        while body.len() < content_length {
+            let read = stream.read(&mut chunk).await.unwrap();
+            if read == 0 {
+                break;
+            }
+            body.extend_from_slice(&chunk[..read]);
+        }
+
+        (headers, body)
+    }
+
+    async fn write_response(
+        stream: &mut tokio::net::TcpStream,
+        status: &str,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) {
+        let mut response = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\n", body.len());
+        for (name, value) in extra_headers {
+            response.push_str(&format!("{name}: {value}\r\n"));
+        }
+        response.push_str("Connection: close\r\n\r\n");
+        response.push_str(body);
+        stream.write_all(response.as_bytes()).await.unwrap();
+    }
 
     #[test]
     fn parse_digest_params_extracts_realm_and_nonce() {
@@ -632,6 +946,13 @@ mod tests {
     }
 
     #[test]
+    fn parse_digest_params_handles_quoted_commas() {
+        let header = r#"Digest realm="test", nonce="abc", qop="auth,auth-int""#;
+        let params = parse_digest_params(header);
+        assert_eq!(params.get("qop").unwrap(), "auth,auth-int");
+    }
+
+    #[test]
     fn md5_hex_produces_correct_hash() {
         let hash = md5_hex("hello");
         assert_eq!(hash, "5d41402abc4b2a76b9719d911017c592");
@@ -645,6 +966,9 @@ mod tests {
             "pass",
             "GET",
             "https://example.com/",
+            None,
+            false,
+            1,
         );
         assert!(result.is_none());
     }
@@ -652,8 +976,16 @@ mod tests {
     #[test]
     fn compute_digest_auth_returns_header_with_valid_input() {
         let header = r#"Digest realm="test@example.com", nonce="nonce123", qop="auth""#;
-        let result =
-            compute_digest_auth(header, "admin", "secret", "GET", "https://example.com/api");
+        let result = compute_digest_auth(
+            header,
+            "admin",
+            "secret",
+            "GET",
+            "https://example.com/api",
+            None,
+            false,
+            1,
+        );
         assert!(result.is_some());
         let auth_header = result.unwrap();
         assert!(auth_header.starts_with("Digest "));
@@ -661,5 +993,281 @@ mod tests {
         assert!(auth_header.contains("realm=\"test@example.com\""));
         assert!(auth_header.contains("nonce=\"nonce123\""));
         assert!(auth_header.contains("qop=auth"));
+    }
+
+    #[test]
+    fn digest_uri_includes_the_query_string() {
+        let header = r#"Digest realm="test", nonce="abc", qop="auth""#;
+        let auth_header = compute_digest_auth(
+            header,
+            "admin",
+            "secret",
+            "POST",
+            "https://example.com/api/items?page=2&q=x",
+            Some("{}"),
+            false,
+            1,
+        )
+        .unwrap();
+        assert!(auth_header.contains("uri=\"/api/items?page=2&q=x\""));
+    }
+
+    #[test]
+    fn digest_supports_sha256_and_auth_int() {
+        let header = r#"Digest realm="test", nonce="abc", qop="auth-int", algorithm=SHA-256"#;
+        let auth_header = compute_digest_auth(
+            header,
+            "admin",
+            "secret",
+            "POST",
+            "https://example.com/api",
+            Some("{\"hello\":\"world\"}"),
+            false,
+            1,
+        )
+        .unwrap();
+        assert!(auth_header.contains("qop=auth-int"));
+        assert!(auth_header.contains("algorithm=SHA-256"));
+    }
+
+    #[test]
+    fn digest_without_qop_omits_qop_fields() {
+        let header = r#"Digest realm="test", nonce="abc""#;
+        let auth_header = compute_digest_auth(
+            header,
+            "admin",
+            "secret",
+            "GET",
+            "https://example.com/",
+            None,
+            false,
+            1,
+        )
+        .unwrap();
+        assert!(!auth_header.contains("qop="));
+        assert!(!auth_header.contains("cnonce="));
+    }
+
+    #[test]
+    fn digest_challenge_stale_is_detected() {
+        assert!(digest_challenge_is_stale(
+            r#"Digest realm="test", nonce="abc", stale=true"#
+        ));
+        assert!(!digest_challenge_is_stale(
+            r#"Digest realm="test", nonce="abc", stale=false"#
+        ));
+    }
+
+    #[tokio::test]
+    async fn retry_returns_response_after_transport_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // First connection is dropped without a response, forcing a
+            // transport error on the initial attempt.
+            let (first, _) = listener.accept().await.unwrap();
+            drop(first);
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut second).await;
+            write_response(&mut second, "200 OK", &[], "ok").await;
+        });
+
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url: format!("http://{addr}/"),
+            headers: vec![],
+            body: None,
+            config: RequestConfig {
+                retry: RetryConfig {
+                    max_retries: 1,
+                    backoff_ms: 1,
+                },
+                ..Default::default()
+            },
+            multipart_fields: vec![],
+            auth: None,
+        };
+        let client = build_client(&RequestConfig::default()).unwrap();
+
+        let response = send_request(&client, request).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn retry_retries_retryable_statuses() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut first).await;
+            write_response(
+                &mut first,
+                "503 Service Unavailable",
+                &[("Retry-After", "0")],
+                "",
+            )
+            .await;
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut second).await;
+            write_response(&mut second, "200 OK", &[], "ok").await;
+        });
+
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url: format!("http://{addr}/"),
+            headers: vec![],
+            body: None,
+            config: RequestConfig {
+                retry: RetryConfig {
+                    max_retries: 1,
+                    backoff_ms: 1,
+                },
+                ..Default::default()
+            },
+            multipart_fields: vec![],
+            auth: None,
+        };
+        let client = build_client(&RequestConfig::default()).unwrap();
+
+        let response = send_request(&client, request).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn digest_retry_preserves_query_and_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body = r#"{"hello":"world"}"#;
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (headers, request_body) = read_http_request(&mut first).await;
+            assert!(headers.starts_with("POST /digest?x=1 HTTP/1.1"));
+            assert_eq!(request_body, body.as_bytes());
+            write_response(
+                &mut first,
+                "401 Unauthorized",
+                &[(
+                    "WWW-Authenticate",
+                    r#"Digest realm="test", nonce="abc", qop="auth", algorithm=MD5, opaque="op""#,
+                )],
+                "",
+            )
+            .await;
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (headers, request_body) = read_http_request(&mut second).await;
+            assert!(headers
+                .to_ascii_lowercase()
+                .contains("authorization: digest "));
+            assert!(headers.contains("uri=\"/digest?x=1\""));
+            assert!(headers.contains("qop=auth"));
+            assert!(headers.contains("opaque=\"op\""));
+            assert_eq!(request_body, body.as_bytes());
+            write_response(&mut second, "200 OK", &[], "ok").await;
+        });
+
+        let request = HttpRequest {
+            method: HttpMethod::Post,
+            url: format!("http://{addr}/digest?x=1"),
+            headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+            body: Some(body.to_string()),
+            config: RequestConfig::default(),
+            multipart_fields: vec![],
+            auth: Some(Auth::Digest {
+                user: "admin".to_string(),
+                pass: "secret".to_string(),
+            }),
+        };
+        let client = build_client(&RequestConfig::default()).unwrap();
+
+        let response = send_request(&client, request).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "ok");
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_303_switches_post_to_get() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut first).await;
+            assert!(headers.starts_with("POST /start HTTP/1.1"));
+            assert_eq!(body, b"payload");
+            write_response(&mut first, "303 See Other", &[("Location", "/final")], "").await;
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut second).await;
+            assert!(headers.starts_with("GET /final HTTP/1.1"));
+            assert!(!headers.to_ascii_lowercase().contains("content-type:"));
+            assert!(body.is_empty());
+            write_response(&mut second, "200 OK", &[], "ok").await;
+        });
+
+        let request = HttpRequest {
+            method: HttpMethod::Post,
+            url: format!("http://{addr}/start"),
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            body: Some("payload".to_string()),
+            config: RequestConfig::default(),
+            multipart_fields: vec![],
+            auth: None,
+        };
+        let client = build_client(&RequestConfig::default()).unwrap();
+
+        let response = send_request(&client, request).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        assert_eq!(response.redirect_chain.len(), 1);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_307_preserves_method_and_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut first).await;
+            write_response(
+                &mut first,
+                "307 Temporary Redirect",
+                &[("Location", "/final")],
+                "",
+            )
+            .await;
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut second).await;
+            assert!(headers.starts_with("POST /final HTTP/1.1"));
+            assert_eq!(body, b"payload");
+            write_response(&mut second, "200 OK", &[], "ok").await;
+        });
+
+        let request = HttpRequest {
+            method: HttpMethod::Post,
+            url: format!("http://{addr}/start"),
+            headers: vec![("Content-Type".to_string(), "text/plain".to_string())],
+            body: Some("payload".to_string()),
+            config: RequestConfig::default(),
+            multipart_fields: vec![],
+            auth: None,
+        };
+        let client = build_client(&RequestConfig::default()).unwrap();
+
+        let response = send_request(&client, request).await.unwrap();
+
+        assert_eq!(response.status, 200);
+        server.await.unwrap();
     }
 }

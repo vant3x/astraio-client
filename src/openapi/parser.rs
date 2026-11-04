@@ -277,24 +277,47 @@ fn resolve_ref<'a>(
     schemas.as_ref()?.get(ref_name)
 }
 
+const MAX_SCHEMA_DEPTH: usize = 32;
+
 fn generate_example_from_schema(
     schema: &Schema,
     schemas: &Option<HashMap<String, Schema>>,
 ) -> Option<String> {
+    generate_example_inner(schema, schemas, &mut Vec::new(), 0)
+}
+
+fn generate_example_inner(
+    schema: &Schema,
+    schemas: &Option<HashMap<String, Schema>>,
+    visited_refs: &mut Vec<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return None;
+    }
     if let Some(ref example) = schema.example {
         return serde_json::to_string_pretty(example).ok();
     }
 
     if let Some(ref r#ref) = schema.r#ref {
+        let ref_name = r#ref.rsplit('/').next().unwrap_or(r#ref).to_string();
+        // Guard against circular $ref chains (A -> B -> A), which would
+        // otherwise recurse until the stack overflows.
+        if visited_refs.contains(&ref_name) {
+            return None;
+        }
         if let Some(resolved) = resolve_ref(r#ref, schemas) {
-            return generate_example_from_schema(resolved, schemas);
+            visited_refs.push(ref_name);
+            let result = generate_example_inner(resolved, schemas, visited_refs, depth + 1);
+            visited_refs.pop();
+            return result;
         }
     }
 
     if let Some(ref all_of) = schema.all_of {
         let mut merged = serde_json::Map::new();
         for sub_schema in all_of {
-            if let Some(ex) = generate_example_from_schema(sub_schema, schemas) {
+            if let Some(ex) = generate_example_inner(sub_schema, schemas, visited_refs, depth + 1) {
                 if let Ok(serde_json::Value::Object(map)) =
                     serde_json::from_str::<serde_json::Value>(&ex)
                 {
@@ -309,13 +332,13 @@ fn generate_example_from_schema(
 
     if let Some(ref one_of) = schema.one_of {
         if let Some(first) = one_of.first() {
-            return generate_example_from_schema(first, schemas);
+            return generate_example_inner(first, schemas, visited_refs, depth + 1);
         }
     }
 
     if let Some(ref any_of) = schema.any_of {
         if let Some(first) = any_of.first() {
-            return generate_example_from_schema(first, schemas);
+            return generate_example_inner(first, schemas, visited_refs, depth + 1);
         }
     }
 
@@ -351,7 +374,9 @@ fn generate_example_from_schema(
         Some("boolean") => serde_json::Value::Bool(false),
         Some("array") => {
             if let Some(ref items) = schema.items {
-                if let Some(item_example) = generate_example_from_schema(items, schemas) {
+                if let Some(item_example) =
+                    generate_example_inner(items, schemas, visited_refs, depth + 1)
+                {
                     let parsed: serde_json::Value = serde_json::from_str(&item_example).ok()?;
                     serde_json::Value::Array(vec![parsed])
                 } else {
@@ -365,7 +390,9 @@ fn generate_example_from_schema(
             let mut map = serde_json::Map::new();
             if let Some(ref properties) = schema.properties {
                 for (key, prop_schema) in properties {
-                    if let Some(ex) = generate_example_from_schema(prop_schema, schemas) {
+                    if let Some(ex) =
+                        generate_example_inner(prop_schema, schemas, visited_refs, depth + 1)
+                    {
                         let parsed: serde_json::Value = serde_json::from_str(&ex).ok()?;
                         map.insert(key.clone(), parsed);
                     }
@@ -701,5 +728,67 @@ mod tests {
         };
         let example = generate_example_from_schema(&url_schema, &schemas).unwrap();
         assert!(example.contains("https://"));
+    }
+
+    #[test]
+    fn generate_example_self_referential_ref_terminates() {
+        // Node.properties.child -> $ref Node (a very common recursive pattern).
+        // Without a visited set this recurses until the stack overflows.
+        let mut node = Schema {
+            schema_type: Some("object".to_string()),
+            ..Default::default()
+        };
+        let mut properties = std::collections::HashMap::new();
+        properties.insert(
+            "child".to_string(),
+            Schema {
+                r#ref: Some("#/components/schemas/Node".to_string()),
+                ..Default::default()
+            },
+        );
+        properties.insert(
+            "name".to_string(),
+            Schema {
+                schema_type: Some("string".to_string()),
+                ..Default::default()
+            },
+        );
+        node.properties = Some(properties);
+        let mut schemas = std::collections::HashMap::new();
+        schemas.insert("Node".to_string(), node);
+
+        // Must return without overflowing the stack.
+        let example =
+            generate_example_from_schema(&schemas["Node"].clone(), &Some(schemas)).unwrap();
+        assert!(example.contains("name"));
+    }
+
+    #[test]
+    fn generate_example_mutual_ref_cycle_terminates() {
+        // A -> B -> A
+        let a = Schema {
+            schema_type: Some("object".to_string()),
+            properties: Some(std::collections::HashMap::from([(
+                "b".to_string(),
+                Schema {
+                    r#ref: Some("#/components/schemas/B".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let b = Schema {
+            schema_type: Some("object".to_string()),
+            properties: Some(std::collections::HashMap::from([(
+                "a".to_string(),
+                Schema {
+                    r#ref: Some("#/components/schemas/A".to_string()),
+                    ..Default::default()
+                },
+            )])),
+            ..Default::default()
+        };
+        let schemas = std::collections::HashMap::from([("A".to_string(), a), ("B".to_string(), b)]);
+        let _ = generate_example_from_schema(&schemas["A"].clone(), &Some(schemas));
     }
 }

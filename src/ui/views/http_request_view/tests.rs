@@ -4,7 +4,7 @@ mod view_tests {
     use crate::persistence::database::Environment;
     use crate::ui::components::key_value_editor::KeyValueEntry;
     use crate::ui::views::http_request_view::{
-        BodyType, ContentType, HttpRequestView, MultipartEntry,
+        append_capped, append_tail, BodyType, ContentType, HttpRequestView, MultipartEntry,
     };
     use base64::Engine;
     use iced::widget::text_editor;
@@ -661,5 +661,27 @@ mod view_tests {
         let req = build(&view);
         assert!(req.body.is_none());
         assert!(!req.headers.iter().any(|(k, _)| k == "Content-Type"));
+    }
+
+    #[test]
+    fn append_capped_keeps_head_and_respects_utf8() {
+        let mut target = "abc".to_string();
+        append_capped(&mut target, "def", 4);
+        assert_eq!(target, "abcd");
+
+        let mut target = "a".to_string();
+        append_capped(&mut target, "ñb", 2);
+        assert_eq!(target, "a");
+    }
+
+    #[test]
+    fn append_tail_keeps_tail_and_respects_utf8() {
+        let mut target = "abc".to_string();
+        append_tail(&mut target, "def", 4);
+        assert_eq!(target, "cdef");
+
+        let mut target = "x".to_string();
+        append_tail(&mut target, "añ", 2);
+        assert_eq!(target, "ñ");
     }
 }

@@ -151,8 +151,20 @@ pub fn handle_message(app: &mut AstraioApp, msg: app_settings_view::Message) -> 
                 tab.request_config = config.request_config.clone();
             }
 
+            // Proxy credentials (auth password and user:pass@ URLs) go to the
+            // OS keyring; SQLite only gets the stripped config.
+            let mut persisted = config.clone();
+            let failures = app
+                .secret_store
+                .store_proxy_secrets("global_config", &mut persisted.request_config);
+            if failures > 0 {
+                log::warn!(
+                    "{failures} global proxy credential(s) could not be stored in the keyring"
+                );
+            }
+
             // Persist
-            if let Err(e) = config.save(&app.db_conn) {
+            if let Err(e) = persisted.save(&app.db_conn) {
                 app.toast_manager
                     .error(format!("Failed to save settings: {e}"));
             } else {
@@ -191,8 +203,14 @@ pub fn handle_message(app: &mut AstraioApp, msg: app_settings_view::Message) -> 
                 tab.request_config = default_config.request_config.clone();
             }
 
+            // The previous proxy credentials no longer apply.
+            let mut persisted = default_config.clone();
+            let _ = app
+                .secret_store
+                .store_proxy_secrets("global_config", &mut persisted.request_config);
+
             // Persist
-            if let Err(e) = default_config.save(&app.db_conn) {
+            if let Err(e) = persisted.save(&app.db_conn) {
                 app.toast_manager
                     .error(format!("Failed to reset settings: {e}"));
             } else {

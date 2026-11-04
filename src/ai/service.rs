@@ -4,14 +4,13 @@ use super::providers::gemini::GeminiProvider;
 use super::providers::ollama::OllamaProvider;
 use super::providers::openai::OpenAiProvider;
 use super::providers::openrouter::OpenRouterProvider;
-use super::types::{AiChatRequest, AiChatResponse, AiProvider, AiProviderConfig, AiProviderError};
+use super::types::{AiProvider, AiProviderConfig};
 use std::sync::Arc;
 
 pub struct AiService {
     providers: Vec<(AiProviderConfig, Arc<dyn AiProviderAdapter>)>,
 }
 
-#[allow(dead_code)]
 impl AiService {
     pub fn new() -> Self {
         Self {
@@ -19,108 +18,100 @@ impl AiService {
         }
     }
 
+    /// Builds a provider adapter from a config. Used both for saved providers
+    /// and for the settings screen before a provider is saved.
+    pub fn create_adapter(
+        config: &AiProviderConfig,
+        api_key: Option<&str>,
+    ) -> Arc<dyn AiProviderAdapter> {
+        let api_key = api_key.unwrap_or_default().to_string();
+        let base_url = config.base_url.clone();
+
+        match config.provider {
+            AiProvider::OpenAi => Arc::new(OpenAiProvider::new(api_key, base_url)),
+            AiProvider::Anthropic => Arc::new(AnthropicProvider::new(api_key, base_url)),
+            AiProvider::Gemini => Arc::new(GeminiProvider::new(api_key, base_url)),
+            AiProvider::OpenRouter => Arc::new(OpenRouterProvider::new(api_key, base_url)),
+            AiProvider::Ollama => Arc::new(OllamaProvider::new(
+                base_url,
+                (!api_key.is_empty()).then_some(api_key),
+            )),
+            AiProvider::Custom => Arc::new(OpenAiProvider::compatible(api_key, base_url)),
+        }
+    }
+
     pub fn register_provider(&mut self, config: AiProviderConfig, api_key: Option<String>) {
-        let adapter: Arc<dyn AiProviderAdapter> = match &config.provider {
-            AiProvider::OpenAi => Arc::new(OpenAiProvider::new(
-                api_key.unwrap_or_default(),
-                config.base_url.clone(),
-            )),
-            AiProvider::Anthropic => Arc::new(AnthropicProvider::new(
-                api_key.unwrap_or_default(),
-                config.base_url.clone(),
-            )),
-            AiProvider::Gemini => Arc::new(GeminiProvider::new(
-                api_key.unwrap_or_default(),
-                config.base_url.clone(),
-            )),
-            AiProvider::OpenRouter => Arc::new(OpenRouterProvider::new(
-                api_key.unwrap_or_default(),
-                config.base_url.clone(),
-            )),
-            AiProvider::Ollama => Arc::new(OllamaProvider::new(config.base_url.clone())),
-            AiProvider::Custom => Arc::new(OpenAiProvider::new(
-                api_key.unwrap_or_default(),
-                config.base_url.clone(),
-            )),
-        };
+        let adapter = Self::create_adapter(&config, api_key.as_deref());
         self.providers.push((config, adapter));
     }
 
-    pub fn get_provider(
-        &self,
-        provider: &AiProvider,
-        model: &str,
-    ) -> Option<(&AiProviderConfig, &dyn AiProviderAdapter)> {
+    /// Returns a cloned adapter so callers can drop the service lock before
+    /// starting a network request. Holding the mutex across a long LLM call
+    /// serializes every other AI action in the app.
+    pub fn adapter_for(&self, config: &AiProviderConfig) -> Option<Arc<dyn AiProviderAdapter>> {
         self.providers
             .iter()
-            .find(|(c, _)| c.provider == *provider && (model.is_empty() || c.model == model))
-            .map(|(c, a)| (c, a.as_ref()))
+            .find(|(candidate, _)| match (candidate.id, config.id) {
+                (Some(left), Some(right)) => left == right,
+                _ => {
+                    candidate.provider == config.provider
+                        && candidate.base_url == config.base_url
+                        && candidate.model == config.model
+                }
+            })
+            .or_else(|| {
+                self.providers.iter().find(|(candidate, _)| {
+                    candidate.provider == config.provider && candidate.base_url == config.base_url
+                })
+            })
+            .or_else(|| {
+                self.providers
+                    .iter()
+                    .find(|(candidate, _)| candidate.provider == config.provider)
+            })
+            .map(|(_, adapter)| Arc::clone(adapter))
     }
+}
 
-    pub fn get_default_provider(&self) -> Option<(&AiProviderConfig, &dyn AiProviderAdapter)> {
-        self.providers
-            .iter()
-            .find(|(c, _)| c.is_default)
-            .or(self.providers.first())
-            .map(|(c, a)| (c, a.as_ref()))
+impl Default for AiService {
+    fn default() -> Self {
+        Self::new()
     }
+}
 
-    pub fn list_providers(&self) -> Vec<&AiProviderConfig> {
-        self.providers.iter().map(|(c, _)| c).collect()
-    }
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-    pub fn get_available_models(&self, provider: &AiProvider) -> Vec<String> {
-        for (config, adapter) in &self.providers {
-            if config.provider == *provider {
-                return adapter
-                    .available_models()
-                    .into_iter()
-                    .map(String::from)
-                    .collect();
-            }
+    fn config(id: Option<i32>, model: &str) -> AiProviderConfig {
+        AiProviderConfig {
+            id,
+            provider: AiProvider::OpenAi,
+            name: "main".into(),
+            base_url: "https://api.openai.com/v1".into(),
+            model: model.into(),
+            max_tokens: 1024,
+            temperature: 0.7,
+            is_default: true,
         }
-        Vec::new()
     }
 
-    pub async fn chat(
-        &self,
-        config: &AiProviderConfig,
-        request: AiChatRequest,
-    ) -> Result<AiChatResponse, AiProviderError> {
-        let adapter = self
-            .providers
-            .iter()
-            .find(|(c, _)| c.provider == config.provider && c.model == config.model)
-            .map(|(_, a)| a.as_ref())
-            .ok_or_else(|| AiProviderError {
-                message: format!(
-                    "Provider '{}' with model '{}' not found",
-                    config.provider, config.model
-                ),
-                code: None,
-            })?;
+    #[test]
+    fn adapter_lookup_prefers_the_saved_row_id() {
+        let mut service = AiService::new();
+        service.register_provider(config(Some(1), "gpt-4.1"), Some("a".into()));
+        service.register_provider(config(Some(2), "gpt-4.1"), Some("b".into()));
 
-        adapter.chat(request).await
+        assert!(service.adapter_for(&config(Some(2), "gpt-4.1")).is_some());
     }
 
-    pub async fn chat_stream(
-        &self,
-        config: &AiProviderConfig,
-        request: AiChatRequest,
-    ) -> Result<tokio::sync::mpsc::Receiver<String>, AiProviderError> {
-        let adapter = self
-            .providers
-            .iter()
-            .find(|(c, _)| c.provider == config.provider && c.model == config.model)
-            .map(|(_, a)| a.as_ref())
-            .ok_or_else(|| AiProviderError {
-                message: format!(
-                    "Provider '{}' with model '{}' not found",
-                    config.provider, config.model
-                ),
-                code: None,
-            })?;
+    #[test]
+    fn adapter_lookup_falls_back_when_the_model_was_edited_in_memory() {
+        let mut service = AiService::new();
+        service.register_provider(config(Some(1), "gpt-4.1"), Some("a".into()));
 
-        adapter.chat_stream(request).await
+        assert!(service
+            .adapter_for(&config(Some(1), "gpt-6.1-sol"))
+            .is_some());
     }
 }

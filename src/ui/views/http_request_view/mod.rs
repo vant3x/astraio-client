@@ -26,6 +26,38 @@ use std::time::Duration;
 
 pub(crate) const LOGO_BG_BYTES: &[u8] = include_bytes!("../../../../assets/astra-bg.png");
 
+/// Streaming responses retain at most this much body for the final response.
+const MAX_STREAM_BODY_SIZE: usize = 10 * 1024 * 1024;
+/// Live preview only needs the tail; keep it small so large downloads stay cheap.
+const MAX_STREAM_PREVIEW_SIZE: usize = 500_000;
+
+fn append_capped(target: &mut String, text: &str, max: usize) {
+    if target.len() >= max {
+        return;
+    }
+    let remaining = max - target.len();
+    if text.len() <= remaining {
+        target.push_str(text);
+    } else {
+        target.push_str(crate::utils::truncate_str(text, remaining));
+    }
+}
+
+fn append_tail(target: &mut String, text: &str, max: usize) {
+    target.push_str(text);
+    // Allow up to 50% slack so a fast stream does not memmove the whole tail
+    // on every chunk.
+    let hard_limit = max.saturating_add(max / 2);
+    if target.len() < hard_limit {
+        return;
+    }
+    let mut cut = target.len() - max;
+    while cut < target.len() && !target.is_char_boundary(cut) {
+        cut += 1;
+    }
+    target.drain(..cut);
+}
+
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct CookieSnapshot {
@@ -404,9 +436,15 @@ pub struct HttpRequestView {
     pub snippet_content: text_editor::Content,
     pub word_wrap: bool,
     pub pending_request_data: Option<String>,
+    pub pending_secret_values: Vec<String>,
     pub(crate) logo_handle: ImageHandle,
     pub streaming_body: String,
+    /// Bounded tail used for the live preview of a streaming response.
+    pub streaming_preview_tail: String,
     pub streaming_chunks_count: u32,
+    /// Throttles editor rebuilds while a response streams in: rebuilding the
+    /// 500KB editor content on every chunk would stall the UI on fast links.
+    pub stream_editor_last_update: Option<std::time::Instant>,
     pub show_response_search: bool,
     pub response_search_query: String,
     pub response_search_matches: Vec<(usize, usize)>,
@@ -416,6 +454,9 @@ pub struct HttpRequestView {
     pub show_bearer_token: bool,
     pub show_api_key_value: bool,
     pub abort_handle: Option<iced::task::Handle>,
+    /// Abort handle for the streaming download task (tokio), so CancelRequest
+    /// can stop it instead of letting it run until the socket dies.
+    pub stream_abort_handle: Option<tokio::task::AbortHandle>,
     pub scripts: RequestScripts,
     pub pre_request_script_editor: text_editor::Content,
     pub post_response_script_editor: text_editor::Content,
@@ -471,9 +512,12 @@ impl Clone for HttpRequestView {
             snippet_content: text_editor::Content::with_text(&self.snippet_content.text()),
             word_wrap: self.word_wrap,
             pending_request_data: self.pending_request_data.clone(),
+            pending_secret_values: self.pending_secret_values.clone(),
             logo_handle: self.logo_handle.clone(),
             streaming_body: String::new(),
+            streaming_preview_tail: String::new(),
             streaming_chunks_count: 0,
+            stream_editor_last_update: None,
             show_response_search: self.show_response_search,
             response_search_query: self.response_search_query.clone(),
             response_search_matches: self.response_search_matches.clone(),
@@ -483,6 +527,7 @@ impl Clone for HttpRequestView {
             show_bearer_token: self.show_bearer_token,
             show_api_key_value: self.show_api_key_value,
             abort_handle: None,
+            stream_abort_handle: None,
             scripts: self.scripts.clone(),
             pre_request_script_editor: text_editor::Content::with_text(
                 &self.pre_request_script_editor.text(),
@@ -563,9 +608,12 @@ impl Default for HttpRequestView {
             snippet_content: text_editor::Content::new(),
             word_wrap: false,
             pending_request_data: None,
+            pending_secret_values: Vec::new(),
             logo_handle: ImageHandle::from_bytes(bytes::Bytes::from_static(LOGO_BG_BYTES)),
             streaming_body: String::new(),
+            streaming_preview_tail: String::new(),
             streaming_chunks_count: 0,
+            stream_editor_last_update: None,
             show_response_search: false,
             response_search_query: String::new(),
             response_search_matches: Vec::new(),
@@ -575,6 +623,7 @@ impl Default for HttpRequestView {
             show_bearer_token: false,
             show_api_key_value: false,
             abort_handle: None,
+            stream_abort_handle: None,
             scripts: RequestScripts::default(),
             pre_request_script_editor: text_editor::Content::new(),
             post_response_script_editor: text_editor::Content::new(),
@@ -598,6 +647,34 @@ impl Default for HttpRequestView {
 }
 
 impl HttpRequestView {
+    /// Whether the streaming editor should be rebuilt after another body chunk.
+    ///
+    /// Updates on the first chunk, then at most every 250ms (checked on
+    /// 50-chunk boundaries) so a fast stream doesn't rebuild a 500KB editor
+    /// content dozens of times per second.
+    fn should_update_stream_editor(&mut self) -> bool {
+        const MIN_EDITOR_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
+        let now = std::time::Instant::now();
+        if self
+            .stream_editor_last_update
+            .is_none_or(|last| now.duration_since(last) >= MIN_EDITOR_INTERVAL)
+        {
+            self.stream_editor_last_update = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn append_stream_text(&mut self, text: &str) {
+        append_capped(&mut self.streaming_body, text, MAX_STREAM_BODY_SIZE);
+        append_tail(
+            &mut self.streaming_preview_tail,
+            text,
+            MAX_STREAM_PREVIEW_SIZE,
+        );
+    }
+
     pub fn is_body_empty(text: &str) -> bool {
         let trimmed = text.trim();
         trimmed.is_empty() || trimmed == "\n"
@@ -738,7 +815,9 @@ impl HttpRequestView {
                 self.response_body_editor = text_editor::Content::new();
                 self.highlight_content = None;
                 self.streaming_body.clear();
+                self.streaming_preview_tail.clear();
                 self.streaming_chunks_count = 0;
+                self.stream_editor_last_update = None;
                 self.status_code = None;
                 self.content_type = None;
                 self.response_duration = None;
@@ -765,7 +844,9 @@ impl HttpRequestView {
                             .map_or_else(|| "unknown".to_string(), |(_, v)| v.clone());
                         self.content_type = Some(content_type);
                         self.streaming_body.clear();
+                        self.streaming_preview_tail.clear();
                         self.streaming_chunks_count = 0;
+                        self.stream_editor_last_update = None;
                         self.last_response = Some(crate::http_client::response::HttpResponse {
                             url,
                             method: self
@@ -784,18 +865,11 @@ impl HttpRequestView {
                     }
                     HttpStreamEvent::BodyChunk(chunk) => {
                         if let Ok(text) = String::from_utf8(chunk) {
-                            self.streaming_body.push_str(&text);
+                            self.append_stream_text(&text);
                             self.streaming_chunks_count += 1;
-                            let should_update = self.streaming_chunks_count == 1
-                                || self.streaming_chunks_count.is_multiple_of(50);
-                            if should_update {
-                                let preview = if self.streaming_body.len() > 500_000 {
-                                    &self.streaming_body[self.streaming_body.len() - 500_000..]
-                                } else {
-                                    &self.streaming_body
-                                };
+                            if self.should_update_stream_editor() {
                                 self.response_body_editor =
-                                    text_editor::Content::with_text(preview);
+                                    text_editor::Content::with_text(&self.streaming_preview_tail);
                             }
                             // Don't set Success here - wait for StreamComplete
                         }
@@ -803,17 +877,11 @@ impl HttpRequestView {
                     HttpStreamEvent::BodyChunkBinary(chunk) => {
                         use base64::Engine;
                         let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk);
-                        self.streaming_body.push_str(&encoded);
+                        self.append_stream_text(&encoded);
                         self.streaming_chunks_count += 1;
-                        let should_update = self.streaming_chunks_count == 1
-                            || self.streaming_chunks_count.is_multiple_of(50);
-                        if should_update {
-                            let preview = if self.streaming_body.len() > 500_000 {
-                                &self.streaming_body[self.streaming_body.len() - 500_000..]
-                            } else {
-                                &self.streaming_body
-                            };
-                            self.response_body_editor = text_editor::Content::with_text(preview);
+                        if self.should_update_stream_editor() {
+                            self.response_body_editor =
+                                text_editor::Content::with_text(&self.streaming_preview_tail);
                         }
                         // Don't set Success here - wait for StreamComplete
                     }
@@ -825,42 +893,55 @@ impl HttpRequestView {
                                 std::time::Duration::ZERO
                             };
                         let final_body = std::mem::take(&mut self.streaming_body);
+                        let preview_tail = std::mem::take(&mut self.streaming_preview_tail);
                         self.response_size = Some(total_size);
                         self.response_duration = Some(duration);
-                        let display = if final_body.len() > 500_000 {
-                            let truncated_display = format!(
-                                "... (showing last 500KB of {} bytes total) ...\n\n{}",
-                                total_size,
-                                &final_body[final_body.len() - 500_000..]
-                            );
-                            if let Some(ref mut resp) = self.last_response {
-                                resp.body = final_body;
-                                resp.size = total_size;
-                                resp.duration = duration;
-                            }
-                            truncated_display
+
+                        let body_truncated = total_size > MAX_STREAM_BODY_SIZE as u64;
+                        let display = if total_size > MAX_STREAM_PREVIEW_SIZE as u64 {
+                            let excerpt = if preview_tail.is_empty() {
+                                crate::utils::tail_str(&final_body, MAX_STREAM_PREVIEW_SIZE)
+                                    .to_string()
+                            } else {
+                                crate::utils::tail_str(&preview_tail, MAX_STREAM_PREVIEW_SIZE)
+                                    .to_string()
+                            };
+                            let note = if body_truncated {
+                                format!(
+                                    "... (response truncated: showing last 500KB of the first 10MB; {total_size} bytes total) ..."
+                                )
+                            } else {
+                                format!("... (showing last 500KB of {total_size} bytes) ...")
+                            };
+                            format!("{note}\n\n{excerpt}")
                         } else {
-                            if let Some(ref mut resp) = self.last_response {
-                                resp.body.clone_from(&final_body);
-                                resp.size = total_size;
-                                resp.duration = duration;
-                            }
-                            final_body
+                            final_body.clone()
                         };
+
+                        if let Some(ref mut resp) = self.last_response {
+                            resp.body = final_body;
+                            resp.size = total_size;
+                            resp.duration = duration;
+                        }
                         self.response_body_editor = text_editor::Content::with_text(&display);
                         let display_len = display.len();
-                        self.highlight_content = if display_len > 500_000 {
-                            Some(text_editor::Content::with_text(&display[..500_000]))
+                        self.highlight_content = if display_len > MAX_STREAM_PREVIEW_SIZE {
+                            Some(text_editor::Content::with_text(crate::utils::truncate_str(
+                                &display,
+                                MAX_STREAM_PREVIEW_SIZE,
+                            )))
                         } else {
                             None
                         };
                         self.streaming_chunks_count = 0;
+                        self.stream_editor_last_update = None;
                         self.request_status = RequestStatus::Success;
                     }
                     HttpStreamEvent::StreamError(e) => {
                         self.request_status = RequestStatus::Error(format!("Error: {e}"));
                         self.last_response = None;
                         self.streaming_body.clear();
+                        self.streaming_preview_tail.clear();
                         self.highlight_content = None;
                         self.status_code = None;
                         self.content_type = None;
@@ -913,7 +994,10 @@ impl HttpRequestView {
                     self.response_body_editor = text_editor::Content::with_text(&formatted_body);
                     let body_len = formatted_body.len();
                     self.highlight_content = if body_len > 500_000 {
-                        Some(text_editor::Content::with_text(&formatted_body[..500_000]))
+                        Some(text_editor::Content::with_text(crate::utils::truncate_str(
+                            &formatted_body,
+                            500_000,
+                        )))
                     } else {
                         None
                     };
@@ -1468,19 +1552,36 @@ impl HttpRequestView {
     fn update_search_matches(&mut self) {
         self.response_search_matches.clear();
         self.response_search_index = 0;
-        if self.response_search_query.is_empty() {
+        let query_lower = self.response_search_query.to_lowercase();
+        if query_lower.is_empty() {
             return;
         }
-        let body_text = self.response_body_editor.text();
-        let query_lower = self.response_search_query.to_lowercase();
-        let body_lower = body_text.to_lowercase();
+        // Search over the lowercased body so matching is case-insensitive.
+        // Working on the lowercased text (instead of indexing the original with
+        // lowercased offsets) keeps every index a valid char boundary even when
+        // lowercasing changes byte lengths (e.g. 'İ' -> 2 chars), and using
+        // `query.len()` to advance avoids slicing inside a multibyte char.
+        let body_lower = self.response_body_editor.text().to_lowercase();
+        const MAX_MATCHES: usize = 1000;
         let mut start = 0;
-        while let Some(pos) = body_lower[start..].find(&query_lower) {
+        let mut scanned_to = 0;
+        let mut line = 1;
+        while self.response_search_matches.len() < MAX_MATCHES {
+            let Some(pos) = body_lower[start..].find(&query_lower) else {
+                break;
+            };
             let absolute_pos = start + pos;
-            let line = body_text[..absolute_pos].lines().count();
-            let col = absolute_pos - body_text[..absolute_pos].rfind('\n').map_or(0, |p| p + 1);
+            line += body_lower[scanned_to..absolute_pos]
+                .bytes()
+                .filter(|&b| b == b'\n')
+                .count();
+            scanned_to = absolute_pos;
+            let line_start = body_lower[..absolute_pos].rfind('\n').map_or(0, |p| p + 1);
+            let col = absolute_pos - line_start + 1;
             self.response_search_matches.push((line, col));
-            start = absolute_pos + 1;
+            // `find` guarantees `absolute_pos` is a char boundary and the matched
+            // bytes equal `query_lower`, so `absolute_pos + query.len()` is too.
+            start = absolute_pos + query_lower.len();
         }
     }
 

@@ -32,6 +32,20 @@ pub(crate) fn build_client_cache_key(config: &RequestConfig) -> String {
 
 /// Whether the shared default client can serve this request, or a bespoke one
 /// (proxy / TLS / cookie store settings) has to be built.
+fn truncate_history_body(body: &str, max: usize) -> String {
+    if body.len() <= max {
+        return body.to_string();
+    }
+    let mut cut = max;
+    while cut > 0 && !body.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let mut truncated = String::with_capacity(cut + 32);
+    truncated.push_str(&body[..cut]);
+    truncated.push_str("\n...[body truncated]");
+    truncated
+}
+
 pub(crate) fn needs_custom_client(config: &RequestConfig) -> bool {
     config.proxy_url.is_some()
         || config.proxy.is_some()
@@ -72,7 +86,10 @@ pub(crate) fn client_for_request(
         }
     }
 
-    match client::build_client(config) {
+    let mut config = config.clone();
+    config.cookie_store = false;
+
+    match client::build_client(&config) {
         Ok(c) => {
             let c = Arc::new(c);
             cache.insert(cache_key, (Arc::clone(&c), std::time::Instant::now()));
@@ -175,14 +192,14 @@ pub fn handle_http_request_msg(
             let mut temp_view = view.clone_for_send();
 
             // Collect collection variables if a collection is selected
-            let collection_vars: Vec<(String, String)> =
+            let (collection_vars, collection_secret_keys): (Vec<(String, String)>, Vec<String>) =
                 if let Some(selected) = &app.collection_view.selected_item {
                     match selected {
                         crate::ui::views::collection_view::TreeItemId::Collection(idx) => app
                             .collection_view
                             .collections
                             .get(*idx)
-                            .map(|c| c.variables.clone())
+                            .map(|c| (c.variables.clone(), c.secret_keys.clone()))
                             .unwrap_or_default(),
                         crate::ui::views::collection_view::TreeItemId::Folder(folder_id) => app
                             .collection_view
@@ -195,7 +212,7 @@ pub fn handle_http_request_msg(
                                     .iter()
                                     .find(|c| c.id == f.collection_id)
                             })
-                            .map(|c| c.variables.clone())
+                            .map(|c| (c.variables.clone(), c.secret_keys.clone()))
                             .unwrap_or_default(),
                         crate::ui::views::collection_view::TreeItemId::Request(req_id) => app
                             .collection_view
@@ -208,12 +225,18 @@ pub fn handle_http_request_msg(
                                     .iter()
                                     .find(|c| c.id == r.collection_id)
                             })
-                            .map(|c| c.variables.clone())
+                            .map(|c| (c.variables.clone(), c.secret_keys.clone()))
                             .unwrap_or_default(),
                     }
                 } else {
-                    Vec::new()
+                    (Vec::new(), Vec::new())
                 };
+
+            let mut secret_values: Vec<String> = collection_vars
+                .iter()
+                .filter(|(key, value)| !value.is_empty() && collection_secret_keys.contains(key))
+                .map(|(_, value)| value.clone())
+                .collect();
 
             if let Some(env) = &app.active_environment {
                 // Merge: collection vars first, then environment vars override
@@ -226,6 +249,15 @@ pub fn handle_http_request_msg(
                     default_endpoint: env.default_endpoint.clone(),
                 };
                 temp_view.apply_environment(&merged_env);
+                secret_values.extend(
+                    merged_env
+                        .variables
+                        .iter()
+                        .filter(|(key, value)| {
+                            !value.is_empty() && merged_env.secret_keys.contains(key)
+                        })
+                        .map(|(_, value)| value.clone()),
+                );
                 let unresolved = temp_view.has_unresolved_variables();
                 if !unresolved.is_empty() {
                     app.toast_manager
@@ -353,15 +385,20 @@ pub fn handle_http_request_msg(
             let request_method = request.method.to_string();
 
             // Inject cookies from jar into request
-            if let Ok(jar) = app.cookie_jar.lock() {
-                if let Some(cookie_header) = jar.to_cookie_header(&request.url) {
-                    request
-                        .headers
-                        .retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
-                    request.headers.push(("cookie".to_string(), cookie_header));
+            if request.config.cookie_store {
+                if let Ok(jar) = app.cookie_jar.lock() {
+                    if let Some(cookie_header) = jar.to_cookie_header(&request.url) {
+                        request
+                            .headers
+                            .retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
+                        request.headers.push(("cookie".to_string(), cookie_header));
+                    }
                 }
             }
 
+            secret_values.sort_unstable();
+            secret_values.dedup();
+            view.pending_secret_values = secret_values;
             view.pending_request_data = serde_json::to_string(&request).ok();
             view.update(http_request_view::Message::SetLoading);
 
@@ -465,6 +502,10 @@ pub fn handle_http_request_msg(
                 task
             } else {
                 // Streaming path: UI stays responsive while body downloads
+                // Abort any previous streaming download for this tab first.
+                if let Some(prev) = view.stream_abort_handle.take() {
+                    prev.abort();
+                }
                 let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
                 let stream_id = app.http_stream.next_stream_id();
                 app.http_stream
@@ -473,7 +514,7 @@ pub fn handle_http_request_msg(
 
                 let http_client_clone = http_client;
 
-                let _handle = tokio::spawn(async move {
+                let stream_task = tokio::spawn(async move {
                     if let Some(ms) = delay_ms {
                         tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
                     }
@@ -486,7 +527,7 @@ pub fn handle_http_request_msg(
                             ));
                     }
                 });
-                view.abort_handle = None;
+                view.stream_abort_handle = Some(stream_task.abort_handle());
                 Task::none()
             }
         }
@@ -506,28 +547,36 @@ pub fn handle_http_request_msg(
                         .warning(format!("[Post-response] {warning}"));
                 }
             }
+            let mut history_task = Task::none();
             match result {
                 Ok(response) => {
-                    use crate::persistence::redact::redact_json;
+                    use crate::persistence::redact::{redact_json, redact_secret_values};
                     // Redact before anything is kept in memory or written to the
                     // DB: history rows are indexed, exported and rendered.
-                    let request_data = view.pending_request_data.take().map(|d| redact_json(&d));
-                    let response_data = serde_json::to_string(response).ok().map(|data| {
-                        let data = redact_json(&data);
-                        let max = crate::persistence::database::MAX_HISTORY_RESPONSE_BYTES;
-                        if data.len() > max {
-                            let mut cut = max;
-                            while cut > 0 && !data.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            let mut truncated: String = String::with_capacity(max + 64);
-                            truncated.push_str(&data[..cut]);
-                            truncated.push_str("...\"__truncated__\":true}");
-                            truncated
-                        } else {
-                            data
-                        }
+                    let secret_values = std::mem::take(&mut view.pending_secret_values);
+                    let request_data = view
+                        .pending_request_data
+                        .take()
+                        .map(|d| redact_secret_values(&redact_json(&d), &secret_values));
+                    // Cap the body before serializing: bodies can reach ~10MB
+                    // and only MAX_HISTORY_RESPONSE_BYTES are persisted.
+                    let max = crate::persistence::database::MAX_HISTORY_RESPONSE_BYTES;
+                    let body = truncate_history_body(&response.body, max);
+                    let summary = serde_json::json!({
+                        "url": &response.url,
+                        "method": &response.method,
+                        "status": response.status,
+                        "headers": &response.headers,
+                        "body": body,
+                        "body_encoding": &response.body_encoding,
+                        "duration": response.duration.as_millis() as u64,
+                        "size": response.size,
+                        "redirect_chain": &response.redirect_chain,
                     });
+                    let response_data = Some(redact_secret_values(
+                        &redact_json(&summary.to_string()),
+                        &secret_values,
+                    ));
 
                     let (new_total, new_domains) = {
                         if let Ok(mut jar) = app.cookie_jar.lock() {
@@ -552,37 +601,89 @@ pub fn handle_http_request_msg(
                     view.cookie_count = new_total;
                     view.cookie_domain_count = new_domains;
 
-                    let history_result = crate::services::history_service::save_raw(
-                        &app.db_conn,
-                        &response.method.to_string(),
-                        &response.url,
-                        Some(response.status),
-                        Some(response.duration.as_millis() as u64),
-                        request_data.as_deref(),
-                        response_data.as_deref(),
+                    let method = response.method.to_string();
+                    let status = Some(response.status);
+                    let duration_ms = Some(response.duration.as_millis() as u64);
+                    let url = redact_secret_values(
+                        &crate::persistence::redact::redact_url(&response.url),
+                        &secret_values,
                     );
-                    let _ = history_result;
-                    let _ = crate::services::history_service::trim(
-                        &app.db_conn,
-                        crate::persistence::database::DEFAULT_HISTORY_LIMIT,
-                    );
-                    if app.show_history {
-                        // Append new entry in-memory instead of reloading 200 rows
-                        let new_entry = crate::persistence::database::RequestHistoryEntry {
-                            id: app.db_conn.last_insert_rowid() as i32,
-                            method: response.method.to_string(),
-                            url: response.url.clone(),
-                            status: Some(response.status),
-                            duration_ms: Some(response.duration.as_millis() as u64),
-                            timestamp: crate::utils::timestamp_seconds(),
-                            request_data: request_data.clone(),
-                            response_data: response_data.clone(),
-                        };
-                        app.history_view.entries.insert(0, new_entry);
-                        if app.history_view.entries.len() > 200 {
-                            app.history_view.entries.truncate(200);
+
+                    history_task = if let Some(db_path) = app.db_path.clone() {
+                        Task::perform(
+                            async move {
+                                tokio::task::spawn_blocking(move || {
+                                    let conn = crate::persistence::database::open_at(&db_path)
+                                        .map_err(|e| e.to_string())?;
+                                    let id = crate::services::history_service::save_raw(
+                                        &conn,
+                                        &method,
+                                        &url,
+                                        status,
+                                        duration_ms,
+                                        request_data.as_deref(),
+                                        response_data.as_deref(),
+                                    )
+                                    .map_err(|e| e.to_string())?;
+                                    if let Err(e) = crate::services::history_service::trim(
+                                        &conn,
+                                        crate::persistence::database::DEFAULT_HISTORY_LIMIT,
+                                    ) {
+                                        log::warn!("Failed to trim history: {e}");
+                                    }
+                                    Ok(crate::persistence::database::RequestHistoryEntry {
+                                        id,
+                                        method,
+                                        url,
+                                        status,
+                                        duration_ms,
+                                        timestamp: crate::utils::timestamp_seconds(),
+                                        request_data,
+                                        response_data,
+                                    })
+                                })
+                                .await
+                                .map_err(|e| format!("history task failed: {e}"))?
+                            },
+                            Message::HistorySaved,
+                        )
+                    } else {
+                        match crate::services::history_service::save_raw(
+                            &app.db_conn,
+                            &method,
+                            &url,
+                            status,
+                            duration_ms,
+                            request_data.as_deref(),
+                            response_data.as_deref(),
+                        ) {
+                            Ok(id) => {
+                                if let Err(e) = crate::services::history_service::trim(
+                                    &app.db_conn,
+                                    crate::persistence::database::DEFAULT_HISTORY_LIMIT,
+                                ) {
+                                    log::warn!("Failed to trim history: {e}");
+                                }
+                                app.history_view.push_entry(
+                                    crate::persistence::database::RequestHistoryEntry {
+                                        id,
+                                        method,
+                                        url,
+                                        status,
+                                        duration_ms,
+                                        timestamp: crate::utils::timestamp_seconds(),
+                                        request_data,
+                                        response_data,
+                                    },
+                                );
+                            }
+                            Err(e) => {
+                                log::error!("Failed to save history entry: {e}");
+                                app.toast_manager.warning(format!("History not saved: {e}"));
+                            }
                         }
-                    }
+                        Task::none()
+                    };
 
                     if response.status >= 400 {
                         app.toast_manager
@@ -604,7 +705,7 @@ pub fn handle_http_request_msg(
                 v.update(msg);
             }
             app.sync_cookie_data_to_tabs();
-            Task::none()
+            history_task
         }
         http_request_view::Message::MultipartBrowseFile(entry_id) => {
             let tab_index = index;
@@ -744,6 +845,9 @@ pub fn handle_http_request_msg(
                 return Task::none();
             };
             if let Some(handle) = view.abort_handle.take() {
+                handle.abort();
+            }
+            if let Some(handle) = view.stream_abort_handle.take() {
                 handle.abort();
             }
             app.http_stream.receivers.remove(&index);
@@ -1006,5 +1110,17 @@ mod tests {
         };
         assert!(!cache.contains_key(&build_client_cache_key(&oldest)));
         assert!(cache.contains_key(&last_key));
+    }
+
+    #[test]
+    fn truncate_history_body_keeps_utf8_boundaries() {
+        let short = "hello";
+        assert_eq!(truncate_history_body(short, 10), short);
+
+        let body = "á".repeat(10);
+        let out = truncate_history_body(&body, 5);
+        assert!(out.starts_with("áá"));
+        assert!(out.ends_with("...[body truncated]"));
+        assert!(out.is_char_boundary(out.len()));
     }
 }

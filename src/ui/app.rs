@@ -28,6 +28,7 @@ pub(crate) struct AstraioApp {
     pub(crate) custom_clients: HashMap<String, (Arc<reqwest::Client>, std::time::Instant)>,
     pub(crate) cookie_jar: Arc<std::sync::Mutex<CookieJar>>,
     pub(crate) db_conn: rusqlite::Connection,
+    pub(crate) db_path: Option<std::path::PathBuf>,
     pub(crate) environments: Vec<Environment>,
     pub(crate) active_environment: Option<Environment>,
     pub(crate) env_manager_view: EnvironmentManagerView,
@@ -58,6 +59,12 @@ pub(crate) struct AstraioApp {
     pub(crate) app_settings_view: crate::ui::views::app_settings_view::AppSettingsView,
     pub(crate) show_ai_button: bool,
     pub(crate) cookie_cleanup_counter: u32,
+    /// Abort handle for the active GraphQL subscription task. Kept as a
+    /// fallback for shutdown; normal stops use `graphql_sub_stop` so the task
+    /// can send `Complete` and close the socket gracefully.
+    pub(crate) graphql_sub_abort: Option<tokio::task::AbortHandle>,
+    /// Graceful stop signal for the active GraphQL subscription task.
+    pub(crate) graphql_sub_stop: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 impl Drop for AstraioApp {
@@ -68,14 +75,10 @@ impl Drop for AstraioApp {
 
 impl AstraioApp {
     fn new() -> (Self, iced::Task<Message>) {
-        let (mut db_conn, environments) = match database::init() {
+        let (mut db_conn, db_path) = match database::init() {
             Ok(conn) => {
-                let envs =
-                    crate::services::environment_service::get_all(&conn).unwrap_or_else(|e| {
-                        log::error!("Failed to load environments: {e}");
-                        Vec::new()
-                    });
-                (conn, envs)
+                let path = database::default_db_path().ok();
+                (conn, path)
             }
             Err(e) => {
                 log::error!("Failed to initialize database: {e}");
@@ -84,7 +87,7 @@ impl AstraioApp {
                 if let Err(schema_err) = database::init_schema(&conn) {
                     log::error!("Failed to init in-memory schema: {schema_err}");
                 }
-                (conn, Vec::new())
+                (conn, None)
             }
         };
 
@@ -108,6 +111,37 @@ impl AstraioApp {
             Ok(n) => log::info!("Migrated auth secrets from {n} collection requests to keyring"),
             Err(e) => log::warn!("Collection auth migration skipped: {e}"),
         }
+        match crate::services::secret_store::migrate_environment_secrets_to_keyring(
+            &secret_store,
+            &db_conn,
+        ) {
+            Ok(0) => {}
+            Ok(n) => log::info!("Migrated secrets from {n} environments to keyring"),
+            Err(e) => log::warn!("Environment secrets migration skipped: {e}"),
+        }
+        match crate::services::secret_store::migrate_global_proxy_password_to_keyring(
+            &secret_store,
+            &db_conn,
+        ) {
+            Ok(true) => log::info!("Migrated global proxy password to keyring"),
+            Ok(false) => {}
+            Err(e) => log::warn!("Global proxy password migration skipped: {e}"),
+        }
+        match crate::services::secret_store::migrate_collection_proxy_passwords_to_keyring(
+            &secret_store,
+            &db_conn,
+        ) {
+            Ok(0) => {}
+            Ok(n) => log::info!("Migrated proxy passwords from {n} requests to keyring"),
+            Err(e) => log::warn!("Collection proxy password migration skipped: {e}"),
+        }
+
+        let environments =
+            crate::services::environment_service::get_all_secure(&db_conn, &secret_store)
+                .unwrap_or_else(|e| {
+                    log::error!("Failed to load environments: {e}");
+                    Vec::new()
+                });
 
         // One-time scrub of credentials stored in history by older versions.
         if crate::persistence::database::get_app_setting(&db_conn, "history_redacted_v1").is_none()
@@ -124,16 +158,17 @@ impl AstraioApp {
             );
         }
 
-        let history =
-            crate::services::history_service::get_all(&db_conn, 200).unwrap_or_else(|e| {
+        let history = crate::services::history_service::get_summaries(&db_conn, 200)
+            .unwrap_or_else(|e| {
                 log::error!("Failed to load history: {e}");
                 Vec::new()
             });
         let collections =
-            crate::services::collection_service::get_all(&db_conn).unwrap_or_else(|e| {
-                log::error!("Failed to load collections: {e}");
-                Vec::new()
-            });
+            crate::services::collection_service::get_all_secure(&db_conn, &secret_store)
+                .unwrap_or_else(|e| {
+                    log::error!("Failed to load collections: {e}");
+                    Vec::new()
+                });
 
         let mut cv = CollectionView::new();
         cv.sync_collections(&collections);
@@ -147,7 +182,8 @@ impl AstraioApp {
         let dark_mode = crate::persistence::database::get_app_setting(&db_conn, "theme")
             .is_none_or(|v| v != "light");
 
-        let global_config = crate::http_client::config::GlobalConfig::load(&db_conn);
+        let mut global_config = crate::http_client::config::GlobalConfig::load(&db_conn);
+        secret_store.restore_proxy_secrets("global_config", &mut global_config.request_config);
 
         let sessions = crate::persistence::database::load_sessions(&db_conn).unwrap_or_else(|e| {
             log::warn!("Failed to load sessions: {e}");
@@ -199,7 +235,6 @@ impl AstraioApp {
             active_request_tab_index: 0,
             http_client: Arc::new(
                 reqwest::Client::builder()
-                    .cookie_store(true)
                     .build()
                     .unwrap_or_else(|_| reqwest::Client::new()),
             ),
@@ -211,12 +246,13 @@ impl AstraioApp {
                 }),
             )),
             db_conn,
+            db_path,
             environments: environments.clone(),
             active_environment: None,
             env_manager_view: EnvironmentManagerView::new(environments),
             history_view: {
                 let mut hv = HistoryView::new();
-                hv.entries = history;
+                hv.set_entries(history);
                 hv
             },
             collection_view: cv,
@@ -248,12 +284,20 @@ impl AstraioApp {
             app_settings_view,
             show_ai_button,
             cookie_cleanup_counter: 0,
+            graphql_sub_abort: None,
+            graphql_sub_stop: None,
         };
         (app, iced::Task::none())
     }
 
     fn cleanup(&mut self) {
         self.ws.shutdown();
+        if let Some(stop) = self.graphql_sub_stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.graphql_sub_abort.take() {
+            handle.abort();
+        }
         if let Ok(jar) = self.cookie_jar.lock() {
             if let Err(e) = crate::persistence::database::save_cookies(&self.db_conn, &jar) {
                 log::warn!("Failed to persist cookies on shutdown: {e}");
@@ -326,16 +370,26 @@ impl AstraioApp {
         websocket_view: &mut crate::ui::views::websocket_view::WebSocketView,
     ) {
         use crate::protocols::websocket::WsStatus;
-        if let Some(sender) = &websocket_view.ws_sender {
+        let sender = websocket_view.ws_sender.clone();
+        if let Some(sender) = sender {
             let input = websocket_view.input.clone();
             if !input.is_empty() && matches!(websocket_view.status, WsStatus::Connected) {
                 let bytes = input.len() as u64;
-                let _ = sender.send(&input);
-                websocket_view.stats.messages_sent += 1;
-                websocket_view.stats.bytes_sent += bytes;
-                websocket_view.last_sent_message = input.clone();
-                websocket_view.add_message(crate::protocols::websocket::WsMessage::outgoing(input));
-                websocket_view.input.clear();
+                match sender.send(&input) {
+                    Ok(()) => {
+                        websocket_view.stats.messages_sent += 1;
+                        websocket_view.stats.bytes_sent += bytes;
+                        websocket_view.last_sent_message = input.clone();
+                        websocket_view
+                            .add_message(crate::protocols::websocket::WsMessage::outgoing(input));
+                        websocket_view.input.clear();
+                    }
+                    Err(e) => {
+                        let message = e.to_string();
+                        log::error!("WebSocket send failed: {message}");
+                        websocket_view.status = WsStatus::Error(message);
+                    }
+                }
             }
         }
     }

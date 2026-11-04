@@ -23,7 +23,7 @@ pub struct RequestConfig {
 }
 
 fn default_user_agent() -> String {
-    "Astraio/0.6.0".to_string()
+    concat!("Astraio/", env!("CARGO_PKG_VERSION")).to_string()
 }
 
 fn default_true() -> bool {
@@ -151,6 +151,100 @@ impl GlobalConfig {
         crate::persistence::database::set_app_setting(conn, Self::SETTINGS_KEY, &json)?;
         Ok(())
     }
+
+    /// Proxy password for the global config, if one is set.
+    pub fn proxy_password(&self) -> Option<String> {
+        self.request_config.proxy_password()
+    }
+}
+
+impl RequestConfig {
+    /// Proxy password, if any (an empty password counts as absent).
+    pub fn proxy_password(&self) -> Option<String> {
+        self.proxy
+            .as_ref()
+            .and_then(|p| p.auth.as_ref())
+            .map(|a| a.password.clone())
+            .filter(|p| !p.is_empty())
+    }
+
+    pub fn set_proxy_password(&mut self, password: &str) {
+        if let Some(auth) = self.proxy.as_mut().and_then(|p| p.auth.as_mut()) {
+            auth.password = password.to_string();
+        }
+    }
+
+    /// Blanks the proxy password. Call before persisting the config to SQLite:
+    /// the password lives in the OS keyring instead.
+    pub fn strip_proxy_password(&mut self) {
+        if let Some(auth) = self.proxy.as_mut().and_then(|p| p.auth.as_mut()) {
+            auth.password.clear();
+        }
+    }
+
+    /// True when a proxy URL carries `user:pass@` credentials.
+    pub fn has_embedded_proxy_credentials(&self) -> bool {
+        let has_userinfo = |url: &str| {
+            url::Url::parse(url)
+                .ok()
+                .is_some_and(|parsed| !parsed.username().is_empty() || parsed.password().is_some())
+        };
+        self.proxy.as_ref().is_some_and(|p| has_userinfo(&p.url))
+            || self.proxy_url.as_deref().is_some_and(has_userinfo)
+    }
+
+    /// Removes `user:pass@` from every proxy URL, returning the original URLs
+    /// with the keyring field they correspond to (`"url"` / `"proxy_url"`).
+    ///
+    /// Call before persisting the config: those credentials belong in the OS
+    /// keyring. Malformed URLs are left untouched.
+    pub fn strip_embedded_proxy_credentials(&mut self) -> Vec<(&'static str, String)> {
+        let mut removed = Vec::new();
+        if let Some(proxy) = self.proxy.as_mut() {
+            if let Some(original) = strip_url_userinfo(&mut proxy.url) {
+                removed.push(("url", original));
+            }
+        }
+        if let Some(proxy_url) = self.proxy_url.as_mut() {
+            if let Some(original) = strip_url_userinfo(proxy_url) {
+                removed.push(("proxy_url", original));
+            }
+        }
+        removed
+    }
+
+    /// Re-injects proxy URLs previously removed by
+    /// [`Self::strip_embedded_proxy_credentials`].
+    pub fn restore_embedded_proxy_credentials(
+        &mut self,
+        proxy_url: Option<String>,
+        flat_proxy_url: Option<String>,
+    ) {
+        if let (Some(proxy), Some(original)) = (self.proxy.as_mut(), proxy_url) {
+            proxy.url = original;
+        }
+        if let Some(original) = flat_proxy_url {
+            self.proxy_url = Some(original);
+        }
+    }
+}
+
+/// Strips the `user:pass@` portion of a URL in place. Returns the original URL
+/// when credentials were present, `None` otherwise (or when it cannot parse).
+fn strip_url_userinfo(value: &mut String) -> Option<String> {
+    let mut parsed = url::Url::parse(value).ok()?;
+    if parsed.username().is_empty() && parsed.password().is_none() {
+        return None;
+    }
+    let original = value.clone();
+    if parsed.set_username("").is_err() {
+        return None;
+    }
+    if parsed.set_password(None).is_err() {
+        return None;
+    }
+    *value = parsed.to_string();
+    Some(original)
 }
 
 #[cfg(test)]
@@ -220,5 +314,101 @@ mod tests {
     #[test]
     fn redirect_policy_default_is_follow() {
         assert_eq!(RedirectPolicy::default(), RedirectPolicy::Follow);
+    }
+
+    fn config_with_proxy_password() -> GlobalConfig {
+        GlobalConfig {
+            request_config: RequestConfig {
+                proxy: Some(ProxyConfig {
+                    url: "http://proxy:8080".to_string(),
+                    auth: Some(ProxyAuth {
+                        username: "user".to_string(),
+                        password: "secret".to_string(),
+                    }),
+                }),
+                ..RequestConfig::default()
+            },
+            ..GlobalConfig::default()
+        }
+    }
+
+    #[test]
+    fn proxy_password_round_trip() {
+        let mut config = config_with_proxy_password();
+        assert_eq!(config.proxy_password().as_deref(), Some("secret"));
+
+        let mut stripped = config.clone();
+        stripped.request_config.strip_proxy_password();
+        assert!(stripped.proxy_password().is_none());
+        assert_eq!(
+            stripped.request_config.proxy.unwrap().url,
+            "http://proxy:8080"
+        );
+
+        config.request_config.set_proxy_password("restored");
+        assert_eq!(config.proxy_password().as_deref(), Some("restored"));
+    }
+
+    #[test]
+    fn strip_proxy_password_without_auth_is_noop() {
+        let mut config = RequestConfig {
+            proxy: Some(ProxyConfig {
+                url: "http://proxy:8080".to_string(),
+                auth: None,
+            }),
+            ..RequestConfig::default()
+        };
+        config.strip_proxy_password();
+        assert!(config.proxy_password().is_none());
+        config.set_proxy_password("ignored");
+        assert!(config.proxy_password().is_none());
+    }
+
+    #[test]
+    fn strips_and_restores_embedded_proxy_credentials() {
+        let mut config = RequestConfig {
+            proxy_url: Some("http://flat:flatpass@flat-proxy:8080".to_string()),
+            proxy: Some(ProxyConfig {
+                url: "socks5://user:secret@proxy:1080".to_string(),
+                auth: None,
+            }),
+            ..RequestConfig::default()
+        };
+        assert!(config.has_embedded_proxy_credentials());
+
+        let removed = config.strip_embedded_proxy_credentials();
+        assert_eq!(removed.len(), 2);
+        assert!(removed.contains(&("url", "socks5://user:secret@proxy:1080".to_string())));
+        assert!(removed.contains(&(
+            "proxy_url",
+            "http://flat:flatpass@flat-proxy:8080".to_string()
+        )));
+        assert_eq!(config.proxy.as_ref().unwrap().url, "socks5://proxy:1080");
+        assert_eq!(config.proxy_url.as_deref(), Some("http://flat-proxy:8080/"));
+        assert!(!config.has_embedded_proxy_credentials());
+
+        config.restore_embedded_proxy_credentials(
+            Some("socks5://user:secret@proxy:1080".to_string()),
+            Some("http://flat:flatpass@flat-proxy:8080".to_string()),
+        );
+        assert_eq!(
+            config.proxy.as_ref().unwrap().url,
+            "socks5://user:secret@proxy:1080"
+        );
+        assert_eq!(
+            config.proxy_url.as_deref(),
+            Some("http://flat:flatpass@flat-proxy:8080")
+        );
+    }
+
+    #[test]
+    fn strip_embedded_proxy_credentials_ignores_plain_urls() {
+        let mut config = RequestConfig {
+            proxy_url: Some("http://proxy:8080".to_string()),
+            ..RequestConfig::default()
+        };
+        assert!(!config.has_embedded_proxy_credentials());
+        assert!(config.strip_embedded_proxy_credentials().is_empty());
+        assert_eq!(config.proxy_url.as_deref(), Some("http://proxy:8080"));
     }
 }

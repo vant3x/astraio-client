@@ -110,10 +110,10 @@ pub enum Message {
     OAuth2AutoPollToggle(bool),
     StartSubscription,
     StopSubscription,
-    SubscriptionConnected,
-    #[allow(dead_code)]
+    /// Internal: the server acknowledged the connection and the subscription
+    /// is active.
+    SubscriptionReady,
     SubscriptionDisconnected(String),
-    #[allow(dead_code)]
     SubscriptionDataReceived(
         Result<crate::protocols::graphql::GraphQLResponse, crate::error::AppError>,
     ),
@@ -123,16 +123,21 @@ pub enum Message {
 #[derive(Debug, Clone)]
 pub struct SubscriptionEvent {
     pub id: String,
+    #[allow(dead_code)]
     pub data: serde_json::Value,
+    /// Pretty-printed, truncated preview of `data`, formatted once when the
+    /// event arrives instead of on every frame in `view()`.
+    pub preview: String,
     #[allow(dead_code)]
     pub timestamp: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SubscriptionStatus {
     Disconnected,
     Connecting,
     Connected,
+    Error(String),
 }
 
 impl std::fmt::Display for SubscriptionStatus {
@@ -141,6 +146,7 @@ impl std::fmt::Display for SubscriptionStatus {
             SubscriptionStatus::Disconnected => write!(f, "Disconnected"),
             SubscriptionStatus::Connecting => write!(f, "Connecting..."),
             SubscriptionStatus::Connected => write!(f, "Connected"),
+            SubscriptionStatus::Error(error) => write!(f, "Error: {error}"),
         }
     }
 }
@@ -161,6 +167,9 @@ pub struct GraphQLView {
     pub subscription_events: Vec<SubscriptionEvent>,
     pub subscription_id: Option<String>,
     pub last_response: Option<GraphQLResponse>,
+    /// Pretty-printed copy of `last_response.data`, formatted once when the
+    /// response arrives instead of on every frame in `view()`.
+    response_data_pretty: Option<String>,
     pub response_body_editor: text_editor::Content,
     pub highlight_content: Option<text_editor::Content>,
     pub status_code: Option<u16>,
@@ -196,6 +205,7 @@ impl Clone for GraphQLView {
             active_response_tab: self.active_response_tab,
             request_status: self.request_status.clone(),
             last_response: self.last_response.clone(),
+            response_data_pretty: self.response_data_pretty.clone(),
             response_body_editor: text_editor::Content::with_text(
                 &self.response_body_editor.text(),
             ),
@@ -220,7 +230,7 @@ impl Clone for GraphQLView {
             autocomplete_suggestions: self.autocomplete_suggestions.clone(),
             show_bearer_token: self.show_bearer_token,
             show_api_key_value: self.show_api_key_value,
-            subscription_status: self.subscription_status,
+            subscription_status: self.subscription_status.clone(),
             subscription_events: self.subscription_events.clone(),
             subscription_id: self.subscription_id.clone(),
         }
@@ -241,6 +251,7 @@ impl GraphQLView {
             active_response_tab: self.active_response_tab,
             request_status: self.request_status.clone(),
             last_response: None,
+            response_data_pretty: None,
             response_body_editor: text_editor::Content::new(),
             highlight_content: None,
             status_code: None,
@@ -260,7 +271,7 @@ impl GraphQLView {
             autocomplete_suggestions: Vec::new(),
             show_bearer_token: self.show_bearer_token,
             show_api_key_value: self.show_api_key_value,
-            subscription_status: self.subscription_status,
+            subscription_status: self.subscription_status.clone(),
             subscription_events: self.subscription_events.clone(),
             subscription_id: self.subscription_id.clone(),
         }
@@ -289,6 +300,7 @@ impl Default for GraphQLView {
             active_response_tab: ResponseTab::Body,
             request_status: RequestStatus::Idle,
             last_response: None,
+            response_data_pretty: None,
             response_body_editor: text_editor::Content::new(),
             highlight_content: None,
             status_code: None,
@@ -584,6 +596,7 @@ impl GraphQLView {
                     started_at: std::time::Instant::now(),
                 };
                 self.last_response = None;
+                self.response_data_pretty = None;
                 self.response_body_editor = text_editor::Content::new();
                 self.highlight_content = None;
                 self.status_code = None;
@@ -621,12 +634,17 @@ impl GraphQLView {
                     } else {
                         None
                     };
+                    self.response_data_pretty = response
+                        .data
+                        .as_ref()
+                        .and_then(|d| serde_json::to_string_pretty(d).ok());
                     self.last_response = Some(response);
                     self.request_status = RequestStatus::Success;
                 }
                 Err(e) => {
                     self.request_status = RequestStatus::Error(format!("Error: {e}"));
                     self.last_response = None;
+                    self.response_data_pretty = None;
                     self.response_body_editor = text_editor::Content::new();
                     self.highlight_content = None;
                     self.status_code = None;
@@ -828,7 +846,7 @@ impl GraphQLView {
                 self.subscription_status = SubscriptionStatus::Disconnected;
                 self.subscription_id = None;
             }
-            Message::SubscriptionConnected => {
+            Message::SubscriptionReady => {
                 self.subscription_status = SubscriptionStatus::Connected;
             }
             Message::SubscriptionDisconnected(reason) => {
@@ -841,6 +859,17 @@ impl GraphQLView {
             Message::SubscriptionDataReceived(result) => {
                 match result {
                     Ok(response) => {
+                        let data_value = serde_json::to_value(&response).unwrap_or_default();
+                        let preview = {
+                            let pretty = serde_json::to_string_pretty(&data_value)
+                                .unwrap_or_else(|_| data_value.to_string());
+                            let truncated: String = pretty.chars().take(100).collect();
+                            if pretty.chars().count() > 100 {
+                                format!("{truncated}...")
+                            } else {
+                                truncated
+                            }
+                        };
                         let event = SubscriptionEvent {
                             id: format!(
                                 "evt_{}",
@@ -849,7 +878,8 @@ impl GraphQLView {
                                     .unwrap_or_default()
                                     .as_millis()
                             ),
-                            data: serde_json::to_value(&response).unwrap_or_default(),
+                            data: data_value,
+                            preview,
                             timestamp: crate::utils::timestamp_seconds(),
                         };
                         self.subscription_events.push(event);
@@ -860,6 +890,10 @@ impl GraphQLView {
                         }
                         // Update response display with latest data
                         self.last_response = Some(response.clone());
+                        self.response_data_pretty = response
+                            .data
+                            .as_ref()
+                            .and_then(|d| serde_json::to_string_pretty(d).ok());
                         let formatted = crate::protocols::graphql::format_response(&response);
                         self.response_body_editor = text_editor::Content::with_text(&formatted);
                     }
@@ -870,7 +904,8 @@ impl GraphQLView {
             }
             Message::SubscriptionError(e) => {
                 log::error!("GraphQL subscription error: {e}");
-                self.subscription_status = SubscriptionStatus::Disconnected;
+                self.subscription_status = SubscriptionStatus::Error(e);
+                self.subscription_id = None;
             }
         }
     }
@@ -939,13 +974,15 @@ impl GraphQLView {
                 }
             },
             {
-                let (sub_label, sub_msg) = match self.subscription_status {
-                    SubscriptionStatus::Disconnected => (" Subscribe", Message::StartSubscription),
+                let (sub_label, sub_msg) = match &self.subscription_status {
+                    SubscriptionStatus::Disconnected | SubscriptionStatus::Error(_) => {
+                        (" Subscribe", Message::StartSubscription)
+                    }
                     SubscriptionStatus::Connecting => (" Connecting...", Message::IntrospectSchema),
                     SubscriptionStatus::Connected => (" Unsubscribe", Message::StopSubscription),
                 };
-                let sub_button = match self.subscription_status {
-                    SubscriptionStatus::Disconnected => {
+                let sub_button = match &self.subscription_status {
+                    SubscriptionStatus::Disconnected | SubscriptionStatus::Error(_) => {
                         button(row![lucide::radio().size(14), text(sub_label)].spacing(4))
                             .on_press(sub_msg)
                     }
@@ -1356,7 +1393,7 @@ impl GraphQLView {
             tabs,
             rule::horizontal(10),
             {
-                let sub_status_text = match self.subscription_status {
+                let sub_status_text = match &self.subscription_status {
                     SubscriptionStatus::Disconnected => text("Subscription: Disconnected")
                         .size(12)
                         .color(Color::from_rgb(0.5, 0.5, 0.5)),
@@ -1369,22 +1406,26 @@ impl GraphQLView {
                     ))
                     .size(12)
                     .color(Color::from_rgb(0.2, 0.7, 0.3)),
+                    SubscriptionStatus::Error(error) => {
+                        text(format!("Subscription error: {error}"))
+                            .size(12)
+                            .color(Color::from_rgb(0.8, 0.2, 0.2))
+                    }
                 };
                 let event_count = self.subscription_events.len();
-                let sub_events_display: Element<'_, Message, Theme, Renderer> = if event_count > 0
-                    && matches!(self.subscription_status, SubscriptionStatus::Connected)
-                {
+                let sub_events_display: Element<'_, Message, Theme, Renderer> = if event_count > 0 {
                     let mut events_list = column![].spacing(2);
                     // Show last 10 events
                     let start = event_count.saturating_sub(10);
                     for event in &self.subscription_events[start..] {
-                        let data_str = serde_json::to_string_pretty(&event.data)
-                            .unwrap_or_else(|_| event.data.to_string());
-                        let truncated: String = data_str.chars().take(100).collect();
                         events_list = events_list.push(
-                            text(format!("{}: {}", &event.id[..8], truncated))
-                                .size(10)
-                                .color(Color::from_rgb(0.6, 0.6, 0.6)),
+                            text(format!(
+                                "{}: {}",
+                                crate::utils::truncate_str(&event.id, 8),
+                                event.preview
+                            ))
+                            .size(10)
+                            .color(Color::from_rgb(0.6, 0.6, 0.6)),
                         );
                     }
                     scrollable(events_list).height(Length::Fixed(120.0)).into()
@@ -2031,12 +2072,11 @@ impl GraphQLView {
         if let Some(response) = &self.last_response {
             let mut items = column![].spacing(8);
 
-            if let Some(data) = &response.data {
-                let data_str = serde_json::to_string_pretty(data).unwrap_or_default();
+            if let Some(data_str) = &self.response_data_pretty {
                 items = items.push(
                     row![text("Data:").size(14).color(Color::from_rgb(0.5, 0.5, 0.5)),].spacing(8),
                 );
-                items = items.push(text(data_str).size(13).font(iced::Font::MONOSPACE));
+                items = items.push(text(data_str.clone()).size(13).font(iced::Font::MONOSPACE));
             }
 
             if !response.errors.is_empty() {

@@ -1,19 +1,52 @@
 use crate::ai::provider::AiProviderAdapter;
-use crate::ai::types::{AiChatRequest, AiChatResponse, AiProviderError, AiUsage};
+use crate::ai::providers::common::{
+    api_error_message, http_client, normalize_models, stream_error_message,
+};
+use crate::ai::providers::sse::LineBuffer;
+use crate::ai::types::{AiChatRequest, AiChatResponse, AiProviderError, AiStreamEvent, AiUsage};
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 
 pub struct OllamaProvider {
     pub base_url: String,
+    pub api_key: String,
     pub http_client: reqwest::Client,
 }
 
 impl OllamaProvider {
-    pub fn new(base_url: String) -> Self {
+    pub fn new(base_url: String, api_key: Option<String>) -> Self {
         Self {
-            base_url,
-            http_client: reqwest::Client::new(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            api_key: api_key.unwrap_or_default(),
+            http_client: http_client(),
+        }
+    }
+
+    fn request(&self, request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        if self.api_key.is_empty() {
+            request
+        } else {
+            request.bearer_auth(&self.api_key)
+        }
+    }
+
+    fn build_body(&self, request: &AiChatRequest, stream: bool) -> ChatRequest {
+        ChatRequest {
+            model: request.model.clone(),
+            messages: request
+                .messages
+                .iter()
+                .map(|message| ChatMessage {
+                    role: message.role.to_string(),
+                    content: message.content.clone(),
+                })
+                .collect(),
+            stream,
+            options: Some(ChatOptions {
+                temperature: request.temperature,
+                num_predict: request.max_tokens,
+            }),
         }
     }
 }
@@ -31,6 +64,7 @@ struct ChatRequest {
 struct ChatOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     temperature: Option<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     num_predict: Option<u32>,
 }
 
@@ -41,7 +75,6 @@ struct ChatMessage {
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
 struct ChatResponse {
     message: ChatMessageResponse,
     #[serde(default)]
@@ -51,13 +84,11 @@ struct ChatResponse {
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
 struct ChatMessageResponse {
     content: String,
 }
 
 #[derive(Deserialize)]
-#[allow(dead_code)]
 struct StreamResponse {
     message: Option<StreamDelta>,
     done: bool,
@@ -73,75 +104,56 @@ struct StreamDelta {
 }
 
 #[derive(Deserialize)]
-struct OllamaError {
-    error: String,
+struct TagsResponse {
+    #[serde(default)]
+    models: Vec<TagEntry>,
+}
+
+#[derive(Deserialize)]
+struct TagEntry {
+    name: String,
+}
+
+fn usage_from_counts(prompt: Option<u32>, completion: Option<u32>) -> AiUsage {
+    let prompt_tokens = prompt.unwrap_or(0);
+    let completion_tokens = completion.unwrap_or(0);
+    AiUsage {
+        prompt_tokens,
+        completion_tokens,
+        total_tokens: prompt_tokens.saturating_add(completion_tokens),
+    }
 }
 
 #[async_trait]
 impl AiProviderAdapter for OllamaProvider {
     async fn chat(&self, request: AiChatRequest) -> Result<AiChatResponse, AiProviderError> {
-        let messages: Vec<ChatMessage> = request
-            .messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: m.role.to_string(),
-                content: m.content.clone(),
-            })
-            .collect();
-
-        let body = ChatRequest {
-            model: request.model,
-            messages,
-            stream: false,
-            options: Some(ChatOptions {
-                temperature: request.temperature,
-                num_predict: request.max_tokens,
-            }),
-        };
+        let body = self.build_body(&request, false);
 
         let response = self
-            .http_client
-            .post(format!("{}/api/chat", self.base_url))
+            .request(self.http_client.post(format!("{}/api/chat", self.base_url)))
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
             .await
-            .map_err(|e| AiProviderError {
-                message: format!("Request failed: {e}"),
-                code: None,
-            })?;
+            .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
-        let text = response.text().await.map_err(|e| AiProviderError {
-            message: format!("Failed to read response: {e}"),
-            code: None,
-        })?;
+        let text = response
+            .text()
+            .await
+            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
 
         if !status.is_success() {
-            let api_err: Result<OllamaError, _> = serde_json::from_str(&text);
-            return Err(AiProviderError {
-                message: api_err
-                    .as_ref()
-                    .map(|e| e.error.clone())
-                    .unwrap_or_else(|_| text.clone()),
-                code: Some(status.as_u16().to_string()),
-            });
+            return Err(AiProviderError::with_code(
+                api_error_message(&text),
+                status.as_u16().to_string(),
+            ));
         }
 
-        let chat_response: ChatResponse =
-            serde_json::from_str(&text).map_err(|e| AiProviderError {
-                message: format!("Failed to parse response: {e}"),
-                code: None,
-            })?;
+        let chat_response: ChatResponse = serde_json::from_str(&text)
+            .map_err(|e| AiProviderError::new(format!("Failed to parse response: {e}")))?;
 
-        let usage = AiUsage {
-            prompt_tokens: chat_response.prompt_eval_count.unwrap_or(0),
-            completion_tokens: chat_response.eval_count.unwrap_or(0),
-            total_tokens: chat_response
-                .prompt_eval_count
-                .unwrap_or(0)
-                .saturating_add(chat_response.eval_count.unwrap_or(0)),
-        };
+        let usage = usage_from_counts(chat_response.prompt_eval_count, chat_response.eval_count);
 
         Ok(AiChatResponse {
             content: chat_response.message.content,
@@ -153,37 +165,16 @@ impl AiProviderAdapter for OllamaProvider {
     async fn chat_stream(
         &self,
         request: AiChatRequest,
-    ) -> Result<tokio::sync::mpsc::Receiver<String>, AiProviderError> {
-        let messages: Vec<ChatMessage> = request
-            .messages
-            .iter()
-            .map(|m| ChatMessage {
-                role: m.role.to_string(),
-                content: m.content.clone(),
-            })
-            .collect();
-
-        let body = ChatRequest {
-            model: request.model,
-            messages,
-            stream: true,
-            options: Some(ChatOptions {
-                temperature: request.temperature,
-                num_predict: request.max_tokens,
-            }),
-        };
+    ) -> Result<tokio::sync::mpsc::Receiver<AiStreamEvent>, AiProviderError> {
+        let body = self.build_body(&request, true);
 
         let response = self
-            .http_client
-            .post(format!("{}/api/chat", self.base_url))
+            .request(self.http_client.post(format!("{}/api/chat", self.base_url)))
             .header("Content-Type", "application/json")
             .json(&body)
             .send()
             .await
-            .map_err(|e| AiProviderError {
-                message: format!("Request failed: {e}"),
-                code: None,
-            })?;
+            .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
         if !status.is_success() {
@@ -191,51 +182,62 @@ impl AiProviderAdapter for OllamaProvider {
                 .text()
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
-            let api_err: Result<OllamaError, _> = serde_json::from_str(&text);
-            return Err(AiProviderError {
-                message: api_err
-                    .as_ref()
-                    .map(|e| e.error.clone())
-                    .unwrap_or_else(|_| text.clone()),
-                code: Some(status.as_u16().to_string()),
-            });
+            return Err(AiProviderError::with_code(
+                api_error_message(&text),
+                status.as_u16().to_string(),
+            ));
         }
 
-        let (tx, rx) = tokio::sync::mpsc::channel(100);
+        let (tx, rx) = tokio::sync::mpsc::channel(256);
         let stream = response.bytes_stream();
 
         tokio::spawn(async move {
-            let mut buffer = String::new();
+            let mut lines = LineBuffer::new();
             let mut stream = stream;
 
             while let Some(chunk_result) = stream.next().await {
                 let chunk = match chunk_result {
-                    Ok(c) => c,
+                    Ok(chunk) => chunk,
                     Err(e) => {
-                        log::warn!("Ollama stream chunk error: {e}");
-                        break;
+                        let _ = tx
+                            .send(AiStreamEvent::Error(format!("Stream error: {e}")))
+                            .await;
+                        return;
                     }
                 };
 
-                buffer.push_str(&String::from_utf8_lossy(&chunk));
+                lines.push(&chunk);
 
-                while let Some(newline_pos) = buffer.find('\n') {
-                    let line = buffer[..newline_pos].trim().to_string();
-                    buffer = buffer[newline_pos + 1..].to_string();
+                while let Some(line) = lines.next_line() {
+                    let line = line.trim();
 
                     if line.is_empty() {
                         continue;
                     }
+                    if let Some(error) = stream_error_message(line) {
+                        let _ = tx.send(AiStreamEvent::Error(error)).await;
+                        return;
+                    }
 
-                    if let Ok(chunk) = serde_json::from_str::<StreamResponse>(&line) {
-                        if chunk.done {
+                    let Ok(chunk) = serde_json::from_str::<StreamResponse>(line) else {
+                        log::debug!("Ollama stream: could not parse chunk: {line}");
+                        continue;
+                    };
+
+                    if let Some(delta) = chunk.message {
+                        if !delta.content.is_empty()
+                            && tx.send(AiStreamEvent::Delta(delta.content)).await.is_err()
+                        {
                             return;
                         }
-                        if let Some(delta) = chunk.message {
-                            if tx.send(delta.content).await.is_err() {
-                                return;
-                            }
+                    }
+
+                    if chunk.done {
+                        let usage = usage_from_counts(chunk.prompt_eval_count, chunk.eval_count);
+                        if usage.total_tokens > 0 {
+                            let _ = tx.send(AiStreamEvent::Usage(usage)).await;
                         }
+                        return;
                     }
                 }
             }
@@ -244,21 +246,31 @@ impl AiProviderAdapter for OllamaProvider {
         Ok(rx)
     }
 
-    fn name(&self) -> &str {
-        "Ollama"
-    }
+    async fn fetch_models(&self) -> Result<Vec<String>, AiProviderError> {
+        let response = self
+            .request(self.http_client.get(format!("{}/api/tags", self.base_url)))
+            .send()
+            .await
+            .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
-    fn available_models(&self) -> Vec<&str> {
-        vec![
-            "llama3.1",
-            "llama3.1:8b",
-            "llama3.1:70b",
-            "codellama",
-            "mistral",
-            "mixtral",
-            "phi3",
-            "gemma2",
-            "qwen2.5",
-        ]
+        let status = response.status();
+        let text = response
+            .text()
+            .await
+            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
+
+        if !status.is_success() {
+            return Err(AiProviderError::with_code(
+                api_error_message(&text),
+                status.as_u16().to_string(),
+            ));
+        }
+
+        let tags: TagsResponse = serde_json::from_str(&text)
+            .map_err(|e| AiProviderError::new(format!("Failed to parse model list: {e}")))?;
+
+        Ok(normalize_models(
+            tags.models.into_iter().map(|model| model.name).collect(),
+        ))
     }
 }

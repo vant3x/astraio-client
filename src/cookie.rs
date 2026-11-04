@@ -179,30 +179,63 @@ impl CookieJar {
 
         for part in &parts[1..] {
             let part = part.trim();
-            let lower = part.to_lowercase();
-            if lower == "httponly" {
-                http_only = true;
-            } else if lower == "secure" {
-                secure = true;
-            } else if let Some(val) = lower.strip_prefix("samesite=") {
-                same_site = match val {
-                    "strict" => SameSite::Strict,
-                    "none" => SameSite::None,
-                    _ => SameSite::Lax,
-                };
-            } else if let Some(val) = lower.strip_prefix("domain=") {
-                domain = val.trim().to_string();
-            } else if let Some(val) = lower.strip_prefix("path=") {
-                path = val.trim().to_string();
-            } else if let Some(val) = lower.strip_prefix("expires=") {
-                expires = Some(val.trim().to_string());
+            let (name, value) = match part.split_once('=') {
+                Some((name, value)) => (name.trim(), Some(value.trim())),
+                None => (part, None),
+            };
+            match name.to_ascii_lowercase().as_str() {
+                "httponly" => http_only = true,
+                "secure" => secure = true,
+                "samesite" => {
+                    same_site = match value.unwrap_or_default().to_ascii_lowercase().as_str() {
+                        "strict" => SameSite::Strict,
+                        "none" => SameSite::None,
+                        _ => SameSite::Lax,
+                    }
+                }
+                "domain" => domain = value.unwrap_or_default().to_string(),
+                "path" => path = value.unwrap_or("/").to_string(),
+                "expires" => expires = value.map(str::to_string),
+                _ => {}
             }
         }
 
+        let Some(host) = reqwest::Url::parse(request_url)
+            .ok()
+            .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
+        else {
+            return;
+        };
+
         if domain.is_empty() {
-            if let Ok(url) = reqwest::Url::parse(request_url) {
-                domain = url.host_str().unwrap_or("").to_string();
+            domain = host;
+        } else {
+            let normalized = domain
+                .trim_start_matches('.')
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+
+            // RFC 6265 5.3: a response may only set a cookie for a domain it
+            // belongs to. Without this check a malicious host could plant
+            // cookies for every other site in the jar.
+            if normalized.is_empty() || !Self::domain_matches(&host, &normalized) {
+                log::warn!("Rejecting cookie for domain '{domain}' from host '{host}'");
+                return;
             }
+
+            // Reject public-suffix style domains (`com`, `co.uk` would still
+            // need a PSL; single labels cover the common attack).
+            if !normalized.contains('.') && normalized != host {
+                log::warn!("Rejecting cookie for public suffix domain '{domain}'");
+                return;
+            }
+
+            if host.parse::<std::net::IpAddr>().is_ok() && normalized != host {
+                log::warn!("Rejecting cookie for IP host '{host}' with domain '{domain}'");
+                return;
+            }
+
+            domain = normalized;
         }
 
         let cookie = Cookie {
@@ -332,9 +365,20 @@ impl CookieJar {
     }
 
     fn domain_matches(host: &str, cookie_domain: &str) -> bool {
-        let cd = cookie_domain.strip_prefix('.').unwrap_or(cookie_domain);
-        let h = host.strip_prefix('.').unwrap_or(host);
-        h == cd || h.ends_with(&format!(".{cd}"))
+        let cd = cookie_domain
+            .strip_prefix('.')
+            .unwrap_or(cookie_domain)
+            .to_ascii_lowercase();
+        let h = host.strip_prefix('.').unwrap_or(host).to_ascii_lowercase();
+        if h == cd {
+            return true;
+        }
+        // IP hosts only match themselves; a suffix match would let a cookie
+        // for "0.0.1" leak to "127.0.0.1".
+        if h.parse::<std::net::IpAddr>().is_ok() {
+            return false;
+        }
+        h.ends_with(&format!(".{cd}"))
     }
 
     pub fn remove_cookie(&mut self, domain: &str, name: &str, path: &str) -> bool {
@@ -531,6 +575,53 @@ mod tests {
         assert_eq!(jar.total_count(), 1);
         let cookie = &jar.cookies_for_domain("myhost.com")[0];
         assert_eq!(cookie.domain, "myhost.com");
+    }
+
+    #[test]
+    fn set_cookie_rejects_cross_domain_attribute() {
+        let mut jar = CookieJar::new();
+        jar.insert_from_set_cookie("sid=1; Domain=evil.com", "https://example.com/");
+        assert_eq!(jar.total_count(), 0);
+    }
+
+    #[test]
+    fn set_cookie_accepts_parent_domain_attribute() {
+        let mut jar = CookieJar::new();
+        jar.insert_from_set_cookie("sid=1; Domain=.example.com", "https://api.example.com/");
+        assert_eq!(jar.total_count(), 1);
+        assert_eq!(jar.get_cookies_for_url("https://example.com/").len(), 1);
+    }
+
+    #[test]
+    fn set_cookie_rejects_public_suffix_domain() {
+        let mut jar = CookieJar::new();
+        jar.insert_from_set_cookie("sid=1; Domain=com", "https://example.com/");
+        assert_eq!(jar.total_count(), 0);
+    }
+
+    #[test]
+    fn set_cookie_rejects_subdomain_of_host() {
+        let mut jar = CookieJar::new();
+        jar.insert_from_set_cookie("sid=1; Domain=api.example.com", "https://example.com/");
+        assert_eq!(jar.total_count(), 0);
+    }
+
+    #[test]
+    fn set_cookie_preserves_path_case() {
+        let mut jar = CookieJar::new();
+        jar.insert_from_set_cookie("sid=1; Path=/API/v1", "https://example.com/API/v1");
+        let cookie = &jar.cookies_for_domain("example.com")[0];
+        assert_eq!(cookie.path, "/API/v1");
+    }
+
+    #[test]
+    fn set_cookie_ip_host_requires_exact_domain() {
+        let mut jar = CookieJar::new();
+        jar.insert_from_set_cookie("sid=1; Domain=0.0.1", "http://127.0.0.1/");
+        assert_eq!(jar.total_count(), 0);
+
+        jar.insert_from_set_cookie("sid=1; Domain=127.0.0.1", "http://127.0.0.1/");
+        assert_eq!(jar.total_count(), 1);
     }
 
     #[test]

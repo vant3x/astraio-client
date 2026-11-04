@@ -62,6 +62,29 @@ impl KeyValueEditor {
             button_text,
         }
     }
+    /// Replaces every row with `pairs`, keeping ids unique. Used when an AI
+    /// response is applied to the active request.
+    pub fn set_pairs(&mut self, pairs: impl IntoIterator<Item = (String, String)>) {
+        self.entries.clear();
+        self.next_id = 0;
+
+        for (key, value) in pairs {
+            let secret = crate::persistence::redact::is_sensitive_header_name(&key);
+            self.entries.push(KeyValueEntry {
+                id: self.next_id,
+                key,
+                value,
+                secret,
+            });
+            self.next_id += 1;
+        }
+
+        if self.entries.is_empty() {
+            self.entries.push(KeyValueEntry::new(self.next_id));
+            self.next_id += 1;
+        }
+    }
+
     pub fn update(&mut self, message: Message) {
         match message {
             Message::EntryKeyChanged(id, new_key) => {
@@ -95,7 +118,8 @@ impl KeyValueEditor {
             .iter()
             .fold(column![].spacing(8), |col, entry| {
                 let value_input = text_input("Value", &entry.value)
-                    .on_input(move |v| Message::EntryValueChanged(entry.id, v));
+                    .on_input(move |v| Message::EntryValueChanged(entry.id, v))
+                    .secure(entry.secret);
                 let lock_icon: Element<'_, Message, Theme, Renderer> = if entry.secret {
                     lucide::lock().size(13).into()
                 } else {
@@ -207,5 +231,30 @@ mod tests {
     fn custom_button_text() {
         let editor = KeyValueEditor::new("Add Header".to_string());
         assert_eq!(editor.button_text, "Add Header");
+    }
+
+    #[test]
+    fn set_pairs_replaces_entries_and_marks_sensitive_headers() {
+        let mut editor = KeyValueEditor::default();
+        editor.set_pairs([
+            ("Content-Type".to_string(), "application/json".to_string()),
+            ("Authorization".to_string(), "Bearer abc".to_string()),
+        ]);
+
+        assert_eq!(editor.entries.len(), 2);
+        assert_eq!(editor.entries[0].key, "Content-Type");
+        assert!(!editor.entries[0].secret);
+        assert_eq!(editor.entries[1].key, "Authorization");
+        assert!(editor.entries[1].secret);
+        assert_eq!(editor.entries[0].id, 0);
+        assert_eq!(editor.entries[1].id, 1);
+    }
+
+    #[test]
+    fn set_pairs_with_no_pairs_keeps_one_empty_row() {
+        let mut editor = KeyValueEditor::default();
+        editor.set_pairs(std::iter::empty());
+        assert_eq!(editor.entries.len(), 1);
+        assert!(editor.entries[0].key.is_empty());
     }
 }

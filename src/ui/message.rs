@@ -62,9 +62,7 @@ pub enum Message {
     PrevRequestTab,
     NextRequestTab,
     SendActiveRequest,
-    /// Saves the scripts of the tab that is currently active (the menu used to
-    /// hardcode tab 0).
-    SaveActiveScripts,
+    ToggleImportCurl,
     ToggleResponseSearch,
 
     // Environment messages
@@ -79,6 +77,7 @@ pub enum Message {
     // History messages
     HistoryMsg(history_view::Message),
     HistoryExportComplete(Option<String>),
+    HistorySaved(Result<crate::persistence::database::RequestHistoryEntry, String>),
     HistorySearchDebounced,
     ToggleHistory,
 
@@ -150,7 +149,15 @@ pub enum Message {
 
     // AI messages
     AiMsg(ai_chat_view::Message),
-    AiStreamReady(std::sync::Arc<tokio::sync::Mutex<Option<tokio::sync::mpsc::Receiver<String>>>>),
+    AiStreamReady(
+        u64,
+        std::sync::Arc<
+            tokio::sync::Mutex<
+                Option<tokio::sync::mpsc::Receiver<crate::ai::types::AiStreamEvent>>,
+            >,
+        >,
+    ),
+    AiStreamUpdate(u64, ai_chat_view::Message),
 
     // Cookie messages
     CookieManagerMsg(cookie_manager::Message),

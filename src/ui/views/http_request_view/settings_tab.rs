@@ -64,6 +64,7 @@ impl HttpRequestView {
             .padding(10);
         let proxy_password_input = text_input("Proxy Password", proxy_password)
             .on_input(Message::ProxyAuthPasswordChanged)
+            .secure(true)
             .padding(10);
 
         let verify_ssl = self.request_config.tls.verify_ssl;

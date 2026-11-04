@@ -1,11 +1,16 @@
-use axum::extract::State as AxumState;
+use axum::extract::{DefaultBodyLimit, Request, State as AxumState};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
-use axum::{response::IntoResponse, Router};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::Router;
 use serde::{Deserialize, Serialize};
 use std::str::FromStr;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio::sync::oneshot;
+
+/// Maximum accepted request body for mock endpoints (10 MB).
+const MAX_MOCK_BODY_BYTES: usize = 10 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct MockEndpoint {
@@ -80,6 +85,43 @@ struct MockServerState {
     server_id: i32,
     endpoints: Vec<MockEndpoint>,
     log_tx: tokio::sync::mpsc::UnboundedSender<MockServerLog>,
+}
+
+#[derive(Clone)]
+struct HostGuard {
+    bind_host: String,
+}
+
+fn is_loopback_host(hostname: &str) -> bool {
+    matches!(hostname, "127.0.0.1" | "localhost" | "[::1]" | "::1")
+}
+
+/// Rejects requests whose `Host` header does not match a loopback address when
+/// the server is bound to loopback. This blocks DNS-rebinding attacks where an
+/// attacker's domain resolves to 127.0.0.1 and a browser is tricked into
+/// calling the mock server. Non-loopback binds (explicit user choice) are left
+/// unrestricted so LAN testing keeps working.
+async fn validate_host(
+    AxumState(guard): AxumState<HostGuard>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_loopback_host(&guard.bind_host) {
+        return next.run(req).await;
+    }
+    let host_ok = req
+        .headers()
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| {
+            let hostname = host.split(':').next().unwrap_or(host);
+            is_loopback_host(hostname)
+        });
+    if host_ok {
+        next.run(req).await
+    } else {
+        (StatusCode::FORBIDDEN, "Invalid Host header").into_response()
+    }
 }
 
 async fn mock_handler(
@@ -206,13 +248,23 @@ pub async fn start_mock_server(
         log_tx,
     };
 
-    let app = Router::new().fallback(mock_handler).with_state(state);
-
     let host = if config.host.is_empty() {
         "127.0.0.1"
     } else {
         &config.host
     };
+
+    let app = Router::new()
+        .fallback(mock_handler)
+        .with_state(state)
+        .layer(DefaultBodyLimit::max(MAX_MOCK_BODY_BYTES))
+        .layer(middleware::from_fn_with_state(
+            HostGuard {
+                bind_host: host.to_string(),
+            },
+            validate_host,
+        ));
+
     let addr = format!("{}:{}", host, config.port);
 
     let listener = TcpListener::bind(&addr)

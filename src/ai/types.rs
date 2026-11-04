@@ -67,64 +67,100 @@ impl AiProvider {
 
     pub fn default_model(&self) -> &str {
         match self {
-            AiProvider::OpenAi => "gpt-4o",
-            AiProvider::Anthropic => "claude-sonnet-4-20250514",
-            AiProvider::Gemini => "gemini-2.0-flash",
-            AiProvider::OpenRouter => "openai/gpt-4o",
-            AiProvider::Ollama => "llama3.1",
+            AiProvider::OpenAi => "gpt-6.1-sol",
+            AiProvider::Anthropic => "claude-sonnet-5-5",
+            AiProvider::Gemini => "gemini-3.8-flash",
+            AiProvider::OpenRouter => "openai/gpt-6.1-sol",
+            AiProvider::Ollama => "qwen3.5:9b",
             AiProvider::Custom => "",
         }
     }
 
+    /// Curated fallback list. The settings screen can also fetch the live list
+    /// from each provider, so this only needs to cover the common case and
+    /// keep working offline.
     pub fn known_models(&self) -> &'static [&'static str] {
         match self {
             AiProvider::OpenAi => &[
+                "gpt-6.1-sol",
+                "gpt-6-astra",
+                "gpt-6-sol",
+                "gpt-6-luna",
+                "gpt-5.6-sol",
+                "gpt-5.6-terra",
+                "gpt-5.6-luna",
+                "gpt-5.4",
+                "gpt-5.2",
+                "gpt-4.1",
+                "gpt-4.1-mini",
                 "gpt-4o",
                 "gpt-4o-mini",
-                "gpt-4-turbo",
-                "gpt-4",
-                "gpt-3.5-turbo",
-                "o1",
-                "o1-mini",
-                "o1-pro",
             ],
             AiProvider::Anthropic => &[
-                "claude-sonnet-4-20250514",
-                "claude-3-5-sonnet-20241022",
-                "claude-3-5-haiku-20241022",
-                "claude-3-opus-20240229",
-                "claude-3-haiku-20240307",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "claude-fable-5-1",
+                "claude-opus-5",
+                "claude-sonnet-5",
+                "claude-opus-4-8",
+                "claude-opus-4-7",
+                "claude-sonnet-4-5",
             ],
             AiProvider::Gemini => &[
-                "gemini-2.0-flash",
-                "gemini-2.0-flash-lite",
-                "gemini-1.5-pro",
-                "gemini-1.5-flash",
-                "gemini-1.5-flash-8b",
+                "gemini-4-argon",
+                "gemini-3.8-flash",
+                "gemini-3.6-flash",
+                "gemini-3.5-flash-lite",
+                "gemini-3.1-pro-preview",
+                "gemini-3-flash-preview",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash",
+                "gemini-2.5-flash-lite",
             ],
             AiProvider::OpenRouter => &[
-                "openai/gpt-4o",
-                "openai/gpt-4o-mini",
-                "anthropic/claude-sonnet-4-20250514",
-                "anthropic/claude-3.5-sonnet",
-                "google/gemini-2.0-flash-001",
-                "meta-llama/llama-3.1-405b-instruct",
-                "mistralai/mixtral-8x7b-instruct",
-                "deepseek/deepseek-chat",
+                "openai/gpt-6.1-sol",
+                "openai/gpt-6-astra",
+                "openai/gpt-6-sol",
+                "openai/gpt-6-luna",
+                "anthropic/claude-opus-5-5",
+                "anthropic/claude-sonnet-5-5",
+                "anthropic/claude-haiku-5-5",
+                "google/gemini-4-argon",
+                "google/gemini-3.8-flash",
+                "xai/grok-4-7",
+                "deepseek/deepseek-v4.1-flash",
+                "moonshot/kimi-k3",
+                "meta/muse-spark-1.3",
             ],
             AiProvider::Ollama => &[
+                "qwen3.5:9b",
+                "qwen3.5:4b",
+                "qwen3.8:27b",
+                "gemma4:12b",
+                "gemma4:26b",
+                "qwen3-coder:30b",
+                "gpt-oss:20b",
+                "llama4:16x17b",
+                "deepseek-r1:32b",
+                "llama3.3:70b",
                 "llama3.1",
-                "llama3.1:8b",
-                "llama3.1:70b",
-                "codellama",
-                "mistral",
-                "mixtral",
-                "phi3",
-                "gemma2",
-                "qwen2.5",
             ],
             AiProvider::Custom => &[],
         }
+    }
+
+    /// Whether a missing API key should be treated as a configuration error.
+    /// Custom OpenAI-compatible servers (LM Studio, vLLM, local gateways) often
+    /// run without authentication, so they are not included.
+    pub fn requires_api_key(&self) -> bool {
+        matches!(
+            self,
+            AiProvider::OpenAi
+                | AiProvider::Anthropic
+                | AiProvider::Gemini
+                | AiProvider::OpenRouter
+        )
     }
 }
 
@@ -148,7 +184,7 @@ impl Default for AiProviderConfig {
             name: "OpenAI".to_string(),
             base_url: AiProvider::OpenAi.default_base_url().to_string(),
             model: AiProvider::OpenAi.default_model().to_string(),
-            max_tokens: 4096,
+            max_tokens: 8192,
             temperature: 0.7,
             is_default: true,
         }
@@ -195,7 +231,7 @@ pub struct AiChatResponse {
     pub usage: AiUsage,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[allow(dead_code)]
 pub struct AiUsage {
     pub prompt_tokens: u32,
@@ -203,10 +239,37 @@ pub struct AiUsage {
     pub total_tokens: u32,
 }
 
+/// Events emitted by a streaming completion.
+///
+/// A channel close still means "done"; `Error` exists so a provider that fails
+/// halfway through a stream is not silently rendered as a truncated answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AiStreamEvent {
+    Delta(String),
+    Usage(AiUsage),
+    Error(String),
+}
+
 #[derive(Debug, Clone)]
 pub struct AiProviderError {
     pub message: String,
     pub code: Option<String>,
+}
+
+impl AiProviderError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: None,
+        }
+    }
+
+    pub fn with_code(message: impl Into<String>, code: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            code: Some(code.into()),
+        }
+    }
 }
 
 impl std::fmt::Display for AiProviderError {

@@ -52,6 +52,21 @@ pub struct RequestHistoryEntry {
     pub response_data: Option<String>,
 }
 
+/// Lightweight row used by the history list. Payloads can be several
+/// megabytes each, so only the flags needed by the UI are loaded up front;
+/// the full row is fetched when the user opens an entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RequestHistorySummary {
+    pub id: i32,
+    pub method: String,
+    pub url: String,
+    pub status: Option<u16>,
+    pub duration_ms: Option<u64>,
+    pub timestamp: String,
+    pub has_body: bool,
+    pub has_auth: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Collection {
     pub id: i32,
@@ -60,6 +75,9 @@ pub struct Collection {
     pub sort_order: i32,
     #[serde(default)]
     pub variables: Vec<(String, String)>,
+    /// Names of variables whose values live in the OS keyring, not in SQLite.
+    #[serde(default)]
+    pub secret_keys: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -410,6 +428,12 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
         "sort_order",
         "INTEGER NOT NULL DEFAULT 0",
     )?;
+    add_column_if_missing(
+        conn,
+        "collections",
+        "secret_keys",
+        "TEXT NOT NULL DEFAULT '[]'",
+    )?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS collection_folders (
             id INTEGER PRIMARY KEY,
@@ -641,11 +665,18 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
     Ok(())
 }
 
-pub fn init() -> std::result::Result<Connection, AppError> {
-    let db_path = get_db_path()?;
-    let conn = Connection::open(&db_path)?;
+pub(crate) fn open_at(db_path: &std::path::Path) -> std::result::Result<Connection, AppError> {
+    let conn = Connection::open(db_path)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(|e| AppError::Database(format!("Failed to set busy timeout: {e}")))?;
     conn.execute_batch("PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;")
         .map_err(|e| AppError::Database(format!("Failed to set pragmas: {e}")))?;
+    Ok(conn)
+}
+
+pub fn init() -> std::result::Result<Connection, AppError> {
+    let db_path = get_db_path()?;
+    let conn = open_at(&db_path)?;
     init_schema(&conn)?;
     // The DB holds credentials (cookies, auth, environment secrets): make sure
     // only the owner can read it, and that SQLite's sidecar files match.
@@ -689,7 +720,8 @@ mod tests {
                 name TEXT NOT NULL,
                 description TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0,
-                variables TEXT NOT NULL DEFAULT '[]'
+                variables TEXT NOT NULL DEFAULT '[]',
+                secret_keys TEXT NOT NULL DEFAULT '[]'
             )",
             [],
         )
@@ -879,6 +911,49 @@ mod tests {
         assert_eq!(history.len(), 2);
         assert_eq!(history[0].method, "POST");
         assert_eq!(history[1].method, "GET");
+    }
+
+    #[test]
+    fn history_summaries_include_flags_without_payloads() {
+        let conn = setup_test_db();
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS request_history (
+                id INTEGER PRIMARY KEY,
+                method TEXT NOT NULL,
+                url TEXT NOT NULL,
+                status INTEGER,
+                duration_ms INTEGER,
+                timestamp TEXT NOT NULL,
+                request_data TEXT,
+                response_data TEXT
+            )",
+            [],
+        )
+        .unwrap();
+
+        let request_data = r#"{"method":"POST","body":"secret payload","auth_type":"Bearer"}"#;
+        save_request_history(
+            &conn,
+            "POST",
+            "https://api.test.com",
+            Some(201),
+            Some(300),
+            Some(request_data),
+            Some("large response"),
+        )
+        .unwrap();
+
+        let summaries = get_request_history_summaries(&conn, 10).unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].method, "POST");
+        assert!(summaries[0].has_body);
+        assert!(summaries[0].has_auth);
+
+        let full = get_request_history_entry_by_id(&conn, summaries[0].id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(full.request_data.as_deref(), Some(request_data));
+        assert_eq!(full.response_data.as_deref(), Some("large response"));
     }
 
     #[test]
@@ -1096,6 +1171,43 @@ mod tests {
         assert_eq!(reqs[0].headers.len(), 1);
         assert_eq!(reqs[1].body, Some(r#"{"title":"test"}"#.to_string()));
         assert_eq!(reqs[1].auth_type, CollectionAuthType::Bearer);
+    }
+
+    #[test]
+    fn save_collection_request_filters_sensitive_headers() {
+        let conn = setup_test_db();
+        let col = create_collection(&conn, "Imported", None).unwrap();
+
+        let saved = save_collection_request(
+            &conn,
+            &SaveRequestParams::imported(
+                col.id,
+                None,
+                "Login",
+                "POST",
+                "https://api.example.com/login",
+                &[
+                    ("Authorization".to_string(), "Bearer secret".to_string()),
+                    ("Cookie".to_string(), "session=abc".to_string()),
+                    ("X-Api-Key".to_string(), "key123".to_string()),
+                    ("Content-Type".to_string(), "application/json".to_string()),
+                ],
+                Some(r#"{"user":"admin"}"#),
+                &[],
+                None,
+            ),
+        )
+        .unwrap();
+
+        assert_eq!(saved.headers.len(), 1);
+        assert_eq!(saved.headers[0].0, "Content-Type");
+
+        let stored = get_collection_requests(&conn, col.id, None).unwrap();
+        let stored_json = serde_json::to_string(&stored[0].headers).unwrap();
+        assert!(!stored_json.contains("Bearer secret"), "{stored_json}");
+        assert!(!stored_json.contains("session=abc"), "{stored_json}");
+        assert!(!stored_json.contains("key123"), "{stored_json}");
+        assert!(stored_json.contains("application/json"));
     }
 
     #[test]

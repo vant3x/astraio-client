@@ -17,7 +17,11 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
             if name.trim().is_empty() {
                 return Task::none();
             }
-            let port = find_free_port();
+            let Some(port) = find_free_port() else {
+                app.toast_manager
+                    .error("Could not find a free port. Try again.");
+                return Task::none();
+            };
             match crate::services::mock_server_service::create_and_refresh(
                 &app.db_conn,
                 name.trim(),
@@ -286,13 +290,10 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
     Task::none()
 }
 
-fn find_free_port() -> u16 {
+fn find_free_port() -> Option<u16> {
     use std::net::TcpListener;
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Failed to find free port");
-    listener
-        .local_addr()
-        .expect("listener must have local address")
-        .port()
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    listener.local_addr().ok().map(|addr| addr.port())
 }
 
 fn handle_ai_mock_generate(app: &mut AstraioApp, description: &str) -> Task<Message> {
@@ -309,17 +310,17 @@ fn handle_ai_mock_generate(app: &mut AstraioApp, description: &str) -> Task<Mess
         }
     };
 
-    if app
-        .secret_store
-        .get_secret(
-            "ai",
-            &format!("{}_{}", config.provider, config.name),
-            "api_key",
-        )
-        .ok()
-        .flatten()
-        .is_none()
-        && config.provider != crate::ai::types::AiProvider::Ollama
+    if config.provider.requires_api_key()
+        && app
+            .secret_store
+            .get_secret(
+                "ai",
+                &format!("{}_{}", config.provider, config.name),
+                "api_key",
+            )
+            .ok()
+            .flatten()
+            .is_none_or(|key| key.trim().is_empty())
     {
         app.toast_manager
             .error("No API key configured for this AI provider.");
@@ -339,20 +340,23 @@ fn handle_ai_mock_generate(app: &mut AstraioApp, description: &str) -> Task<Mess
 
     Task::perform(
         async move {
-            let service = ai_service.lock().await;
+            let adapter = {
+                let service = ai_service.lock().await;
+                service.adapter_for(&config)
+            }
+            .ok_or_else(|| crate::ai::types::AiProviderError::new("Provider is not registered"))?;
+
             let request = crate::ai::types::AiChatRequest {
                 model: config.model.clone(),
                 messages: vec![crate::ai::types::AiChatMessage {
                     role: crate::ai::types::AiRole::User,
                     content: prompt,
                 }],
-                max_tokens: Some(2048),
-                temperature: Some(0.7),
+                max_tokens: Some(config.max_tokens),
+                temperature: Some(config.temperature),
                 stream: false,
             };
-            let result = service.chat(&config, request).await;
-            drop(service);
-            result
+            adapter.chat(request).await
         },
         |result| match result {
             Ok(response) => {

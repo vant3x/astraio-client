@@ -241,7 +241,19 @@ pub mod graphql_ws {
 
     #[derive(Debug, Clone, Deserialize)]
     pub struct NextPayload {
-        pub data: serde_json::Value,
+        #[serde(default)]
+        pub data: Option<serde_json::Value>,
+        #[serde(default)]
+        pub errors: Vec<super::GraphQLError>,
+    }
+
+    impl NextPayload {
+        pub fn into_response(self) -> super::GraphQLResponse {
+            super::GraphQLResponse {
+                data: self.data,
+                errors: self.errors,
+            }
+        }
     }
 
     #[derive(Debug, Clone, Deserialize)]
@@ -260,6 +272,214 @@ pub mod graphql_ws {
         pub name: Option<String>,
         pub version: Option<String>,
     }
+}
+
+#[derive(Debug, Clone)]
+pub enum SubscriptionUpdate {
+    Connected,
+    Data(GraphQLResponse),
+    Error(String),
+    Completed,
+}
+
+/// Drives a `graphql-transport-ws` subscription until the server completes it,
+/// the connection drops or the UI asks to stop. Exactly one terminal update
+/// (`Completed` or `Error`) is sent.
+pub async fn run_subscription(
+    request: crate::protocols::websocket::WsRequest,
+    graphql_request: GraphQLRequest,
+    subscription_id: String,
+    updates: tokio::sync::mpsc::UnboundedSender<SubscriptionUpdate>,
+    stop: tokio::sync::mpsc::UnboundedReceiver<()>,
+) {
+    let result =
+        run_subscription_inner(request, graphql_request, &subscription_id, &updates, stop).await;
+
+    let update = match result {
+        Ok(()) => SubscriptionUpdate::Completed,
+        Err(e) => SubscriptionUpdate::Error(e.to_string()),
+    };
+    let _ = updates.send(update);
+}
+
+async fn run_subscription_inner(
+    request: crate::protocols::websocket::WsRequest,
+    graphql_request: GraphQLRequest,
+    subscription_id: &str,
+    updates: &tokio::sync::mpsc::UnboundedSender<SubscriptionUpdate>,
+    mut stop: tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> Result<(), AppError> {
+    use crate::protocols::websocket::WsEvent;
+    use graphql_ws::{ClientMessage, ServerMessage};
+
+    let conn = tokio::select! {
+        result = crate::protocols::websocket::connect_ws(&request) => result?,
+        _ = stop.recv() => return Ok(()),
+    };
+
+    let crate::protocols::websocket::WsConnection {
+        receiver,
+        sender,
+        shutdown_tx,
+        ..
+    } = conn;
+    let mut receiver = receiver;
+
+    let result = async {
+        send_client_message(&sender, &ClientMessage::ConnectionInit { payload: None })?;
+
+        let ack_deadline = tokio::time::sleep(std::time::Duration::from_secs(10));
+        tokio::pin!(ack_deadline);
+
+        loop {
+            tokio::select! {
+                _ = stop.recv() => {
+                    let _ = sender.send_close("Subscription stopped");
+                    return Ok(());
+                }
+                _ = &mut ack_deadline => {
+                    return Err(AppError::WebSocket("Connection init timeout".to_string()));
+                }
+                event = receiver.recv() => {
+                    match event {
+                        Some(WsEvent::Message(msg)) => {
+                            match serde_json::from_str::<ServerMessage>(&msg.data) {
+                                Ok(ServerMessage::ConnectionAck { .. }) => break,
+                                Ok(ServerMessage::Ping { payload }) => {
+                                    send_client_message(&sender, &ClientMessage::Pong { payload })?;
+                                }
+                                Ok(ServerMessage::ConnectionError { payload }) => {
+                                    return Err(AppError::WebSocket(format!(
+                                        "Connection error: {}",
+                                        payload.message
+                                    )));
+                                }
+                                Ok(ServerMessage::Error { payload, .. }) => {
+                                    return Err(AppError::WebSocket(format!(
+                                        "Connection error: {}",
+                                        error_messages(&payload)
+                                    )));
+                                }
+                                Ok(_) => {}
+                                Err(e) => {
+                                    log::debug!("Ignoring non-GraphQL WebSocket message: {e}");
+                                }
+                            }
+                        }
+                        Some(WsEvent::Disconnected(reason)) => {
+                            return Err(AppError::WebSocket(reason));
+                        }
+                        None => {
+                            return Err(AppError::WebSocket(
+                                "Connection closed before ack".to_string(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        send_client_message(
+            &sender,
+            &ClientMessage::Subscribe {
+                id: subscription_id.to_string(),
+                payload: graphql_ws::SubscribePayload {
+                    query: graphql_request.query,
+                    variables: graphql_request.variables,
+                    operation_name: graphql_request.operation_name,
+                },
+            },
+        )?;
+
+        if updates.send(SubscriptionUpdate::Connected).is_err() {
+            let _ = sender.send_close("UI closed");
+            return Ok(());
+        }
+
+        loop {
+            tokio::select! {
+                _ = stop.recv() => {
+                    let _ = send_client_message(
+                        &sender,
+                        &ClientMessage::Complete { id: subscription_id.to_string() },
+                    );
+                    let _ = sender.send_close("Subscription stopped");
+                    return Ok(());
+                }
+                event = receiver.recv() => {
+                    match event {
+                        Some(WsEvent::Message(msg)) => {
+                            let server_msg = match serde_json::from_str::<ServerMessage>(&msg.data) {
+                                Ok(server_msg) => server_msg,
+                                Err(e) => {
+                                    log::debug!("Ignoring non-GraphQL WebSocket message: {e}");
+                                    continue;
+                                }
+                            };
+                            match server_msg {
+                                ServerMessage::Next { id, payload } if id == subscription_id => {
+                                    if updates.send(SubscriptionUpdate::Data(payload.into_response())).is_err() {
+                                        return Ok(());
+                                    }
+                                }
+                                ServerMessage::Error { id, payload } if id == subscription_id => {
+                                    return Err(AppError::WebSocket(format!(
+                                        "Subscription error: {}",
+                                        error_messages(&payload)
+                                    )));
+                                }
+                                ServerMessage::Complete { id } if id == subscription_id => {
+                                    return Ok(());
+                                }
+                                ServerMessage::Ping { payload } => {
+                                    send_client_message(&sender, &ClientMessage::Pong { payload })?;
+                                }
+                                ServerMessage::ConnectionError { payload } => {
+                                    return Err(AppError::WebSocket(format!(
+                                        "Connection error: {}",
+                                        payload.message
+                                    )));
+                                }
+                                _ => {}
+                            }
+                        }
+                        Some(WsEvent::Disconnected(reason)) => {
+                            return Err(AppError::WebSocket(reason));
+                        }
+                        None => {
+                            return Err(AppError::WebSocket("Connection closed".to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .await;
+
+    if let Some(tx) = shutdown_tx {
+        let _ = tx.send(());
+    }
+    result
+}
+
+fn send_client_message(
+    sender: &crate::protocols::websocket::WsSender,
+    message: &graphql_ws::ClientMessage,
+) -> Result<(), AppError> {
+    let text = serde_json::to_string(message)
+        .map_err(|e| AppError::WebSocket(format!("Failed to serialize GraphQL message: {e}")))?;
+    sender.send(&text)
+}
+
+fn error_messages(payload: &[graphql_ws::ErrorPayload]) -> String {
+    if payload.is_empty() {
+        return "Unknown error".to_string();
+    }
+    payload
+        .iter()
+        .map(|error| error.message.clone())
+        .collect::<Vec<_>>()
+        .join("; ")
 }
 
 #[cfg(test)]
@@ -433,5 +653,263 @@ mod tests {
             "users"
         );
         assert_eq!(GraphQLPathSegment::Number(0).to_string(), "0");
+    }
+
+    #[test]
+    fn graphql_ws_next_payload_converts_data_and_errors() {
+        let payload: graphql_ws::NextPayload = serde_json::from_value(serde_json::json!({
+            "data": null,
+            "errors": [{"message": "Resolver failed"}]
+        }))
+        .unwrap();
+        let response = payload.into_response();
+        assert!(response.data.is_none());
+        assert_eq!(response.errors.len(), 1);
+        assert_eq!(response.errors[0].message, "Resolver failed");
+
+        let payload: graphql_ws::NextPayload =
+            serde_json::from_value(serde_json::json!({"data": {"count": 3}})).unwrap();
+        let response = payload.into_response();
+        assert_eq!(response.data.unwrap()["count"], 3);
+        assert!(response.errors.is_empty());
+    }
+
+    #[test]
+    fn graphql_ws_error_messages_are_joined() {
+        let payload = vec![
+            graphql_ws::ErrorPayload {
+                message: "first".to_string(),
+                locations: vec![],
+                path: vec![],
+                extensions: None,
+            },
+            graphql_ws::ErrorPayload {
+                message: "second".to_string(),
+                locations: vec![],
+                path: vec![],
+                extensions: None,
+            },
+        ];
+        assert_eq!(error_messages(&payload), "first; second");
+        assert_eq!(error_messages(&[]), "Unknown error");
+    }
+
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn graphql_subscription_streams_next_and_completes() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    if let Some(protocol) = request.headers().get("sec-websocket-protocol") {
+                        response
+                            .headers_mut()
+                            .insert("sec-websocket-protocol", protocol.clone());
+                    }
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+
+            let init = ws.next().await.unwrap().unwrap();
+            assert!(init.to_text().unwrap().contains("ConnectionInit"));
+
+            ws.send(Message::Text(
+                serde_json::json!({"type": "ConnectionAck"}).to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let subscribe_msg = ws.next().await.unwrap().unwrap();
+            let subscribe_text = subscribe_msg.to_text().unwrap();
+            assert!(subscribe_text.contains("Subscribe"));
+            assert!(subscribe_text.contains("sub_test"));
+
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "Next",
+                    "id": "sub_test",
+                    "payload": {"data": {"count": 1}}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                serde_json::json!({
+                    "type": "Ping",
+                    "payload": {"sequence": 7}
+                })
+                .to_string(),
+            ))
+            .await
+            .unwrap();
+
+            let pong = ws.next().await.unwrap().unwrap();
+            let pong_text = pong.to_text().unwrap();
+            assert!(pong_text.contains("Pong"));
+            assert!(pong_text.contains("\"sequence\":7"));
+
+            ws.send(Message::Text(
+                serde_json::json!({"type": "Complete", "id": "sub_test"}).to_string(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(run_subscription(
+            crate::protocols::websocket::WsRequest {
+                url: format!("ws://{addr}"),
+                headers: Vec::new(),
+                subprotocol: Some("graphql-transport-ws".to_string()),
+                config: crate::protocols::websocket::WsConfig {
+                    connect_timeout_ms: 5_000,
+                    ping_interval_ms: 0,
+                    tls: crate::protocols::websocket::WsTlsConfig::default(),
+                },
+            },
+            GraphQLRequest::new("subscription { count }"),
+            "sub_test".to_string(),
+            updates_tx,
+            stop_rx,
+        ));
+
+        let mut received = Vec::new();
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), updates_rx.recv()).await {
+                Ok(Some(update)) => received.push(update),
+                Ok(None) => break,
+                Err(_) => panic!("timed out waiting for subscription updates"),
+            }
+        }
+
+        assert!(
+            matches!(received.first(), Some(SubscriptionUpdate::Connected)),
+            "{received:?}"
+        );
+        match &received[1] {
+            SubscriptionUpdate::Data(response) => {
+                assert_eq!(response.data.as_ref().unwrap()["count"], 1);
+                assert!(response.errors.is_empty());
+            }
+            other => panic!("expected data update, got {other:?}"),
+        }
+        assert!(matches!(
+            received.last(),
+            Some(SubscriptionUpdate::Completed)
+        ));
+        assert!(!received
+            .iter()
+            .any(|update| matches!(update, SubscriptionUpdate::Error(_))));
+
+        drop(stop_tx);
+        handle.await.unwrap();
+        server.await.unwrap();
+    }
+
+    #[allow(clippy::result_large_err)]
+    #[tokio::test]
+    async fn graphql_subscription_stop_sends_complete() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_hdr_async(
+                stream,
+                |request: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                 mut response: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                    if let Some(protocol) = request.headers().get("sec-websocket-protocol") {
+                        response
+                            .headers_mut()
+                            .insert("sec-websocket-protocol", protocol.clone());
+                    }
+                    Ok(response)
+                },
+            )
+            .await
+            .unwrap();
+
+            let init = ws.next().await.unwrap().unwrap();
+            assert!(init.to_text().unwrap().contains("ConnectionInit"));
+            ws.send(Message::Text(
+                serde_json::json!({"type": "ConnectionAck"}).to_string(),
+            ))
+            .await
+            .unwrap();
+            let subscribe = ws.next().await.unwrap().unwrap();
+            assert!(subscribe.to_text().unwrap().contains("Subscribe"));
+
+            let complete = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+                .await
+                .expect("client did not send Complete")
+                .unwrap()
+                .unwrap();
+            let text = complete.to_text().unwrap();
+            assert!(text.contains("Complete"));
+            assert!(text.contains("sub_test"));
+        });
+
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (stop_tx, stop_rx) = tokio::sync::mpsc::unbounded_channel();
+        let handle = tokio::spawn(run_subscription(
+            crate::protocols::websocket::WsRequest {
+                url: format!("ws://{addr}"),
+                headers: Vec::new(),
+                subprotocol: Some("graphql-transport-ws".to_string()),
+                config: crate::protocols::websocket::WsConfig {
+                    connect_timeout_ms: 5_000,
+                    ping_interval_ms: 0,
+                    tls: crate::protocols::websocket::WsTlsConfig::default(),
+                },
+            },
+            GraphQLRequest::new("subscription { count }"),
+            "sub_test".to_string(),
+            updates_tx,
+            stop_rx,
+        ));
+
+        let connected = tokio::time::timeout(std::time::Duration::from_secs(5), updates_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(connected, SubscriptionUpdate::Connected));
+
+        stop_tx.send(()).unwrap();
+
+        let mut terminal = None;
+        while let Some(update) = updates_rx.recv().await {
+            if !matches!(
+                update,
+                SubscriptionUpdate::Connected | SubscriptionUpdate::Data(_)
+            ) {
+                terminal = Some(update);
+                break;
+            }
+        }
+        assert!(
+            matches!(terminal, Some(SubscriptionUpdate::Completed)),
+            "{terminal:?}"
+        );
+
+        handle.await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .expect("server did not observe Complete")
+            .unwrap();
     }
 }

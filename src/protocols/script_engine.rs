@@ -125,6 +125,11 @@ impl ScriptEngineV2 {
 
         let rt = Runtime::new()
             .map_err(|e| AppError::Http(format!("Failed to create QuickJS runtime: {e}")))?;
+        // Sandbox the runtime: without these limits a script like
+        // `new Array(1e9)` can exhaust host memory before the interrupt
+        // handler ever fires.
+        rt.set_memory_limit(64 * 1024 * 1024);
+        rt.set_max_stack_size(1024 * 1024);
 
         let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
         let deadline_clone = deadline;
@@ -208,6 +213,9 @@ impl ScriptEngineV2 {
 
         let rt = Runtime::new()
             .map_err(|e| AppError::Http(format!("Failed to create QuickJS runtime: {e}")))?;
+        // Same sandbox limits as the pre-request executor.
+        rt.set_memory_limit(64 * 1024 * 1024);
+        rt.set_max_stack_size(1024 * 1024);
 
         let deadline = Instant::now() + std::time::Duration::from_millis(timeout_ms);
         let deadline_clone = deadline;

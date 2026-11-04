@@ -1,7 +1,7 @@
 use crate::error::AppError;
 use crate::http_client::request::HttpRequest;
 use crate::http_client::response::HttpResponse;
-use crate::persistence::database::{self, RequestHistoryEntry};
+use crate::persistence::database::{self, RequestHistoryEntry, RequestHistorySummary};
 use crate::persistence::redact;
 use rusqlite::Connection;
 
@@ -13,15 +13,16 @@ pub fn save(
 ) -> Result<(), AppError> {
     let request_data = redact::redact_json(&serde_json::to_string(request)?);
     let response_data = redact::redact_json(&serde_json::to_string(response)?);
-    Ok(database::save_request_history(
+    database::save_request_history(
         conn,
         &response.method.to_string(),
-        &response.url,
+        &redact::redact_url(&response.url),
         Some(response.status),
         Some(response.duration.as_millis() as u64),
         Some(&request_data),
         Some(&response_data),
-    )?)
+    )?;
+    Ok(())
 }
 
 /// Writes one history row, redacting credentials from both payloads first.
@@ -37,13 +38,15 @@ pub fn save_raw(
     duration_ms: Option<u64>,
     request_data: Option<&str>,
     response_data: Option<&str>,
-) -> Result<(), AppError> {
+) -> Result<i32, AppError> {
     let request_data = request_data.map(redact::redact_json);
     let response_data = response_data.map(redact::redact_json);
     Ok(database::save_request_history(
         conn,
         method,
-        url,
+        // Tokens in the query string (`?api_key=...`) would otherwise land
+        // verbatim in the url column and the FTS index.
+        &redact::redact_url(url),
         status,
         duration_ms,
         request_data.as_deref(),
@@ -51,12 +54,20 @@ pub fn save_raw(
     )?)
 }
 
+#[allow(dead_code)]
 pub fn get_all(conn: &Connection, limit: usize) -> Result<Vec<RequestHistoryEntry>, AppError> {
     Ok(database::get_request_history(conn, limit)?)
 }
 
 pub fn get_by_id(conn: &Connection, id: i32) -> Result<Option<RequestHistoryEntry>, AppError> {
     Ok(database::get_request_history_entry_by_id(conn, id)?)
+}
+
+pub fn get_summaries(
+    conn: &Connection,
+    limit: usize,
+) -> Result<Vec<RequestHistorySummary>, AppError> {
+    Ok(database::get_request_history_summaries(conn, limit)?)
 }
 
 pub fn search(
@@ -66,6 +77,20 @@ pub fn search(
     limit: usize,
 ) -> Result<Vec<RequestHistoryEntry>, AppError> {
     Ok(database::search_request_history(
+        conn,
+        query,
+        method_filter,
+        limit,
+    )?)
+}
+
+pub fn search_summaries(
+    conn: &Connection,
+    query: &str,
+    method_filter: &str,
+    limit: usize,
+) -> Result<Vec<RequestHistorySummary>, AppError> {
+    Ok(database::search_request_history_summaries(
         conn,
         query,
         method_filter,
@@ -226,5 +251,42 @@ mod tests {
             crate::services::request_restoration::build_view_from_history(&entries[0]).unwrap();
         assert!(view.headers_editor.entries.is_empty());
         assert!(matches!(view.auth, Auth::None));
+    }
+
+    #[test]
+    fn save_raw_redacts_body_json_and_url_tokens() {
+        let conn = setup_test_db();
+        let body = serde_json::json!({
+            "access_token": "eyJhbGciOi",
+            "refresh_token": "rt_456",
+            "user": "alice",
+        })
+        .to_string();
+        let response_data = serde_json::json!({
+            "url": "https://api.example.com/token?api_key=abc123",
+            "body": body,
+            "redirect_chain": ["https://api.example.com/start?token=zzz"],
+        })
+        .to_string();
+
+        save_raw(
+            &conn,
+            "POST",
+            "https://api.example.com/token?api_key=abc123",
+            Some(200),
+            Some(5),
+            None,
+            Some(&response_data),
+        )
+        .unwrap();
+
+        let entries = get_all(&conn, 10).unwrap();
+        let stored = entries[0].response_data.as_deref().unwrap();
+        assert!(!stored.contains("eyJhbGciOi"), "{stored}");
+        assert!(!stored.contains("rt_456"), "{stored}");
+        assert!(!stored.contains("abc123"), "{stored}");
+        assert!(!stored.contains("zzz"), "{stored}");
+        assert!(stored.contains("alice"));
+        assert!(!entries[0].url.contains("abc123"));
     }
 }

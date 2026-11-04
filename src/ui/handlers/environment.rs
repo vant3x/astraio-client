@@ -9,7 +9,11 @@ pub fn handle_message(app: &mut AstraioApp, msg: environment_manager::Message) -
     match msg {
         environment_manager::Message::CreateEnvironment => {
             let name = app.env_manager_view.new_environment_name.clone();
-            match crate::services::environment_service::create_and_refresh(&app.db_conn, &name) {
+            match crate::services::environment_service::create_and_refresh_secure(
+                &app.db_conn,
+                &app.secret_store,
+                &name,
+            ) {
                 Ok(environments) => {
                     let new_env = environments.last().cloned();
                     app.environments = environments;
@@ -24,7 +28,11 @@ pub fn handle_message(app: &mut AstraioApp, msg: environment_manager::Message) -
         }
         environment_manager::Message::SaveEnvironment => {
             if let Some(env) = &app.env_manager_view.selected_environment {
-                match crate::services::environment_service::save_and_refresh(&app.db_conn, env) {
+                match crate::services::environment_service::save_and_refresh_secure(
+                    &app.db_conn,
+                    &app.secret_store,
+                    env,
+                ) {
                     Ok(environments) => {
                         app.environments = environments;
                         app.env_manager_view.environments = app.environments.clone();
@@ -42,8 +50,11 @@ pub fn handle_message(app: &mut AstraioApp, msg: environment_manager::Message) -
         }
         environment_manager::Message::ConfirmDeleteEnvironment(_env_id) => {
             if let Some(env) = &app.env_manager_view.selected_environment {
-                match crate::services::environment_service::delete_and_refresh(&app.db_conn, env.id)
-                {
+                match crate::services::environment_service::delete_and_refresh_secure(
+                    &app.db_conn,
+                    &app.secret_store,
+                    env.id,
+                ) {
                     Ok(environments) => {
                         app.environments = environments;
                         app.env_manager_view.environments = app.environments.clone();

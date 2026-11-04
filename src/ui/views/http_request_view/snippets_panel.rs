@@ -1,8 +1,8 @@
 use super::{HttpRequestView, Message};
 use crate::http_client::snippets::SnippetFormat;
-use crate::ui::theme::ThemeColors;
+use crate::ui::theme;
 use iced::widget::{button, column, container, pick_list, row, rule, scrollable, text, text_input};
-use iced::{Color, Element, Length, Theme};
+use iced::{Element, Length, Theme};
 use iced_fonts::lucide;
 
 impl HttpRequestView {
@@ -45,11 +45,7 @@ impl HttpRequestView {
             } else {
                 let mut files = column![].spacing(2);
                 for path in &file_refs {
-                    files = files.push(
-                        text(format!("  {path}"))
-                            .size(11)
-                            .color(ThemeColors::TEXT_SECONDARY),
-                    );
+                    files = files.push(text(format!("  {path}")).size(11));
                 }
 
                 let warning = container(
@@ -61,21 +57,23 @@ impl HttpRequestView {
                             "This cURL command loads the content of local files into \
                              the request body. Nothing is read until you confirm."
                         )
-                        .size(11)
-                        .color(ThemeColors::TEXT_SECONDARY),
+                        .size(11),
                         files,
                     ]
                     .spacing(6),
                 )
                 .padding(10)
-                .style(|_theme: &Theme| iced::widget::container::Style {
-                    background: Some(iced::Background::Color(Color::from_rgb(0.20, 0.16, 0.06))),
-                    border: iced::Border {
-                        color: ThemeColors::WARNING_DIM,
-                        width: 1.0,
-                        radius: 4.0.into(),
-                    },
-                    ..iced::widget::container::Style::default()
+                .style(|theme: &Theme| {
+                    let c = theme::palette(theme);
+                    iced::widget::container::Style {
+                        background: Some(iced::Background::Color(c.warning_bg)),
+                        border: iced::Border {
+                            color: c.warning,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..iced::widget::container::Style::default()
+                    }
                 });
 
                 let confirm = button(

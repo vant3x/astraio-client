@@ -2,6 +2,8 @@ use crate::error::AppError;
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -33,37 +35,65 @@ impl std::fmt::Display for WsMessageType {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WsMessage {
+    /// Monotonic id used by the UI to expand a single row. Older history
+    /// entries were stored without it, hence the serde default.
+    #[serde(default)]
+    pub id: u64,
     pub direction: String,
     pub message_type: WsMessageType,
     pub data: String,
     pub timestamp: String,
 }
 
+fn next_message_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 impl WsMessage {
-    pub fn incoming(msg_type: WsMessageType, data: String) -> Self {
+    fn new(direction: &str, message_type: WsMessageType, data: String) -> Self {
         Self {
-            direction: "<".to_string(),
-            message_type: msg_type,
+            id: next_message_id(),
+            direction: direction.to_string(),
+            message_type,
             data,
             timestamp: crate::utils::timestamp_seconds(),
         }
+    }
+
+    pub fn incoming(msg_type: WsMessageType, data: String) -> Self {
+        Self::new("<", msg_type, data)
     }
 
     pub fn outgoing(data: String) -> Self {
-        Self {
-            direction: ">".to_string(),
-            message_type: WsMessageType::Text,
-            data,
-            timestamp: crate::utils::timestamp_seconds(),
-        }
+        Self::new(">", WsMessageType::Text, data)
+    }
+
+    pub fn outgoing_binary(data: String) -> Self {
+        Self::new(">", WsMessageType::Binary, data)
     }
 
     pub fn outgoing_ping(data: String) -> Self {
-        Self {
-            direction: ">".to_string(),
-            message_type: WsMessageType::Ping,
-            data,
-            timestamp: crate::utils::timestamp_seconds(),
+        Self::new(">", WsMessageType::Ping, data)
+    }
+
+    pub fn outgoing_close(data: String) -> Self {
+        Self::new(">", WsMessageType::Close, data)
+    }
+
+    /// Real payload size. Binary rows store space-separated hex, and ping/pong
+    /// rows store a human-readable "N bytes" label, so `data.len()` is not the
+    /// wire size for those message types.
+    pub fn payload_len(&self) -> u64 {
+        match self.message_type {
+            WsMessageType::Binary => parse_hex_input(&self.data).map_or(0, |b| b.len() as u64),
+            WsMessageType::Ping | WsMessageType::Pong => self
+                .data
+                .split_whitespace()
+                .next()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(self.data.len() as u64),
+            WsMessageType::Text | WsMessageType::Close => self.data.len() as u64,
         }
     }
 
@@ -115,6 +145,8 @@ pub enum WsStatus {
     #[default]
     Disconnected,
     Connecting,
+    /// Close frame queued; waiting for the server to finish the handshake.
+    Disconnecting,
     Connected,
     Error(String),
 }
@@ -273,8 +305,58 @@ pub struct WsConnection {
 #[derive(Debug, Clone)]
 pub enum WsEvent {
     Message(WsMessage),
+    /// Exactly one terminal event is emitted per connection.
     Disconnected(String),
-    Error(String),
+}
+
+/// Parses the binary editor input. Accepts contiguous hex (`48656c6c6f`),
+/// space/colon/comma separated bytes (`48 65`, `48:65`, `0x48,0x65`) and a
+/// leading `0x` for the whole value.
+pub fn parse_hex_input(input: &str) -> Result<Vec<u8>, AppError> {
+    let mut cleaned = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if ch.is_ascii_hexdigit() {
+            cleaned.push(ch);
+        } else if ch.is_whitespace() || matches!(ch, ':' | '-' | ',' | '_') {
+            continue;
+        } else if ch == 'x' || ch == 'X' {
+            // Allow 0x prefixes, but reject stray x characters.
+            if !cleaned.ends_with('0') {
+                return Err(AppError::Validation(format!("Invalid hex character: {ch}")));
+            }
+            cleaned.pop();
+        } else {
+            return Err(AppError::Validation(format!("Invalid hex character: {ch}")));
+        }
+    }
+
+    if cleaned.is_empty() {
+        return Err(AppError::Validation("Hex input is empty".to_string()));
+    }
+    if !cleaned.len().is_multiple_of(2) {
+        return Err(AppError::Validation(
+            "Hex input must contain an even number of digits".to_string(),
+        ));
+    }
+
+    cleaned
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair)
+                .map_err(|e| AppError::Validation(format!("Invalid hex input: {e}")))?;
+            u8::from_str_radix(text, 16)
+                .map_err(|e| AppError::Validation(format!("Invalid hex input: {e}")))
+        })
+        .collect()
+}
+
+pub fn format_hex(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|b| format!("{b:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn build_tls_connector(config: &WsTlsConfig) -> Result<Connector, AppError> {
@@ -303,24 +385,62 @@ fn build_tls_connector(config: &WsTlsConfig) -> Result<Connector, AppError> {
     Ok(Connector::NativeTls(connector))
 }
 
+fn is_reserved_handshake_header(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "host"
+            | "connection"
+            | "upgrade"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "sec-websocket-protocol"
+            | "sec-websocket-extensions"
+    )
+}
+
+fn notify_disconnected(
+    tx: &mpsc::UnboundedSender<WsEvent>,
+    terminal_sent: &AtomicBool,
+    reason: String,
+) {
+    if !terminal_sent.swap(true, Ordering::SeqCst) {
+        let _ = tx.send(WsEvent::Disconnected(reason));
+    }
+}
+
 pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
-    let mut request_builder = http::Request::builder();
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    // `connect_async` only adds the mandatory handshake headers when it is
+    // given a URL, not a prebuilt `http::Request`. Start from a proper request
+    // so Sec-WebSocket-Key/Version/Connection/Upgrade are always present, then
+    // layer the user headers on top.
+    let mut http_request = request
+        .url
+        .as_str()
+        .into_client_request()
+        .map_err(|e| AppError::WebSocket(format!("Invalid WebSocket URL: {e}")))?;
 
     for (key, value) in &request.headers {
-        request_builder = request_builder.header(key, value);
+        if is_reserved_handshake_header(key) {
+            continue;
+        }
+        let name = http::header::HeaderName::from_bytes(key.as_bytes())
+            .map_err(|e| AppError::WebSocket(format!("Invalid header name '{key}': {e}")))?;
+        let value = http::header::HeaderValue::from_str(value)
+            .map_err(|e| AppError::WebSocket(format!("Invalid value for header '{key}': {e}")))?;
+        http_request.headers_mut().append(name, value);
     }
 
     if let Some(ref subprotocol) = request.subprotocol {
         if !subprotocol.is_empty() {
-            request_builder = request_builder.header("Sec-WebSocket-Protocol", subprotocol);
+            let value = http::header::HeaderValue::from_str(subprotocol)
+                .map_err(|e| AppError::WebSocket(format!("Invalid WebSocket subprotocol: {e}")))?;
+            http_request
+                .headers_mut()
+                .insert(http::header::SEC_WEBSOCKET_PROTOCOL, value);
         }
     }
-
-    let url = request.url.clone();
-    let http_request = request_builder
-        .uri(&url)
-        .body(())
-        .map_err(|e| AppError::WebSocket(format!("Failed to build WebSocket request: {e}")))?;
 
     let connect_timeout = std::time::Duration::from_millis(request.config.connect_timeout_ms);
     let ping_interval = std::time::Duration::from_millis(request.config.ping_interval_ms);
@@ -363,17 +483,25 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
     let tx_out_for_read = tx_out.clone();
     let (tx_event, rx_event) = mpsc::unbounded_channel::<WsEvent>();
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<()>();
+    let terminal_sent = Arc::new(AtomicBool::new(false));
 
     let tx_event_for_write = tx_event.clone();
+    let terminal_for_write = terminal_sent.clone();
 
     let write_handle: JoinHandle<()> = tokio::spawn(async move {
+        let mut close_sent = false;
         loop {
             tokio::select! {
                 msg = rx_out.recv() => {
                     match msg {
                         Some(msg) => {
+                            close_sent = matches!(msg, Message::Close(_));
                             if let Err(e) = write.send(msg).await {
-                                let _ = tx_event_for_write.send(WsEvent::Error(format!("Send error: {e}")));
+                                notify_disconnected(
+                                    &tx_event_for_write,
+                                    &terminal_for_write,
+                                    format!("Send error: {e}"),
+                                );
                                 break;
                             }
                         }
@@ -381,11 +509,29 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
                     }
                 }
                 _ = shutdown_rx.recv() => {
-                    let close_frame = CloseFrame {
-                        code: CloseCode::Normal,
-                        reason: Cow::Borrowed("Client disconnected"),
-                    };
-                    let _ = write.send(Message::Close(Some(close_frame))).await;
+                    // A caller may enqueue a final frame (for example a
+                    // GraphQL Complete) immediately before dropping the
+                    // connection. Drain it before closing so the frame is not
+                    // lost in the shutdown race.
+                    while let Ok(msg) = rx_out.try_recv() {
+                        close_sent = matches!(msg, Message::Close(_));
+                        if let Err(e) = write.send(msg).await {
+                            notify_disconnected(
+                                &tx_event_for_write,
+                                &terminal_for_write,
+                                format!("Send error: {e}"),
+                            );
+                            break;
+                        }
+                    }
+
+                    if !close_sent {
+                        let close_frame = CloseFrame {
+                            code: CloseCode::Normal,
+                            reason: Cow::Borrowed("Client disconnected"),
+                        };
+                        let _ = write.send(Message::Close(Some(close_frame))).await;
+                    }
                     break;
                 }
             }
@@ -393,7 +539,9 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
     });
 
     let tx_event_for_read = tx_event.clone();
+    let terminal_for_read = terminal_sent;
     let read_handle: JoinHandle<()> = tokio::spawn(async move {
+        let mut had_error = false;
         while let Some(result) = read.next().await {
             match result {
                 Ok(msg) => {
@@ -411,22 +559,47 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
                     }
 
                     if is_ping {
-                        // Send actual pong frame back to server
-                        let _ = tx_out_for_read.send(Message::Pong(ping_data));
-                        // Also add to UI
-                        let _ = tx_event_for_read.send(WsEvent::Message(WsMessage::incoming(
-                            WsMessageType::Pong,
-                            "auto-reply".to_string(),
-                        )));
+                        // Reply with the actual pong frame; GraphQL Ping is a
+                        // separate application-level message handled by the
+                        // subscription task.
+                        if tx_out_for_read.send(Message::Pong(ping_data)).is_err() {
+                            notify_disconnected(
+                                &tx_event_for_read,
+                                &terminal_for_read,
+                                "Connection closed while sending pong".to_string(),
+                            );
+                            had_error = true;
+                            break;
+                        }
+                        if tx_event_for_read
+                            .send(WsEvent::Message(WsMessage::incoming(
+                                WsMessageType::Pong,
+                                "auto-reply".to_string(),
+                            )))
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 }
                 Err(e) => {
-                    let _ = tx_event_for_read.send(WsEvent::Error(format!("Read error: {e}")));
+                    notify_disconnected(
+                        &tx_event_for_read,
+                        &terminal_for_read,
+                        format!("Read error: {e}"),
+                    );
+                    had_error = true;
                     break;
                 }
             }
         }
-        let _ = tx_event_for_read.send(WsEvent::Disconnected("Connection closed".to_string()));
+        if !had_error {
+            notify_disconnected(
+                &tx_event_for_read,
+                &terminal_for_read,
+                "Connection closed".to_string(),
+            );
+        }
     });
 
     let ping_handle = if ping_interval.as_millis() > 0 {
@@ -523,12 +696,47 @@ mod tests {
     fn ws_status_variants() {
         let s1 = WsStatus::Disconnected;
         let s2 = WsStatus::Connecting;
-        let s3 = WsStatus::Connected;
-        let s4 = WsStatus::Error("test".to_string());
+        let s3 = WsStatus::Disconnecting;
+        let s4 = WsStatus::Connected;
+        let s5 = WsStatus::Error("test".to_string());
         assert!(matches!(s1, WsStatus::Disconnected));
         assert!(matches!(s2, WsStatus::Connecting));
-        assert!(matches!(s3, WsStatus::Connected));
-        assert!(matches!(s4, WsStatus::Error(_)));
+        assert!(matches!(s3, WsStatus::Disconnecting));
+        assert!(matches!(s4, WsStatus::Connected));
+        assert!(matches!(s5, WsStatus::Error(_)));
+    }
+
+    #[test]
+    fn ws_message_ids_are_unique() {
+        let first = WsMessage::outgoing("a".to_string());
+        let second = WsMessage::outgoing("b".to_string());
+        assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn parse_hex_input_accepts_common_formats() {
+        assert_eq!(parse_hex_input("48656c6c6f").unwrap(), b"Hello");
+        assert_eq!(parse_hex_input("48 65 6c 6c 6f").unwrap(), b"Hello");
+        assert_eq!(parse_hex_input("48:65:6C:6C:6F").unwrap(), b"Hello");
+        assert_eq!(parse_hex_input("0x48,0x65").unwrap(), b"He");
+    }
+
+    #[test]
+    fn parse_hex_input_rejects_invalid_input() {
+        assert!(parse_hex_input("").is_err());
+        assert!(parse_hex_input("abc").is_err());
+        assert!(parse_hex_input("zz").is_err());
+        assert!(parse_hex_input("0x").is_err());
+    }
+
+    #[test]
+    fn ws_message_payload_len_uses_real_bytes() {
+        let binary = WsMessage::outgoing_binary("48 65 6C 6C 6F".to_string());
+        assert_eq!(binary.payload_len(), 5);
+        let ping = WsMessage::incoming(WsMessageType::Ping, "12 bytes".to_string());
+        assert_eq!(ping.payload_len(), 12);
+        let text = WsMessage::outgoing("hello".to_string());
+        assert_eq!(text.payload_len(), 5);
     }
 
     #[test]
@@ -611,5 +819,68 @@ mod tests {
         assert!(tls.ca_cert_pem.is_none());
         assert!(tls.client_cert_pem.is_none());
         assert!(tls.client_key_pem.is_none());
+    }
+
+    #[tokio::test]
+    async fn websocket_emits_exactly_one_terminal_event() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            if let Some(Ok(Message::Text(text))) = ws.next().await {
+                ws.send(Message::Text(text)).await.unwrap();
+            }
+            ws.close(None).await.unwrap();
+        });
+
+        let conn = connect_ws(&WsRequest {
+            url: format!("ws://{addr}"),
+            headers: Vec::new(),
+            subprotocol: None,
+            config: WsConfig {
+                connect_timeout_ms: 5_000,
+                ping_interval_ms: 0,
+                tls: WsTlsConfig::default(),
+            },
+        })
+        .await
+        .unwrap();
+
+        conn.sender.send("hello").unwrap();
+
+        let mut receiver = conn.receiver;
+        let mut terminal_events = 0;
+        let mut incoming_messages = 0;
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), receiver.recv()).await {
+                Ok(Some(WsEvent::Message(msg))) => {
+                    if msg.direction == "<" {
+                        incoming_messages += 1;
+                    }
+                }
+                Ok(Some(WsEvent::Disconnected(_))) => {
+                    terminal_events += 1;
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) => panic!("timed out waiting for WebSocket events"),
+            }
+        }
+
+        // Give a duplicate terminal event a chance to show up.
+        if let Ok(Some(WsEvent::Disconnected(_))) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), receiver.recv()).await
+        {
+            terminal_events += 1;
+        }
+
+        assert_eq!(terminal_events, 1);
+        assert!(incoming_messages >= 1);
+        server.await.unwrap();
     }
 }

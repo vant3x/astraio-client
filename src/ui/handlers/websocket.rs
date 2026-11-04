@@ -1,9 +1,19 @@
-use crate::protocols::websocket::{connect_ws, WsRequest, WsStats, WsStatus};
+use crate::protocols::websocket::{
+    connect_ws, format_hex, parse_hex_input, WsMessage, WsRequest, WsStats, WsStatus,
+};
 use crate::ui::app::AstraioApp;
 use crate::ui::message::Message;
 use crate::ui::views::websocket_view;
 use iced::Task;
 use std::sync::{Arc, Mutex};
+
+fn report_send_error(app: &mut AstraioApp, action: &str, error: &crate::error::AppError) {
+    let message = error.to_string();
+    log::error!("WebSocket {action} failed: {message}");
+    app.websocket_view.status = WsStatus::Error(message.clone());
+    app.toast_manager
+        .error(format!("WebSocket {action} failed: {message}"));
+}
 
 pub fn handle_message(app: &mut AstraioApp, message: websocket_view::Message) -> Task<Message> {
     match message {
@@ -39,82 +49,95 @@ pub fn handle_message(app: &mut AstraioApp, message: websocket_view::Message) ->
         websocket_view::Message::Disconnect => handle_disconnect(app),
         websocket_view::Message::Disconnected(reason) => handle_disconnected(app, reason),
         websocket_view::Message::SendMessage(text) => {
-            if let Some(sender) = &app.websocket_view.ws_sender {
+            let sender = app.websocket_view.ws_sender.clone();
+            if let Some(sender) = sender {
                 if !text.is_empty() {
                     let bytes = text.len() as u64;
-                    let _ = sender.send(&text);
-                    app.websocket_view.stats.messages_sent += 1;
-                    app.websocket_view.stats.bytes_sent += bytes;
-                    app.websocket_view.last_sent_message = text.clone();
-                    app.websocket_view
-                        .add_message(crate::protocols::websocket::WsMessage::outgoing(text));
-                    app.websocket_view.input.clear();
-                }
-            }
-            Task::none()
-        }
-        websocket_view::Message::SendBinary(hex) => {
-            if let Some(sender) = &app.websocket_view.ws_sender {
-                if !hex.is_empty() {
-                    let bytes: Vec<u8> = hex
-                        .split_whitespace()
-                        .filter_map(|s| u8::from_str_radix(s, 16).ok())
-                        .collect();
-                    if !bytes.is_empty() {
-                        let byte_len = bytes.len() as u64;
-                        let _ = sender.send_binary(bytes.clone());
-                        app.websocket_view.stats.messages_sent += 1;
-                        app.websocket_view.stats.bytes_sent += byte_len;
-                        let hex_display = bytes
-                            .iter()
-                            .map(|b| format!("{b:02X}"))
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        app.websocket_view
-                            .add_message(crate::protocols::websocket::WsMessage {
-                                direction: ">".to_string(),
-                                message_type: crate::protocols::websocket::WsMessageType::Binary,
-                                data: hex_display,
-                                timestamp: crate::utils::timestamp_seconds(),
-                            });
-                        app.websocket_view.hex_input.clear();
+                    match sender.send(&text) {
+                        Ok(()) => {
+                            app.websocket_view.stats.messages_sent += 1;
+                            app.websocket_view.stats.bytes_sent += bytes;
+                            app.websocket_view.last_sent_message = text.clone();
+                            app.websocket_view.add_message(WsMessage::outgoing(text));
+                            app.websocket_view.input.clear();
+                        }
+                        Err(e) => report_send_error(app, "send", &e),
                     }
                 }
             }
             Task::none()
         }
+        websocket_view::Message::SendBinary(hex) => {
+            if hex.trim().is_empty() {
+                return Task::none();
+            }
+            let sender = app.websocket_view.ws_sender.clone();
+            if let Some(sender) = sender {
+                let bytes = match parse_hex_input(&hex) {
+                    Ok(bytes) => bytes,
+                    Err(e) => {
+                        app.toast_manager.error(e.to_string());
+                        return Task::none();
+                    }
+                };
+                let byte_len = bytes.len() as u64;
+                let hex_display = format_hex(&bytes);
+                match sender.send_binary(bytes) {
+                    Ok(()) => {
+                        app.websocket_view.stats.messages_sent += 1;
+                        app.websocket_view.stats.bytes_sent += byte_len;
+                        app.websocket_view
+                            .add_message(WsMessage::outgoing_binary(hex_display));
+                        app.websocket_view.hex_input.clear();
+                    }
+                    Err(e) => report_send_error(app, "send binary", &e),
+                }
+            }
+            Task::none()
+        }
         websocket_view::Message::SendPing => {
-            if let Some(sender) = &app.websocket_view.ws_sender {
+            let sender = app.websocket_view.ws_sender.clone();
+            if let Some(sender) = sender {
                 let ping_ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis()
                     .to_string();
-                let _ = sender.send_ping(ping_ts.as_bytes().to_vec());
-                app.websocket_view.stats.messages_sent += 1;
-                app.websocket_view.add_message(
-                    crate::protocols::websocket::WsMessage::outgoing_ping(ping_ts),
-                );
+                match sender.send_ping(ping_ts.as_bytes().to_vec()) {
+                    Ok(()) => {
+                        app.websocket_view.stats.messages_sent += 1;
+                        app.websocket_view.stats.bytes_sent += ping_ts.len() as u64;
+                        app.websocket_view
+                            .add_message(WsMessage::outgoing_ping(ping_ts));
+                    }
+                    Err(e) => report_send_error(app, "send ping", &e),
+                }
             }
             Task::none()
         }
         websocket_view::Message::SendClose(reason) => {
-            if let Some(sender) = &app.websocket_view.ws_sender {
+            let sender = app.websocket_view.ws_sender.clone();
+            if let Some(sender) = sender {
                 let close_reason = if reason.is_empty() {
                     "Goodbye".to_string()
                 } else {
                     reason
                 };
-                let _ = sender.send_close(&close_reason);
-                app.websocket_view
-                    .add_message(crate::protocols::websocket::WsMessage {
-                        direction: ">".to_string(),
-                        message_type: crate::protocols::websocket::WsMessageType::Close,
-                        data: format!("Close sent: {close_reason}"),
-                        timestamp: crate::utils::timestamp_seconds(),
-                    });
+                match sender.send_close(&close_reason) {
+                    Ok(()) => {
+                        app.websocket_view
+                            .add_message(WsMessage::outgoing_close(format!(
+                                "Close sent: {close_reason}"
+                            )));
+                        // Do not tear the tasks down here: the read task will
+                        // deliver the single `Disconnected` event once the
+                        // close handshake completes. Aborting now would drop
+                        // the queued close frame.
+                        app.websocket_view.status = WsStatus::Disconnecting;
+                    }
+                    Err(e) => report_send_error(app, "send close", &e),
+                }
             }
-            let _ = handle_disconnect(app);
             Task::none()
         }
         websocket_view::Message::InputChanged(input) => {
@@ -198,8 +221,8 @@ pub fn handle_message(app: &mut AstraioApp, message: websocket_view::Message) ->
             app.websocket_view.show_advanced = !app.websocket_view.show_advanced;
             Task::none()
         }
-        websocket_view::Message::ToggleMessageExpand(timestamp, direction) => {
-            let key = (timestamp, direction);
+        websocket_view::Message::ToggleMessageExpand(id, timestamp, direction) => {
+            let key = (id, timestamp, direction);
             app.websocket_view.expanded_message =
                 if app.websocket_view.expanded_message.as_ref() == Some(&key) {
                     None
@@ -215,15 +238,19 @@ pub fn handle_message(app: &mut AstraioApp, message: websocket_view::Message) ->
             Task::none()
         }
         websocket_view::Message::ReSendMessage(data) => {
-            if let Some(sender) = &app.websocket_view.ws_sender {
+            let sender = app.websocket_view.ws_sender.clone();
+            if let Some(sender) = sender {
                 if !data.is_empty() && matches!(app.websocket_view.status, WsStatus::Connected) {
                     let bytes = data.len() as u64;
-                    let _ = sender.send(&data);
-                    app.websocket_view.stats.messages_sent += 1;
-                    app.websocket_view.stats.bytes_sent += bytes;
-                    app.websocket_view.last_sent_message = data.clone();
-                    app.websocket_view
-                        .add_message(crate::protocols::websocket::WsMessage::outgoing(data));
+                    match sender.send(&data) {
+                        Ok(()) => {
+                            app.websocket_view.stats.messages_sent += 1;
+                            app.websocket_view.stats.bytes_sent += bytes;
+                            app.websocket_view.last_sent_message = data.clone();
+                            app.websocket_view.add_message(WsMessage::outgoing(data));
+                        }
+                        Err(e) => report_send_error(app, "re-send", &e),
+                    }
                 }
             }
             Task::none()
@@ -290,6 +317,9 @@ fn handle_disconnect(app: &mut AstraioApp) -> Task<Message> {
 }
 
 fn handle_disconnected(app: &mut AstraioApp, reason: String) -> Task<Message> {
+    let user_closed = matches!(app.websocket_view.status, WsStatus::Disconnecting);
+    let is_error = !reason.is_empty() && reason != "Connection closed";
+
     if !app.websocket_view.messages.is_empty() {
         let url = app.websocket_view.url.clone();
         let messages = app.websocket_view.messages.clone();
@@ -312,9 +342,10 @@ fn handle_disconnected(app: &mut AstraioApp, reason: String) -> Task<Message> {
             .ok()
             .map(|d| crate::persistence::redact::redact_json(&d));
 
-        let connected = u16::from(app.websocket_view.status.is_connected());
+        let connected = u16::from(app.websocket_view.status.is_connected() || user_closed);
 
-        let _ = crate::services::history_service::save_raw(
+        let redacted_url = crate::persistence::redact::redact_url(&url);
+        match crate::services::history_service::save_raw(
             &app.db_conn,
             "WS",
             &url,
@@ -322,31 +353,40 @@ fn handle_disconnected(app: &mut AstraioApp, reason: String) -> Task<Message> {
             duration_ms,
             request_data.as_deref(),
             response_data.as_deref(),
-        );
-        let _ = crate::services::history_service::trim(
-            &app.db_conn,
-            crate::persistence::database::DEFAULT_HISTORY_LIMIT,
-        );
-        // Append new entry in-memory instead of reloading 200 rows
-        let new_entry = crate::persistence::database::RequestHistoryEntry {
-            id: app.db_conn.last_insert_rowid() as i32,
-            method: "WS".to_string(),
-            url: url.clone(),
-            status: Some(connected),
-            duration_ms,
-            timestamp: crate::utils::timestamp_seconds(),
-            request_data,
-            response_data,
-        };
-        app.history_view.entries.insert(0, new_entry);
-        if app.history_view.entries.len() > 200 {
-            app.history_view.entries.truncate(200);
+        ) {
+            Ok(id) => {
+                if let Err(e) = crate::services::history_service::trim(
+                    &app.db_conn,
+                    crate::persistence::database::DEFAULT_HISTORY_LIMIT,
+                ) {
+                    log::warn!("Failed to trim history: {e}");
+                }
+                // Append new entry in-memory instead of reloading 200 rows
+                let new_entry = crate::persistence::database::RequestHistoryEntry {
+                    id,
+                    method: "WS".to_string(),
+                    url: redacted_url,
+                    status: Some(connected),
+                    duration_ms,
+                    timestamp: crate::utils::timestamp_seconds(),
+                    request_data,
+                    response_data,
+                };
+                app.history_view.push_entry(new_entry);
+            }
+            Err(e) => log::error!("Failed to save WebSocket history: {e}"),
         }
     }
 
+    app.ws.shutdown();
     app.ws.reset();
     app.websocket_view.ws_sender = None;
-    app.websocket_view.status = WsStatus::Disconnected;
+
+    if user_closed {
+        app.websocket_view.status = WsStatus::Disconnected;
+        app.websocket_view.current_retries = 0;
+        return Task::none();
+    }
 
     if app.websocket_view.auto_reconnect
         && app.websocket_view.current_retries < app.websocket_view.max_retries
@@ -397,8 +437,11 @@ fn handle_disconnected(app: &mut AstraioApp, reason: String) -> Task<Message> {
         );
     }
 
-    if !reason.is_empty() && reason != "Connection closed" {
+    if is_error {
         log::warn!("WebSocket disconnected: {reason}");
+        app.websocket_view.status = WsStatus::Error(reason);
+    } else {
+        app.websocket_view.status = WsStatus::Disconnected;
     }
 
     Task::none()
@@ -410,32 +453,15 @@ pub fn handle_ws_event(
 ) -> Task<Message> {
     match event {
         crate::protocols::websocket::WsEvent::Message(msg) => {
-            let is_incoming = msg.direction == "<";
-            let byte_len = msg.data.len() as u64;
-            if is_incoming {
+            if msg.direction == "<" {
                 app.websocket_view.stats.messages_received += 1;
-                app.websocket_view.stats.bytes_received += byte_len;
+                app.websocket_view.stats.bytes_received += msg.payload_len();
             }
             app.websocket_view.add_message(msg);
             Task::none()
         }
         crate::protocols::websocket::WsEvent::Disconnected(reason) => {
             handle_disconnected(app, reason)
-        }
-        crate::protocols::websocket::WsEvent::Error(e) => {
-            log::error!("WebSocket error: {e}");
-            app.websocket_view.status = WsStatus::Error(e.clone());
-
-            if app.websocket_view.auto_reconnect
-                && app.websocket_view.current_retries < app.websocket_view.max_retries
-            {
-                app.ws.shutdown();
-                app.ws.reset();
-                app.websocket_view.ws_sender = None;
-                return handle_disconnected(app, e);
-            }
-
-            Task::none()
         }
     }
 }
@@ -452,6 +478,7 @@ pub fn handle_ws_connected(
     ping_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
 ) {
     app.ws.abort_handles();
+    app.ws.connection_id = app.ws.connection_id.wrapping_add(1);
 
     app.ws.sender = Some(sender.clone());
     app.websocket_view.ws_sender = Some(sender);
