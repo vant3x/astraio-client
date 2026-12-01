@@ -222,12 +222,15 @@ jobs:
         include:
           - os: ubuntu-latest
             name: linux
+            bundle_format: deb
           - os: windows-latest
             name: windows
           - os: macos-15
             name: macos-arm64
+            bundle_format: osx
           - os: macos-15-intel
             name: macos-x86_64
+            bundle_format: osx
 
     steps:
     - uses: actions/checkout@v4
@@ -237,7 +240,7 @@ jobs:
 
     - name: Install cargo-bundle
       if: runner.os != 'Windows'
-      run: cargo install cargo-bundle --locked
+      run: cargo install cargo-bundle --version 0.12.0 --locked
 
     - name: Install cargo-wix
       if: matrix.os == 'windows-latest'
@@ -274,8 +277,10 @@ jobs:
 
     - name: Build native package (non-Windows)
       if: runner.os != 'Windows'
+      env:
+        BUNDLE_FORMAT: ${{ matrix.bundle_format }}
       run: |
-        cargo bundle --release
+        cargo bundle --release --format "$BUNDLE_FORMAT" --binary-path target/release/astraio-client
         git diff --exit-code -- Cargo.lock
 
     - name: Build native package (Windows)

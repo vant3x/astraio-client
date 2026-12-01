@@ -71,21 +71,11 @@ winresource = "0.1"
 [package.metadata.bundle]
 name = "Astraio"
 identifier = "com.astraio.client"
-icon = ["assets/icon.png", "assets/icon.ico"]
+icon = ["assets/icon.png", "assets/icon.icns", "assets/icon.ico"]
 version = "0.7.0"
 copyright = "Copyright (C) Astraio 2026"
 category = "Developer Tool"
 short_description = "A simple HTTP client."
-
-[package.metadata.bundle.mac_os_x]
-icon = ["assets/icon.icns"]
-
-[package.metadata.bundle.windows]
-icon = ["assets/icon.ico"]
-
-osx_frameworks = []
-osx_minimum_system_version = "11.0"
-windows_console_mode = false  
 
 deb_depends = [
     "libxkbcommon0", 
@@ -95,6 +85,9 @@ deb_depends = [
     "libxi6",
     "libxinerama1"
 ]
+
+[package.metadata.bundle.osx]
+minimum_system_version = "11.0"
 
 [profile.release]
 opt-level = 3
