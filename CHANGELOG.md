@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.7.1
+
+### Fixed
+
+- Updated WebSocket binary input parsing to pass Clippy on stable Rust while preserving the accepted hexadecimal formats.
+- Removed the unused `tower-http` dependency and limited `winresource` to Windows builds.
+
 ## v0.7.0 (upcoming)
 
 Astraio v0.7.0 introduces a redesigned desktop workspace, an optional AI assistant, and a shared HTTP workflow for the desktop and CLI.

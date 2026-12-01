@@ -334,15 +334,15 @@ pub fn parse_hex_input(input: &str) -> Result<Vec<u8>, AppError> {
     if cleaned.is_empty() {
         return Err(AppError::Validation("Hex input is empty".to_string()));
     }
-    if !cleaned.len().is_multiple_of(2) {
+    let (pairs, remainder) = cleaned.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
         return Err(AppError::Validation(
             "Hex input must contain an even number of digits".to_string(),
         ));
     }
 
-    cleaned
-        .as_bytes()
-        .chunks_exact(2)
+    pairs
+        .iter()
         .map(|pair| {
             let text = std::str::from_utf8(pair)
                 .map_err(|e| AppError::Validation(format!("Invalid hex input: {e}")))?;

@@ -1,6 +1,6 @@
 [package]
 name = "astraio-client"
-version = "0.7.0"
+version = "0.7.1"
 edition = "2021"
 license = "MIT"
 homepage = "https://astraio.vercel.app/"
@@ -18,7 +18,6 @@ bytes = "1.0.0"
 tokio = { version = "1.38.0", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 axum = "0.7"
-tower-http = { version = "0.5", features = ["cors"] }
 reqwest = { version = "0.12.5", features = ["json", "multipart", "rustls-tls", "cookies", "stream"] }
 serde = { version = "1.0.203", features = ["derive"] }
 serde_json = "1.0.118"
@@ -65,16 +64,15 @@ version = "5"
 default-features = false
 features = ["tokio"]
 
-[build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 # Embeds the app icon into the Windows .exe resource section.
-# Only used when cross-compiling or building natively on Windows.
 winresource = "0.1"
 
 [package.metadata.bundle]
 name = "Astraio"
 identifier = "com.astraio.client"
 icon = ["assets/icon.png", "assets/icon.ico"]
-version = "0.7.0"
+version = "0.7.1"
 copyright = "Copyright (C) Astraio 2026"
 category = "Developer Tool"
 short_description = "A simple HTTP client."

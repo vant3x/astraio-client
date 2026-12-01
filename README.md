@@ -37,7 +37,7 @@ The [CLI guide](https://astraio.vercel.app/docs/usage/cli) covers saved requests
 
 ## Release status
 
-**v0.7.0** is the upcoming beta release. See [CHANGELOG.md](CHANGELOG.md) for the changes and [GitHub Releases](https://github.com/vant3x/astranova-client-rust/releases) for published builds.
+See [CHANGELOG.md](CHANGELOG.md#v071) for changes in **v0.7.1** and [GitHub Releases](https://github.com/vant3x/astranova-client-rust/releases) for published builds.
 
 ## Contributing and license
 
