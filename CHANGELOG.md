@@ -1,13 +1,6 @@
 # Changelog
 
-## v0.7.1
-
-### Fixed
-
-- Updated WebSocket binary input parsing to pass Clippy on stable Rust while preserving the accepted hexadecimal formats.
-- Removed the unused `tower-http` dependency and limited `winresource` to Windows builds.
-
-## v0.7.0 (upcoming)
+## v0.7.0
 
 Astraio v0.7.0 introduces a redesigned desktop workspace, an optional AI assistant, and a shared HTTP workflow for the desktop and CLI.
 
@@ -33,6 +26,7 @@ Astraio v0.7.0 introduces a redesigned desktop workspace, an optional AI assista
 - **Request safety.** Host-only cookies keep their original scope, cURL imports ask before reading referenced local files, and WebSocket warns when TLS verification is disabled.
 - **OAuth 2.0 and AI providers.** OAuth validates callback state, enables PKCE by default for new configurations, and uses the actual loopback redirect URI for token exchange. AI provider settings survive restarts, and Gemini sends API keys in a header.
 - **Stability.** Fixed UTF-8 truncation, request completion handling, and AI mock-data generation. Updated networking and SQLite dependencies.
+- **CI.** Updated WebSocket binary input parsing for stable Rust Clippy and fixed cURL file-reference tests on Windows. Removed the unused `tower-http` dependency and limited `winresource` to Windows builds.
 
 ## v0.6.0 (2026-08-04)
 
