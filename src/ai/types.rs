@@ -67,7 +67,7 @@ impl AiProvider {
 
     pub fn default_model(&self) -> &str {
         match self {
-            AiProvider::OpenAi => "gpt-6.1-sol",
+            AiProvider::OpenAi => "gpt-4.1-mini",
             AiProvider::Anthropic => "claude-sonnet-5-5",
             AiProvider::Gemini => "gemini-3.8-flash",
             AiProvider::OpenRouter => "openai/gpt-6.1-sol",
@@ -82,6 +82,7 @@ impl AiProvider {
     pub fn known_models(&self) -> &'static [&'static str] {
         match self {
             AiProvider::OpenAi => &[
+                "gpt-4.1-mini",
                 "gpt-6.1-sol",
                 "gpt-6-astra",
                 "gpt-6-sol",
@@ -92,7 +93,6 @@ impl AiProvider {
                 "gpt-5.4",
                 "gpt-5.2",
                 "gpt-4.1",
-                "gpt-4.1-mini",
                 "gpt-4o",
                 "gpt-4o-mini",
             ],

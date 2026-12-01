@@ -268,6 +268,7 @@ pub fn export_collection_to_har(
                 body_encoding: crate::http_client::response::BodyEncoding::Text,
                 duration: std::time::Duration::ZERO,
                 size: 0,
+                truncated: false,
                 redirect_chain: Vec::new(),
             };
 
@@ -455,6 +456,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(150),
             size: 16,
+            truncated: false,
             redirect_chain: vec![],
         };
 
@@ -496,6 +498,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(200),
             size: 11,
+            truncated: false,
             redirect_chain: vec![],
         };
 
@@ -528,6 +531,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(50),
             size: 2,
+            truncated: false,
             redirect_chain: vec![],
         };
         let req2 = HttpRequest {
@@ -548,6 +552,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(30),
             size: 0,
+            truncated: false,
             redirect_chain: vec![],
         };
 
@@ -584,6 +589,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(100),
             size: 2,
+            truncated: false,
             redirect_chain: vec![],
         };
 
@@ -615,6 +621,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(100),
             size: 2,
+            truncated: false,
             redirect_chain: vec![],
         };
 

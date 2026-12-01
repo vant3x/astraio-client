@@ -1,6 +1,7 @@
 use super::{HttpRequestView, Message};
 use crate::http_client::config::RedirectPolicy;
-use iced::widget::{button, column, container, row, rule, scrollable, text, text_input};
+use crate::ui::theme;
+use iced::widget::{button, checkbox, column, container, row, rule, scrollable, text, text_input};
 use iced::{Alignment, Color, Element, Length, Theme};
 use iced_fonts::lucide;
 
@@ -23,6 +24,7 @@ impl HttpRequestView {
         } else {
             "Follow Redirects: OFF"
         })
+        .style(theme::selectable_button(follow_redirects))
         .on_press(Message::FollowRedirectsToggled(!follow_redirects));
 
         let max_redirects = match &self.request_config.redirect_policy {
@@ -45,6 +47,10 @@ impl HttpRequestView {
             .on_input(Message::RetryBackoffChanged)
             .padding(10)
             .width(Length::Fixed(200.0));
+
+        let retry_non_idempotent = checkbox(self.request_config.retry.allow_non_idempotent)
+            .label("Allow retries for non-idempotent methods (POST, PATCH)")
+            .on_toggle(Message::RetryNonIdempotentToggled);
 
         let proxy_url = self.request_config.proxy_url.as_deref().unwrap_or("");
         let proxy_input = text_input("Proxy URL (e.g. http://proxy:8080)", proxy_url)
@@ -74,6 +80,7 @@ impl HttpRequestView {
         } else {
             "Verify SSL: OFF (insecure)"
         })
+        .style(theme::selectable_button(verify_ssl))
         .on_press(Message::VerifySslToggled(!verify_ssl));
 
         let ssl_warning: Element<'_, Message, Theme, iced::Renderer> = if verify_ssl {
@@ -128,20 +135,22 @@ impl HttpRequestView {
 
         container(scrollable(
             column![
-                text("Request Settings").size(18),
+                text("Request settings")
+                    .size(16)
+                    .font(theme::heading_font()),
                 text("Per-request overrides for network behavior.")
                     .size(12)
                     .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                rule::horizontal(10),
+                rule::horizontal(1).style(theme::divider),
                 text("Timeout & Redirects").size(16),
-                row![text("Timeout:"), timeout_input]
+                row![text("Timeout (s)"), timeout_input]
                     .spacing(10)
                     .align_y(Alignment::Center),
                 row![redirect_toggle].spacing(10),
                 row![text("Max Redirects:"), max_redirects_input]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                rule::horizontal(10),
+                rule::horizontal(1).style(theme::divider),
                 text("Retry").size(16),
                 row![text("Retries:"), retry_count_input]
                     .spacing(10)
@@ -149,20 +158,22 @@ impl HttpRequestView {
                 row![text("Backoff:"), retry_backoff_input, text("ms")]
                     .spacing(10)
                     .align_y(Alignment::Center),
-                rule::horizontal(10),
+                retry_non_idempotent,
+                text("A retry can repeat a write the server already processed.").size(12),
+                rule::horizontal(1).style(theme::divider),
                 text("Network").size(16),
                 proxy_input,
                 row![proxy_username_input, proxy_password_input]
                     .spacing(10)
                     .width(Length::Fill),
-                rule::horizontal(10),
+                rule::horizontal(1).style(theme::divider),
                 text("TLS / mTLS").size(16),
                 ssl_toggle,
                 ssl_warning,
                 ca_cert_input,
                 client_cert_input,
                 client_key_input,
-                rule::horizontal(10),
+                rule::horizontal(1).style(theme::divider),
                 text("Sessions").size(16),
                 {
                     let new_session_input =
@@ -249,7 +260,7 @@ impl HttpRequestView {
                     ]
                     .spacing(8)
                 },
-                rule::horizontal(10),
+                rule::horizontal(1).style(theme::divider),
                 button(row![lucide::rotate_ccw().size(14), text(" Reset to Defaults")].spacing(4))
                     .on_press(Message::ResetSettings),
             ]

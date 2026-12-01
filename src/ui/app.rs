@@ -15,6 +15,11 @@ use std::sync::Arc;
 pub fn main() -> iced::Result {
     iced::application(AstraioApp::new, AstraioApp::update, AstraioApp::view)
         .title("Astraio Client")
+        .window(iced::window::Settings {
+            min_size: Some(iced::Size::new(660.0, 520.0)),
+            position: iced::window::Position::Centered,
+            ..iced::window::Settings::default()
+        })
         .subscription(AstraioApp::subscription)
         .theme(AstraioApp::theme)
         .font(iced_fonts::LUCIDE_FONT_BYTES)
@@ -53,8 +58,9 @@ pub(crate) struct AstraioApp {
     pub(crate) show_collection_runner: bool,
     pub(crate) collection_runner_state:
         Option<crate::ui::views::collection_runner::CollectionRunnerState>,
+    pub(crate) collection_runner_id: Option<u64>,
+    pub(crate) collection_runner_abort: Option<iced::task::Handle>,
     pub(crate) ai_view: crate::ui::views::ai_chat_view::AiChatView,
-    pub(crate) ai_service: std::sync::Arc<tokio::sync::Mutex<crate::ai::service::AiService>>,
     pub(crate) ai_stream: AiStreamState,
     pub(crate) app_settings_view: crate::ui::views::app_settings_view::AppSettingsView,
     pub(crate) show_ai_button: bool,
@@ -91,25 +97,22 @@ impl AstraioApp {
             }
         };
 
-        // Rescue plaintext tokens into the OS keyring *before* the history
-        // scrub below runs: the scrub strips auth from history rows, so any
-        // OAuth2 token still sitting there would otherwise be lost.
-        let secret_store = crate::services::secret_store::SecretStore::new();
-        match crate::services::secret_store::migrate_plaintext_tokens_to_keyring(
-            &secret_store,
-            &db_conn,
-        ) {
-            Ok(0) => {}
-            Ok(n) => log::info!("Migrated {n} plaintext tokens to OS keyring"),
-            Err(e) => log::warn!("Keyring migration skipped: {e}"),
+        let mut toast_manager = ToastManager::new();
+        if db_path.is_none() {
+            toast_manager
+                .error("Could not open the saved database. Changes in this window are temporary.");
         }
+        let secret_store = crate::services::secret_store::SecretStore::new();
         match crate::services::secret_store::migrate_collection_auth_to_keyring(
             &secret_store,
             &db_conn,
         ) {
             Ok(0) => {}
             Ok(n) => log::info!("Migrated auth secrets from {n} collection requests to keyring"),
-            Err(e) => log::warn!("Collection auth migration skipped: {e}"),
+            Err(e) => {
+                log::warn!("Collection auth migration skipped: {e}");
+                toast_manager.warning(e.to_string());
+            }
         }
         match crate::services::secret_store::migrate_environment_secrets_to_keyring(
             &secret_store,
@@ -147,15 +150,16 @@ impl AstraioApp {
         if crate::persistence::database::get_app_setting(&db_conn, "history_redacted_v1").is_none()
         {
             match crate::persistence::database::redact_history_credentials(&mut db_conn) {
-                Ok(0) => {}
-                Ok(n) => log::info!("Redacted credentials from {n} history rows"),
+                Ok(n) => {
+                    log::info!("Redacted credentials from {n} history rows");
+                    let _ = crate::persistence::database::set_app_setting(
+                        &db_conn,
+                        "history_redacted_v1",
+                        "true",
+                    );
+                }
                 Err(e) => log::warn!("History credential scrub skipped: {e}"),
             }
-            let _ = crate::persistence::database::set_app_setting(
-                &db_conn,
-                "history_redacted_v1",
-                "true",
-            );
         }
 
         let history = crate::services::history_service::get_summaries(&db_conn, 200)
@@ -192,18 +196,6 @@ impl AstraioApp {
 
         let ai_provider_configs =
             crate::persistence::database::get_all_ai_providers(&db_conn).unwrap_or_default();
-        let ai_service_init = {
-            let mut svc = crate::ai::service::AiService::new();
-            for config in &ai_provider_configs {
-                let secret_key = format!("{}_{}", config.provider, config.name);
-                let api_key = secret_store
-                    .get_secret("ai", &secret_key, "api_key")
-                    .ok()
-                    .flatten();
-                svc.register_provider(config.clone(), api_key);
-            }
-            std::sync::Arc::new(tokio::sync::Mutex::new(svc))
-        };
         let ai_view_init = {
             let mut view = crate::ui::views::ai_chat_view::AiChatView::new();
             if !ai_provider_configs.is_empty() {
@@ -221,6 +213,8 @@ impl AstraioApp {
             sessions: sessions.clone(),
             ..HttpRequestView::default()
         };
+        let mut graphql_view = crate::ui::views::graphql_view::GraphQLView::default();
+        graphql_view.request_config = global_config.request_config.clone();
 
         let mut app_settings_view = crate::ui::views::app_settings_view::AppSettingsView::new();
         app_settings_view.sync_from_config(&global_config, dark_mode);
@@ -234,9 +228,14 @@ impl AstraioApp {
             request_tabs: vec![default_tab],
             active_request_tab_index: 0,
             http_client: Arc::new(
-                reqwest::Client::builder()
+                crate::http_client::client::client_builder()
                     .build()
-                    .unwrap_or_else(|_| reqwest::Client::new()),
+                    .unwrap_or_else(|_| {
+                        crate::http_client::client::client_builder()
+                            .no_proxy()
+                            .build()
+                            .expect("initialize default HTTP client")
+                    }),
             ),
             custom_clients: HashMap::new(),
             cookie_jar: Arc::new(std::sync::Mutex::new(
@@ -257,7 +256,7 @@ impl AstraioApp {
             },
             collection_view: cv,
             websocket_view: WebSocketView::new(),
-            graphql_view: crate::ui::views::graphql_view::GraphQLView::default(),
+            graphql_view,
             mock: {
                 let mut mv = crate::ui::views::mock_server_view::MockServerView::default();
                 mv.sync_servers(&mock_servers);
@@ -270,7 +269,7 @@ impl AstraioApp {
             show_env_info: false,
             ws: WsState::new(),
             http_stream: HttpStreamState::new(),
-            toast_manager: ToastManager::new(),
+            toast_manager,
             dark_mode,
             secret_store,
             global_config,
@@ -278,8 +277,9 @@ impl AstraioApp {
             cookie_manager_view: crate::ui::views::cookie_manager::CookieManagerView::default(),
             show_collection_runner: false,
             collection_runner_state: None,
+            collection_runner_id: None,
+            collection_runner_abort: None,
             ai_view: ai_view_init,
-            ai_service: ai_service_init,
             ai_stream: AiStreamState::new(),
             app_settings_view,
             show_ai_button,
@@ -308,6 +308,15 @@ impl AstraioApp {
             log::info!("[Mock] Stopped mock server id={id}");
         }
         log::info!("Astraio cleanup complete");
+    }
+
+    pub(crate) fn persist_response_cookies(&mut self) {
+        if let Ok(jar) = self.cookie_jar.lock() {
+            if let Err(error) = database::save_cookies(&self.db_conn, &jar) {
+                log::warn!("Failed to persist response cookies: {error}");
+            }
+        }
+        self.sync_cookie_data_to_tabs();
     }
 
     pub(crate) fn sync_cookie_data_to_tabs(&mut self) {

@@ -31,6 +31,7 @@ pub fn generate_collection(spec: &ParsedSpec, collection_id: i32) -> GeneratedCo
         sort_order: 0,
         variables: Vec::new(),
         secret_keys: Vec::new(),
+        keyring_revision: None,
     };
 
     let by_tag = spec.endpoints_by_tag();

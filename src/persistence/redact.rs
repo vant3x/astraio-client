@@ -15,6 +15,25 @@ pub fn is_redacted(value: &str) -> bool {
     value == REDACTED
 }
 
+/// An entire field can refer to a variable without storing its value.
+pub fn variable_reference(value: &str) -> Option<&str> {
+    value
+        .strip_prefix("{{")
+        .and_then(|value| value.strip_suffix("}}"))
+        .filter(|name| !name.trim().is_empty() && !name.contains(['{', '}']))
+}
+
+pub fn credential_reference(value: &str) -> bool {
+    variable_reference(value).is_some()
+        || value.split_once(' ').is_some_and(|(scheme, value)| {
+            (scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic"))
+                && variable_reference(value).is_some()
+        })
+        || value
+            .strip_prefix(crate::services::request_restoration::SECRET_FIELD_PREFIX)
+            .is_some_and(|id| id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
 /// Header names whose value is a credential.
 const SENSITIVE_HEADERS: &[&str] = &[
     "authorization",
@@ -57,6 +76,33 @@ fn is_sensitive_header(name: &str) -> bool {
 /// headers on cross-origin redirects) and by collection persistence.
 pub fn is_sensitive_header_name(name: &str) -> bool {
     is_sensitive_header(&name.to_ascii_lowercase())
+}
+
+/// Values that may be echoed by the server outside a credential header.
+pub fn credential_header_values(name: &str, value: &str) -> Vec<String> {
+    let mut values = vec![value.to_owned()];
+    if name.eq_ignore_ascii_case("cookie") || name.eq_ignore_ascii_case("set-cookie") {
+        let mut pairs = value.split(';');
+        let pairs: Vec<_> = if name.eq_ignore_ascii_case("set-cookie") {
+            pairs.next().into_iter().collect()
+        } else {
+            pairs.collect()
+        };
+        values.extend(pairs.into_iter().filter_map(|pair| {
+            pair.trim()
+                .split_once('=')
+                .map(|(_, value)| value.trim_matches('"').to_owned())
+        }));
+    } else if name.eq_ignore_ascii_case("authorization")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+    {
+        if let Some((scheme, credential)) = value.split_once(' ') {
+            if scheme.eq_ignore_ascii_case("bearer") || scheme.eq_ignore_ascii_case("basic") {
+                values.push(credential.to_owned());
+            }
+        }
+    }
+    values
 }
 
 /// Object keys whose *string* value is treated as a credential wherever they
@@ -151,12 +197,52 @@ pub fn redact_secret_values(text: &str, values: &[String]) -> String {
     out
 }
 
+pub fn redact_response_body(
+    body: &str,
+    encoding: &crate::http_client::response::BodyEncoding,
+    secrets: &[String],
+) -> String {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    if *encoding == crate::http_client::response::BodyEncoding::Text {
+        return redact_secret_values(&redact_json(body), secrets);
+    }
+    if !secrets.iter().any(|secret| secret.len() >= 3) {
+        return body.to_owned();
+    }
+    let Ok(mut bytes) = STANDARD.decode(body) else {
+        return String::new();
+    };
+    for secret in secrets.iter().filter(|secret| secret.len() >= 3) {
+        let secret = secret.as_bytes();
+        let mut rest = bytes.as_slice();
+        let mut result = Vec::new();
+        while let Some(index) = rest.windows(secret.len()).position(|value| value == secret) {
+            result.extend_from_slice(&rest[..index]);
+            result.extend_from_slice(REDACTED.as_bytes());
+            rest = &rest[index + secret.len()..];
+        }
+        if !result.is_empty() {
+            result.extend_from_slice(rest);
+            bytes = result;
+        }
+    }
+    STANDARD.encode(bytes)
+}
+
 /// Redacts credentials embedded in a URL's query string.
 ///
 /// Query parameters whose name looks like a credential (`token`, `api_key`,
 /// `secret`, `password`, `sig`, ...) get their value replaced by
 /// [`REDACTED`]; everything else is preserved so history and FTS stay useful.
 pub fn redact_url(url: &str) -> String {
+    redact_url_query(url, false)
+}
+
+pub fn redact_url_preserving_references(url: &str) -> String {
+    redact_url_query(url, true)
+}
+
+fn redact_url_query(url: &str, preserve_references: bool) -> String {
     let url = redact_url_userinfo(url);
     let Some(q_pos) = url.find('?') else {
         return url;
@@ -164,10 +250,13 @@ pub fn redact_url(url: &str) -> String {
     let (base, query) = url.split_at(q_pos);
     let query = &query[1..]; // strip '?'
     let Some(hash_pos) = query.find('#') else {
-        return format!("{base}?{}", redact_query(query));
+        return format!("{base}?{}", redact_query(query, preserve_references));
     };
     let (query_part, fragment) = query.split_at(hash_pos);
-    format!("{base}?{}{fragment}", redact_query(query_part))
+    format!(
+        "{base}?{}{fragment}",
+        redact_query(query_part, preserve_references)
+    )
 }
 
 fn redact_url_userinfo(url: &str) -> String {
@@ -191,7 +280,12 @@ fn redact_url_userinfo(url: &str) -> String {
     )
 }
 
-fn redact_query(query: &str) -> String {
+pub fn is_sensitive_query_name(name: &str) -> bool {
+    let decoded = urlencoding::decode(name).unwrap_or_else(|_| name.into());
+    is_generic_sensitive_key(&decoded.to_ascii_lowercase())
+}
+
+fn redact_query(query: &str, preserve_references: bool) -> String {
     query
         .split('&')
         .map(|pair| {
@@ -200,8 +294,12 @@ fn redact_query(query: &str) -> String {
             };
             let (name, value) = pair.split_at(eq);
             let value = &value[1..]; // strip '='
-            let lower_name = name.trim_start_matches(';').to_ascii_lowercase();
-            if is_generic_sensitive_key(&lower_name) && !value.is_empty() {
+            let reference = preserve_references
+                && urlencoding::decode(value).is_ok_and(|value| credential_reference(&value));
+            if !reference
+                && is_sensitive_query_name(name.trim_start_matches(';'))
+                && !value.is_empty()
+            {
                 format!("{name}={REDACTED}")
             } else {
                 pair.to_string()

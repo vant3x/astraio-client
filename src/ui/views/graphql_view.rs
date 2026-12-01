@@ -1,16 +1,17 @@
+mod schema;
+
 use crate::data::auth::Auth;
 use crate::data::auth::AuthType;
 use crate::data::auth_input::AuthInput;
 use crate::http_client::config::RequestConfig;
 use crate::protocols::graphql::{GraphQLRequest, GraphQLResponse};
 use crate::protocols::graphql_schema::{
-    get_autocomplete_suggestions, GraphQLSchema, SchemaType, TypeKind,
+    get_autocomplete_suggestions, get_type_by_name, GraphQLSchema, SchemaField,
 };
 use crate::ui::components::key_value_editor::{self, KeyValueEditor};
 use crate::ui::request_status::RequestStatus;
-use crate::ui::theme::{method_color, status_color};
+use crate::ui::theme;
 use base64::{engine::general_purpose, Engine as _};
-use iced::highlighter;
 use iced::widget::text_editor;
 use iced::{
     widget::{button, column, container, pick_list, row, rule, scrollable, text, text_input},
@@ -18,6 +19,8 @@ use iced::{
 };
 use iced_aw::{ContextMenu, TabLabel, Tabs};
 use iced_fonts::lucide;
+
+pub(crate) const SCHEMA_DETAIL_SCROLL: &str = "graphql-schema-detail";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TabId {
@@ -49,6 +52,15 @@ pub enum ResponseTab {
 }
 
 #[derive(Debug, Clone)]
+pub struct GraphQLHttpResponse {
+    pub response: GraphQLResponse,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub duration: std::time::Duration,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
 pub enum Message {
     UrlInputChanged(String),
     QueryChanged(text_editor::Action),
@@ -61,24 +73,12 @@ pub enum Message {
     AuthInputChanged(AuthInput),
     SendRequest,
     SetLoading,
-    ResponseReceived(
-        #[allow(clippy::type_complexity)]
-        Result<
-            (
-                GraphQLResponse,
-                u16,
-                Vec<(String, String)>,
-                std::time::Duration,
-                u64,
-                String,
-            ),
-            crate::error::AppError,
-        >,
-    ),
+    ResponseReceived(Result<GraphQLHttpResponse, crate::error::AppError>, bool),
     CopyResponse,
     #[allow(dead_code)]
     CopyHeaders,
     CopyBody,
+    CopyQuery,
     CopySelection,
     ResponseContentChanged(text_editor::Action),
     ToggleWordWrap,
@@ -86,10 +86,11 @@ pub enum Message {
     #[allow(dead_code)]
     QueryValidated(Result<(), crate::error::AppError>),
     IntrospectSchema,
-    SchemaReceived(Result<GraphQLSchema, crate::error::AppError>),
+    SchemaReceived(Result<GraphQLSchema, crate::error::AppError>, bool),
     SchemaSearchChanged(String),
     SchemaTypeSelected(String),
-    InsertFieldIntoQuery(String, Vec<(String, String)>, String),
+    InsertFieldIntoQuery(SchemaField),
+    ToggleSchemaResponse,
     SaveToHistory,
     SavedToHistory(Result<(), crate::error::AppError>),
     SaveToCollection(i32, Option<i32>),
@@ -97,7 +98,7 @@ pub enum Message {
     ToggleSaveMenu,
     AutocompleteSelected(String),
     TimeoutChanged(String),
-    ThemeSelected(highlighter::Theme),
+    ThemeSelected(theme::CodeTheme),
     PrettifyQuery,
     ToggleBearerTokenVisible,
     ToggleApiKeyValueVisible,
@@ -117,6 +118,7 @@ pub enum Message {
     SubscriptionDataReceived(
         Result<crate::protocols::graphql::GraphQLResponse, crate::error::AppError>,
     ),
+    SubscriptionEventsDropped(u64),
     SubscriptionError(String),
 }
 
@@ -165,6 +167,7 @@ pub struct GraphQLView {
     request_status: RequestStatus,
     pub subscription_status: SubscriptionStatus,
     pub subscription_events: Vec<SubscriptionEvent>,
+    pub subscription_dropped_events: u64,
     pub subscription_id: Option<String>,
     pub last_response: Option<GraphQLResponse>,
     /// Pretty-printed copy of `last_response.data`, formatted once when the
@@ -177,11 +180,13 @@ pub struct GraphQLView {
     pub response_headers: Vec<(String, String)>,
     pub response_duration: Option<std::time::Duration>,
     pub response_size: Option<u64>,
-    pub highlighter_theme: highlighter::Theme,
+    pub highlighter_theme: theme::CodeTheme,
     pub word_wrap: bool,
     pub query_validation: Option<Result<(), crate::error::AppError>>,
     pub schema: Option<GraphQLSchema>,
     pub schema_loading: bool,
+    schema_error: Option<String>,
+    schema_show_response: bool,
     pub schema_search: String,
     pub schema_selected_type: Option<String>,
     pub show_save_menu: bool,
@@ -223,6 +228,8 @@ impl Clone for GraphQLView {
             query_validation: self.query_validation.clone(),
             schema: self.schema.clone(),
             schema_loading: self.schema_loading,
+            schema_error: self.schema_error.clone(),
+            schema_show_response: self.schema_show_response,
             schema_search: self.schema_search.clone(),
             schema_selected_type: self.schema_selected_type.clone(),
             show_save_menu: self.show_save_menu,
@@ -232,6 +239,7 @@ impl Clone for GraphQLView {
             show_api_key_value: self.show_api_key_value,
             subscription_status: self.subscription_status.clone(),
             subscription_events: self.subscription_events.clone(),
+            subscription_dropped_events: self.subscription_dropped_events,
             subscription_id: self.subscription_id.clone(),
         }
     }
@@ -264,6 +272,8 @@ impl GraphQLView {
             query_validation: None,
             schema: self.schema.clone(),
             schema_loading: false,
+            schema_error: None,
+            schema_show_response: false,
             schema_search: self.schema_search.clone(),
             schema_selected_type: None,
             show_save_menu: false,
@@ -273,6 +283,7 @@ impl GraphQLView {
             show_api_key_value: self.show_api_key_value,
             subscription_status: self.subscription_status.clone(),
             subscription_events: self.subscription_events.clone(),
+            subscription_dropped_events: self.subscription_dropped_events,
             subscription_id: self.subscription_id.clone(),
         }
     }
@@ -308,11 +319,13 @@ impl Default for GraphQLView {
             response_headers: Vec::new(),
             response_duration: None,
             response_size: None,
-            highlighter_theme: highlighter::Theme::SolarizedDark,
+            highlighter_theme: theme::CodeTheme::default(),
             word_wrap: false,
             query_validation: None,
             schema: None,
             schema_loading: false,
+            schema_error: None,
+            schema_show_response: false,
             schema_search: String::new(),
             schema_selected_type: None,
             show_save_menu: false,
@@ -322,6 +335,7 @@ impl Default for GraphQLView {
             show_api_key_value: false,
             subscription_status: SubscriptionStatus::Disconnected,
             subscription_events: Vec::new(),
+            subscription_dropped_events: 0,
             subscription_id: None,
         }
     }
@@ -592,6 +606,9 @@ impl GraphQLView {
             }
             Message::SendRequest => {}
             Message::SetLoading => {
+                if self.active_tab == TabId::Schema {
+                    self.schema_show_response = true;
+                }
                 self.request_status = RequestStatus::Loading {
                     started_at: std::time::Instant::now(),
                 };
@@ -604,8 +621,14 @@ impl GraphQLView {
                 self.response_duration = None;
                 self.response_size = None;
             }
-            Message::ResponseReceived(result) => match result {
-                Ok((response, status, headers, duration, size, _request_url)) => {
+            Message::ResponseReceived(result, _) => match result {
+                Ok(GraphQLHttpResponse {
+                    response,
+                    status,
+                    headers,
+                    duration,
+                    size,
+                }) => {
                     self.status_code = Some(status);
                     self.response_duration = Some(duration);
                     self.response_size = Some(size);
@@ -638,8 +661,17 @@ impl GraphQLView {
                         .data
                         .as_ref()
                         .and_then(|d| serde_json::to_string_pretty(d).ok());
+                    let graphql_error_count = response.errors.len();
                     self.last_response = Some(response);
-                    self.request_status = RequestStatus::Success;
+                    self.request_status = if !(200..300).contains(&status) {
+                        RequestStatus::Error(format!("HTTP {status}"))
+                    } else if graphql_error_count > 0 {
+                        RequestStatus::Error(format!(
+                            "GraphQL returned {graphql_error_count} error(s)"
+                        ))
+                    } else {
+                        RequestStatus::Success
+                    };
                 }
                 Err(e) => {
                     self.request_status = RequestStatus::Error(format!("Error: {e}"));
@@ -674,8 +706,11 @@ impl GraphQLView {
                     }
                 }
             }
-            Message::CopyBody => {
-                let text = self.response_body_editor.text();
+            Message::CopyBody | Message::CopyQuery => {
+                let text = match message {
+                    Message::CopyQuery => self.query_input.text(),
+                    _ => self.response_body_editor.text(),
+                };
                 if !text.is_empty() {
                     if let Ok(mut clipboard) = arboard::Clipboard::new() {
                         let _ = clipboard.set_text(text);
@@ -683,14 +718,24 @@ impl GraphQLView {
                 }
             }
             Message::CopySelection => {
-                if let Some(selection) = self.response_body_editor.selection() {
+                if let Some(selection) = self
+                    .highlight_content
+                    .as_ref()
+                    .unwrap_or(&self.response_body_editor)
+                    .selection()
+                {
                     if let Ok(mut clipboard) = arboard::Clipboard::new() {
                         let _ = clipboard.set_text(selection);
                     }
                 }
             }
             Message::ResponseContentChanged(action) => {
-                self.response_body_editor.perform(action);
+                if !action.is_edit() {
+                    self.highlight_content
+                        .as_mut()
+                        .unwrap_or(&mut self.response_body_editor)
+                        .perform(action);
+                }
             }
             Message::ToggleWordWrap => {
                 self.word_wrap = !self.word_wrap;
@@ -704,17 +749,29 @@ impl GraphQLView {
                 self.query_validation = Some(result);
             }
             Message::IntrospectSchema => {
+                self.active_tab = TabId::Schema;
                 self.schema_loading = true;
+                self.schema_error = None;
             }
-            Message::SchemaReceived(result) => {
+            Message::SchemaReceived(result, _) => {
                 self.schema_loading = false;
                 match result {
                     Ok(schema) => {
+                        let selected = self
+                            .schema_selected_type
+                            .as_ref()
+                            .filter(|name| get_type_by_name(&schema, name).is_some())
+                            .or_else(|| {
+                                schema
+                                    .query_type
+                                    .as_ref()
+                                    .filter(|name| get_type_by_name(&schema, name).is_some())
+                            });
+                        self.schema_selected_type = selected.cloned();
                         self.schema = Some(schema);
+                        self.schema_error = None;
                     }
-                    Err(e) => {
-                        self.last_save_status = Some(format!("Schema fetch failed: {e}"));
-                    }
+                    Err(error) => self.schema_error = Some(error.to_string()),
                 }
             }
             Message::SchemaSearchChanged(search) => {
@@ -722,6 +779,9 @@ impl GraphQLView {
             }
             Message::SchemaTypeSelected(type_name) => {
                 self.schema_selected_type = Some(type_name);
+            }
+            Message::ToggleSchemaResponse => {
+                self.schema_show_response = !self.schema_show_response;
             }
             Message::SaveToHistory => {
                 self.show_save_menu = false;
@@ -758,39 +818,32 @@ impl GraphQLView {
                 self.query_input = text_editor::Content::with_text(&new_query);
                 self.autocomplete_suggestions.clear();
             }
-            Message::InsertFieldIntoQuery(field_name, args, return_type) => {
-                let has_args = !args.is_empty();
-                let args_str = if has_args {
-                    let formatted: Vec<String> = args
-                        .iter()
-                        .map(|(name, arg_type)| format!("${name}: {arg_type}"))
-                        .collect();
-                    format!("({})", formatted.join(", "))
-                } else {
-                    String::new()
-                };
-
-                let is_scalar = !return_type.contains('{')
-                    && !return_type.starts_with('[')
-                    && !return_type.ends_with(']');
-
-                let fragment = if is_scalar {
-                    format!("{field_name}{args_str}")
-                } else {
-                    format!("{field_name}{args_str} {{\n  \n}}")
-                };
-
+            Message::InsertFieldIntoQuery(field) => {
+                let selection = schema::field_selection(self.schema.as_ref(), &field);
                 let query = self.query_input.text();
-                let new_query = if query.trim().is_empty() || query.trim() == "{" {
-                    format!("{{\n  {fragment}\n}}")
+                if query.trim().is_empty() {
+                    self.query_input =
+                        text_editor::Content::with_text(&format!("{{\n  {selection}\n}}"));
                 } else {
-                    let insert_pos = query.rfind('}').unwrap_or(query.len());
-                    let before = &query[..insert_pos];
-                    let after = &query[insert_pos..];
-                    format!("{before}  {fragment}\n{after}")
-                };
-
-                self.query_input = text_editor::Content::with_text(&new_query);
+                    let mut cursor = self.query_input.cursor();
+                    if cursor.position.line == 0 && cursor.position.column == 0 {
+                        if let Some(first_line) = query.lines().next() {
+                            let opening = first_line.trim_start();
+                            if opening.starts_with('{') {
+                                cursor.position.column = first_line.len() - opening.len() + 1;
+                            }
+                        }
+                    }
+                    cursor.selection = None;
+                    self.query_input.move_to(cursor);
+                    self.query_input
+                        .perform(text_editor::Action::Edit(text_editor::Edit::Paste(
+                            std::sync::Arc::new(format!("\n  {selection}\n")),
+                        )));
+                }
+                self.query_validation = None;
+                self.autocomplete_suggestions.clear();
+                self.active_tab = TabId::Query;
             }
             Message::TimeoutChanged(secs) => {
                 if let Ok(s) = secs.parse::<u64>() {
@@ -841,6 +894,7 @@ impl GraphQLView {
             Message::StartSubscription => {
                 self.subscription_status = SubscriptionStatus::Connecting;
                 self.subscription_events.clear();
+                self.subscription_dropped_events = 0;
             }
             Message::StopSubscription => {
                 self.subscription_status = SubscriptionStatus::Disconnected;
@@ -848,6 +902,10 @@ impl GraphQLView {
             }
             Message::SubscriptionReady => {
                 self.subscription_status = SubscriptionStatus::Connected;
+            }
+            Message::SubscriptionEventsDropped(count) => {
+                self.subscription_dropped_events =
+                    self.subscription_dropped_events.saturating_add(count);
             }
             Message::SubscriptionDisconnected(reason) => {
                 self.subscription_status = SubscriptionStatus::Disconnected;
@@ -910,106 +968,152 @@ impl GraphQLView {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
+    pub fn view(&self, dark_mode: bool, size: iced::Size) -> Element<'_, Message, Theme, Renderer> {
+        let highlight = self.highlighter_theme.resolve(dark_mode);
         let timeout_value = self.request_config.timeout.as_secs().to_string();
-        let timeout_input = iced::widget::text_input("Timeout", &timeout_value)
-            .on_input(Message::TimeoutChanged)
-            .width(Length::Fixed(60.0))
-            .padding(5);
-
-        const DARK_THEMES: &[highlighter::Theme] = &[
-            highlighter::Theme::SolarizedDark,
-            highlighter::Theme::Base16Mocha,
-            highlighter::Theme::Base16Ocean,
-            highlighter::Theme::Base16Eighties,
-        ];
-
-        let theme_selector = pick_list(
-            DARK_THEMES,
-            Some(self.highlighter_theme),
-            Message::ThemeSelected,
-        )
-        .padding(5);
-
         let is_loading = matches!(self.request_status, RequestStatus::Loading { .. });
 
         let url_bar = row![
-            text("POST").size(14).color(method_color("POST")),
+            text("POST")
+                .size(12)
+                .font(theme::heading_font())
+                .style(|theme| iced::widget::text::Style {
+                    color: Some(theme::palette(theme).method_color("POST"))
+                }),
             text_input("GraphQL endpoint URL", &self.url_input)
                 .on_input(Message::UrlInputChanged)
-                .padding(10),
-            timeout_input,
-            theme_selector,
-            if is_loading {
-                button(row![lucide::loader().size(14), text(" Sending...")].spacing(4))
-            } else {
-                button(row![lucide::send().size(14), text(" Send")].spacing(4))
-                    .on_press(Message::SendRequest)
-            },
-            if self.schema_loading {
-                button(row![lucide::loader().size(14), text(" Loading...")].spacing(4))
-            } else {
-                button(row![lucide::database().size(14), text(" Introspect")].spacing(4))
-                    .on_press(Message::IntrospectSchema)
-            },
-            button(row![lucide::braces().size(14), text(" Prettify")].spacing(4))
-                .on_press(Message::PrettifyQuery),
-            {
-                let save_button: Element<'_, Message, Theme, Renderer> =
-                    button(row![lucide::save().size(14), text(" Save")].spacing(4))
-                        .on_press(Message::ToggleSaveMenu)
-                        .into();
-                if self.show_save_menu {
-                    let menu: Element<'_, Message, Theme, Renderer> = column![
-                        button(text("Save to History").size(12)).on_press(Message::SaveToHistory),
-                        button(text("Save to Collection").size(12))
-                            .on_press(Message::SaveToCollection(0, None)),
-                    ]
-                    .padding(5)
-                    .spacing(2)
-                    .into();
-                    container(column![save_button, menu]).into()
-                } else {
-                    save_button
-                }
-            },
-            {
-                let (sub_label, sub_msg) = match &self.subscription_status {
-                    SubscriptionStatus::Disconnected | SubscriptionStatus::Error(_) => {
-                        (" Subscribe", Message::StartSubscription)
-                    }
-                    SubscriptionStatus::Connecting => (" Connecting...", Message::IntrospectSchema),
-                    SubscriptionStatus::Connected => (" Unsubscribe", Message::StopSubscription),
-                };
-                let sub_button = match &self.subscription_status {
-                    SubscriptionStatus::Disconnected | SubscriptionStatus::Error(_) => {
-                        button(row![lucide::radio().size(14), text(sub_label)].spacing(4))
-                            .on_press(sub_msg)
-                    }
-                    SubscriptionStatus::Connecting => {
-                        button(row![lucide::loader().size(14), text(sub_label)].spacing(4))
-                    }
-                    SubscriptionStatus::Connected => {
-                        button(row![lucide::octagon().size(14), text(sub_label)].spacing(4))
-                            .on_press(sub_msg)
-                            .style(button::danger)
-                    }
-                };
-                sub_button
-            },
+                .on_submit_maybe(
+                    (!is_loading && !self.url_input.trim().is_empty())
+                        .then_some(Message::SendRequest)
+                )
+                .font(iced::Font::MONOSPACE)
+                .size(13)
+                .padding([8, 10])
+                .style(theme::field),
+            button(
+                row![
+                    if is_loading {
+                        lucide::loader().size(14)
+                    } else {
+                        lucide::send().size(14)
+                    },
+                    text(if is_loading { "Sending…" } else { "Send" })
+                        .size(13)
+                        .font(theme::heading_font())
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center)
+            )
+            .padding([8, 12])
+            .style(theme::action_button)
+            .on_press_maybe(
+                (!is_loading && !self.url_input.trim().is_empty()).then_some(Message::SendRequest)
+            ),
         ]
-        .spacing(10)
-        .padding(10)
+        .spacing(8)
+        .align_y(Alignment::Center)
+        .padding([10, 12]);
+
+        let save_button = button(text("Save").size(13))
+            .style(theme::secondary_button)
+            .on_press(Message::ToggleSaveMenu);
+        let save_menu: Element<'_, Message> = if self.show_save_menu {
+            row![
+                button(text("Save to History").size(12))
+                    .style(theme::secondary_button)
+                    .on_press(Message::SaveToHistory),
+                button(text("Save to Collection").size(12))
+                    .style(theme::secondary_button)
+                    .on_press(Message::SaveToCollection(0, None)),
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            iced::widget::Space::new().into()
+        };
+
+        let (sub_label, sub_message) = match &self.subscription_status {
+            SubscriptionStatus::Disconnected | SubscriptionStatus::Error(_) => {
+                ("Subscribe", Some(Message::StartSubscription))
+            }
+            SubscriptionStatus::Connecting => ("Connecting…", None),
+            SubscriptionStatus::Connected => ("Unsubscribe", Some(Message::StopSubscription)),
+        };
+
+        let is_schema = self.active_tab == TabId::Schema;
+        let introspect: Element<'_, Message> = if is_schema {
+            iced::widget::Space::new().into()
+        } else {
+            button(text("Introspect").size(13))
+                .style(theme::secondary_button)
+                .on_press_maybe(
+                    (!self.schema_loading && !self.url_input.trim().is_empty())
+                        .then_some(Message::IntrospectSchema),
+                )
+                .into()
+        };
+        let mut operation_controls = row![
+            text_input("Operation name (optional)", &self.operation_name)
+                .on_input(Message::OperationNameChanged)
+                .padding([6, 8])
+                .size(13)
+                .width(188)
+                .style(theme::field),
+            row![
+                text("Timeout (s)").size(12),
+                text_input("30", &timeout_value)
+                    .on_input(Message::TimeoutChanged)
+                    .width(46)
+                    .size(13)
+                    .padding([6, 7])
+                    .style(theme::field),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            introspect,
+            save_button,
+            button(
+                row![lucide::radio().size(13), text(sub_label).size(13)]
+                    .spacing(5)
+                    .align_y(Alignment::Center)
+            )
+            .style(theme::secondary_button)
+            .on_press_maybe(sub_message),
+        ]
+        .spacing(7)
         .align_y(Alignment::Center);
+        if !is_schema {
+            operation_controls = operation_controls
+                .push(
+                    button(text("Prettify").size(13))
+                        .style(theme::secondary_button)
+                        .on_press(Message::PrettifyQuery),
+                )
+                .push(
+                    pick_list(
+                        theme::CodeTheme::ALL,
+                        Some(self.highlighter_theme),
+                        Message::ThemeSelected,
+                    )
+                    .text_size(12)
+                    .padding([6, 7])
+                    .style(theme::picker),
+                );
+        }
 
         let query_tab = {
             let editor = text_editor(&self.query_input)
                 .on_action(Message::QueryChanged)
-                .highlight("graphql", self.highlighter_theme);
-            let context_menu = ContextMenu::new(scrollable(editor), || {
+                .highlight("graphql", highlight)
+                .font(iced::Font::MONOSPACE)
+                .size(13)
+                .padding(10)
+                .style(theme::code_editor(highlight))
+                .height(Length::Fill);
+            let context_menu = ContextMenu::new(editor, || {
                 column![
                     button(row![lucide::copy().size(12), text(" Copy Query")].spacing(4))
-                        .on_press(Message::CopyBody),
+                        .on_press(Message::CopyQuery),
                     button(row![lucide::check().size(12), text(" Validate")].spacing(4))
                         .on_press(Message::ValidateQuery),
                 ]
@@ -1029,20 +1133,17 @@ impl GraphQLView {
                         let s = suggestion.clone();
                         suggestions_list = suggestions_list.push(
                             button(text(suggestion.clone()).size(12))
+                                .style(theme::selectable_button(false))
                                 .on_press(Message::AutocompleteSelected(s))
                                 .width(Length::Fill),
                         );
                     }
                     let suggestions_popup =
-                        container(scrollable(suggestions_list).height(Length::Fixed(150.0)))
+                        container(scrollable(suggestions_list).height(Length::Shrink))
+                            .max_height((size.height * 0.15).clamp(55.0, 128.0))
                             .padding(4)
-                            .style(move |_: &Theme| iced::widget::container::Style {
-                                background: Some(iced::Color::from_rgb(0.15, 0.15, 0.2).into()),
-                                border: iced::Border::default()
-                                    .rounded(4)
-                                    .color(iced::Color::from_rgb(0.3, 0.3, 0.4)),
-                                ..iced::widget::container::Style::default()
-                            });
+                            .width(Length::Fill)
+                            .style(theme::card);
 
                     column![context_menu, suggestions_popup]
                         .width(Length::Fill)
@@ -1059,23 +1160,35 @@ impl GraphQLView {
         let variables_tab = {
             let editor = text_editor(&self.variables_input)
                 .on_action(Message::VariablesChanged)
-                .highlight("json", self.highlighter_theme);
-            container(scrollable(editor))
+                .highlight("json", highlight)
+                .font(iced::Font::MONOSPACE)
+                .size(13)
+                .padding(10)
+                .style(theme::code_editor(highlight))
+                .height(Length::Fill);
+            container(editor)
                 .padding(5)
                 .width(Length::Fill)
                 .height(Length::Fill)
         };
 
-        let headers_tab = container(self.headers_editor.view().map(Message::HeadersEditor))
-            .padding(10)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let headers_tab = container(
+            scrollable(self.headers_editor.view().map(Message::HeadersEditor)).height(Length::Fill),
+        )
+        .padding(10)
+        .width(Length::Fill)
+        .height(Length::Fill);
 
         let auth_tab = container(self.create_auth_tab_content())
             .padding(10)
             .width(Length::Fill)
             .height(Length::Fill);
 
+        let schema_tab = if is_schema {
+            self.create_schema_tab(size.width)
+        } else {
+            iced::widget::Space::new().into()
+        };
         let tabs = Tabs::new(Message::TabSelected)
             .push(TabId::Query, TabLabel::Text("Query".to_string()), query_tab)
             .push(
@@ -1090,24 +1203,94 @@ impl GraphQLView {
             )
             .push(
                 TabId::Authorization,
-                TabLabel::Text("Authorization".to_string()),
+                TabLabel::Text("Auth".to_string()),
                 auth_tab,
             )
             .push(
                 TabId::Schema,
                 TabLabel::Text("Schema".to_string()),
-                self.create_schema_tab(),
+                schema_tab,
             )
             .set_active_tab(&self.active_tab)
+            .tab_bar_style(theme::tabs)
+            .tab_bar_width(Length::Fixed(430.0))
+            .tab_label_padding([7, 5])
+            .tab_label_spacing(4)
+            .text_size(12.0)
             .width(Length::Fill)
-            .height(Length::Fixed(300.0));
+            .height(Length::FillPortion(if is_schema { 8 } else { 5 }));
+
+        let validation_indicator: Element<'_, Message, Theme, Renderer> =
+            match &self.query_validation {
+                Some(Ok(())) => text("Valid")
+                    .size(12)
+                    .color(Color::from_rgb(0.2, 0.7, 0.3))
+                    .into(),
+                Some(Err(e)) => text(e.to_string())
+                    .size(12)
+                    .color(Color::from_rgb(0.8, 0.2, 0.2))
+                    .into(),
+                None => column![].into(),
+            };
+
+        let graphql_warning: Element<'_, Message, Theme, Renderer> = {
+            let has_auth = !matches!(self.auth, crate::data::auth::Auth::None);
+            let is_http = self.url_input.starts_with("http://");
+            if is_http && has_auth {
+                container(
+                    row![
+                        lucide::triangle_alert()
+                            .size(14)
+                            .color(Color::from_rgb(1.0, 0.8, 0.0)),
+                        text("Warning: Sending credentials over plaintext HTTP")
+                            .size(12)
+                            .color(Color::from_rgb(1.0, 0.8, 0.0)),
+                    ]
+                    .spacing(8),
+                )
+                .padding(8)
+                .style(|_theme: &Theme| iced::widget::container::Style {
+                    background: Some(iced::Color::from_rgba(1.0, 0.8, 0.0, 0.15).into()),
+                    border: iced::Border::default()
+                        .color(iced::Color::from_rgba(1.0, 0.8, 0.0, 0.4))
+                        .width(1)
+                        .rounded(4),
+                    ..Default::default()
+                })
+                .into()
+            } else {
+                column![].into()
+            }
+        };
+
+        let main_column = column![
+            url_bar,
+            graphql_warning,
+            container(
+                operation_controls
+                    .push(save_menu)
+                    .push(validation_indicator)
+                    .width(Length::Fill)
+                    .wrap()
+            )
+            .padding(iced::Padding {
+                top: 0.0,
+                right: 12.0,
+                bottom: 7.0,
+                left: 12.0
+            }),
+            tabs,
+        ];
+        if is_schema && !self.schema_show_response {
+            return main_column.width(Length::Fill).height(Length::Fill).into();
+        }
 
         let response_area: Element<Message> = match &self.request_status {
             RequestStatus::Idle => {
                 let placeholder = if let Some(Err(e)) = &self.query_validation {
                     container(
                         column![
-                            text("Enter query and send request.").size(14),
+                            text("Send a query to see the response.").size(13),
                             text(e.to_string())
                                 .size(12)
                                 .color(Color::from_rgb(0.8, 0.2, 0.2)),
@@ -1115,7 +1298,7 @@ impl GraphQLView {
                         .spacing(5),
                     )
                 } else {
-                    container(text("Enter query and send request.").size(14))
+                    container(text("Send a query to see the response.").size(13))
                 };
                 placeholder
                     .width(Length::Fill)
@@ -1167,7 +1350,13 @@ impl GraphQLView {
 
                             let editor = text_editor(highlight_ref)
                                 .on_action(Message::ResponseContentChanged)
-                                .highlight("json", self.highlighter_theme);
+                                .wrapping(iced::widget::text::Wrapping::None)
+                                .highlight("json", highlight)
+                .font(iced::Font::MONOSPACE)
+                .size(13)
+                .padding(10)
+                .style(theme::code_editor(highlight))
+                .height(Length::Fill);
 
                             let truncated_banner = if is_truncated {
                                 Some(
@@ -1199,7 +1388,7 @@ impl GraphQLView {
                                 None
                             };
 
-                            let context_menu = ContextMenu::new(scrollable(editor), || {
+                            let context_menu = ContextMenu::new(editor, || {
                                 column![
                                     button(
                                         row![lucide::copy().size(12), text(" Copy Selection")]
@@ -1232,10 +1421,16 @@ impl GraphQLView {
                         self.create_response_data_view(),
                     )
                     .set_active_tab(&self.active_response_tab)
+                    .tab_bar_style(theme::tabs)
+                    .tab_bar_width(Length::Fixed(225.0))
+                    .tab_label_padding([7, 5])
+                    .tab_label_spacing(4)
+                    .text_size(12.0)
                     .width(Length::Fill)
                     .height(Length::Fill);
 
                 container(response_tabs)
+                    .padding([6, 12])
                     .width(Length::Fill)
                     .height(Length::Fill)
                     .into()
@@ -1250,11 +1445,19 @@ impl GraphQLView {
             }
         };
 
-        let status_text = if let Some(status) = self.status_code {
-            let color = status_color(status);
-            text(format!("  {status}  ")).size(14).color(color)
+        let status_text: Element<'_, Message> = if let Some(status) = self.status_code {
+            container(text(format!("{status} {}", theme::status_label(status))).size(12))
+                .padding([4, 6])
+                .style(move |theme| {
+                    let palette = theme::palette(theme);
+                    container::Style::default()
+                        .background(palette.status_badge_bg(status))
+                        .color(palette.status_color(status))
+                        .border(iced::Border::default().rounded(4))
+                })
+                .into()
         } else {
-            text(String::new()).size(14)
+            iced::widget::Space::new().into()
         };
 
         let save_status: Element<'_, Message, Theme, Renderer> =
@@ -1267,28 +1470,22 @@ impl GraphQLView {
                 column![].into()
             };
 
-        let duration_text = text(format!(
-            "{}ms",
+        let duration_text = text(
             self.response_duration
-                .map_or_else(|| "N/A".to_string(), |d| d.as_millis().to_string())
-        ))
+                .map_or_else(String::new, |d| format!("{d:.2?}")),
+        )
+        .size(12);
+
+        let size_text = text(self.response_size.map_or_else(String::new, |s| {
+            if s > 1024 {
+                format!("{:.1} KB", s as f64 / 1024.0)
+            } else {
+                format!("{s} B")
+            }
+        }))
         .size(14);
 
-        let size_text = text(self.response_size.map_or_else(
-            || "N/A".to_string(),
-            |s| {
-                if s > 1024 {
-                    format!("{:.1} KB", s as f64 / 1024.0)
-                } else {
-                    format!("{s} B")
-                }
-            },
-        ))
-        .size(14);
-
-        let method_label = text("GraphQL")
-            .size(14)
-            .color(Color::from_rgb(0.8, 0.3, 0.6));
+        let response_label = text("Response").size(13).font(theme::heading_font());
 
         let copy_button = if matches!(
             self.request_status,
@@ -1296,6 +1493,7 @@ impl GraphQLView {
         ) {
             Element::from(
                 button(row![lucide::copy().size(14), text(" Copy")].spacing(4))
+                    .style(theme::secondary_button)
                     .on_press(Message::CopyResponse),
             )
         } else {
@@ -1305,112 +1503,49 @@ impl GraphQLView {
         let wrap_toggle: Element<'_, Message, Theme, Renderer> =
             if matches!(self.request_status, RequestStatus::Success) {
                 Element::from(
-                    button(
-                        row![
-                            lucide::wrap_text().size(14),
-                            text(if self.word_wrap {
-                                "Wrap ON"
-                            } else {
-                                "Wrap OFF"
-                            })
-                            .size(11),
-                        ]
-                        .spacing(4),
-                    )
-                    .on_press(Message::ToggleWordWrap),
+                    button(row![lucide::wrap_text().size(14), text("Wrap").size(12),].spacing(4))
+                        .style(theme::selectable_button(self.word_wrap))
+                        .on_press(Message::ToggleWordWrap),
                 )
             } else {
                 Element::from(column![])
             };
 
-        let validation_indicator: Element<'_, Message, Theme, Renderer> =
-            match &self.query_validation {
-                Some(Ok(())) => text("Valid")
-                    .size(12)
-                    .color(Color::from_rgb(0.2, 0.7, 0.3))
-                    .into(),
-                Some(Err(e)) => text(e.to_string())
-                    .size(12)
-                    .color(Color::from_rgb(0.8, 0.2, 0.2))
-                    .into(),
-                None => column![].into(),
-            };
-
-        let operation_name_display: Element<'_, Message, Theme, Renderer> =
-            if self.operation_name.is_empty() {
-                column![].into()
-            } else {
-                text(format!("Op: {}", self.operation_name))
-                    .size(12)
-                    .color(Color::from_rgb(0.5, 0.5, 0.5))
-                    .into()
-            };
-
-        let graphql_warning: Element<'_, Message, Theme, Renderer> = {
-            let has_auth = !matches!(self.auth, crate::data::auth::Auth::None);
-            let is_http = self.url_input.starts_with("http://");
-            if is_http && has_auth {
-                container(
+        main_column
+            .push(rule::horizontal(1).style(theme::divider))
+            .push({
+                let sub_status_text: Element<'_, Message, Theme, Renderer> =
+                    match &self.subscription_status {
+                        SubscriptionStatus::Disconnected => iced::widget::Space::new().into(),
+                        SubscriptionStatus::Connecting => text("Subscription: Connecting...")
+                            .size(12)
+                            .color(Color::from_rgb(0.8, 0.7, 0.1))
+                            .into(),
+                        SubscriptionStatus::Connected => text(format!(
+                            "Subscription: Connected ({} events)",
+                            self.subscription_events.len()
+                        ))
+                        .size(12)
+                        .color(Color::from_rgb(0.2, 0.7, 0.3))
+                        .into(),
+                        SubscriptionStatus::Error(error) => {
+                            text(format!("Subscription error: {error}"))
+                                .size(12)
+                                .color(Color::from_rgb(0.8, 0.2, 0.2))
+                                .into()
+                        }
+                    };
+                let sub_status_text = if self.subscription_dropped_events > 0 {
                     row![
-                        lucide::triangle_alert()
-                            .size(14)
-                            .color(Color::from_rgb(1.0, 0.8, 0.0)),
-                        text("Warning: Sending credentials over plaintext HTTP")
-                            .size(12)
-                            .color(Color::from_rgb(1.0, 0.8, 0.0)),
+                        sub_status_text,
+                        text(format!("Dropped: {}", self.subscription_dropped_events))
+                            .size(11)
+                            .color(Color::from_rgb(0.95, 0.65, 0.15))
                     ]
-                    .spacing(8),
-                )
-                .padding(8)
-                .style(|_theme: &Theme| iced::widget::container::Style {
-                    background: Some(iced::Color::from_rgba(1.0, 0.8, 0.0, 0.15).into()),
-                    border: iced::Border::default()
-                        .color(iced::Color::from_rgba(1.0, 0.8, 0.0, 0.4))
-                        .width(1)
-                        .rounded(4),
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                column![].into()
-            }
-        };
-
-        let main_column = column![
-            url_bar,
-            graphql_warning,
-            row![
-                text_input("Operation name (optional)", &self.operation_name)
-                    .on_input(Message::OperationNameChanged)
-                    .padding(8)
-                    .width(Length::Fixed(200.0)),
-                validation_indicator,
-                operation_name_display,
-            ]
-            .spacing(10)
-            .padding(10)
-            .align_y(Alignment::Center),
-            tabs,
-            rule::horizontal(10),
-            {
-                let sub_status_text = match &self.subscription_status {
-                    SubscriptionStatus::Disconnected => text("Subscription: Disconnected")
-                        .size(12)
-                        .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                    SubscriptionStatus::Connecting => text("Subscription: Connecting...")
-                        .size(12)
-                        .color(Color::from_rgb(0.8, 0.7, 0.1)),
-                    SubscriptionStatus::Connected => text(format!(
-                        "Subscription: Connected ({} events)",
-                        self.subscription_events.len()
-                    ))
-                    .size(12)
-                    .color(Color::from_rgb(0.2, 0.7, 0.3)),
-                    SubscriptionStatus::Error(error) => {
-                        text(format!("Subscription error: {error}"))
-                            .size(12)
-                            .color(Color::from_rgb(0.8, 0.2, 0.2))
-                    }
+                    .spacing(10)
+                    .into()
+                } else {
+                    sub_status_text
                 };
                 let event_count = self.subscription_events.len();
                 let sub_events_display: Element<'_, Message, Theme, Renderer> = if event_count > 0 {
@@ -1428,422 +1563,36 @@ impl GraphQLView {
                             .color(Color::from_rgb(0.6, 0.6, 0.6)),
                         );
                     }
-                    scrollable(events_list).height(Length::Fixed(120.0)).into()
+                    scrollable(events_list).height(Length::Fixed(66.0)).into()
                 } else {
                     column![].into()
                 };
                 column![sub_status_text, sub_events_display].spacing(4)
-            },
-            column![
-                row![
-                    method_label,
-                    status_text,
-                    duration_text,
-                    text(" | ").size(14),
-                    size_text,
-                    save_status,
-                    row![copy_button, wrap_toggle].align_y(Alignment::Center),
-                ]
-                .spacing(10)
-                .padding(10)
-                .align_y(Alignment::Center),
-                response_area,
-            ]
-            .height(Length::Fill),
-        ]
-        .align_x(Alignment::Center);
-
-        scrollable(main_column).into()
-    }
-
-    fn create_schema_tab(&self) -> Element<'_, Message, Theme, Renderer> {
-        let search_bar = text_input("Search types...", &self.schema_search)
-            .on_input(Message::SchemaSearchChanged)
-            .padding(8);
-
-        let introspect_button = if self.schema_loading {
-            button(text("Loading schema...").size(12))
-        } else {
-            button(row![lucide::refresh_cw().size(12), text(" Fetch Schema")].spacing(4))
-                .on_press(Message::IntrospectSchema)
-        };
-
-        let header = row![search_bar, introspect_button]
-            .spacing(10)
-            .align_y(Alignment::Center);
-
-        let content: Element<Message> = if self.schema_loading {
-            container(text("Loading schema...").size(14))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_x(Alignment::Center)
-                .align_y(Alignment::Center)
-                .into()
-        } else if let Some(schema) = &self.schema {
-            let mut types_list = column![].spacing(2);
-
-            let filtered_types: Vec<&SchemaType> = if self.schema_search.is_empty() {
-                schema.types.iter().collect()
-            } else {
-                let search_lower = self.schema_search.to_lowercase();
-                schema
-                    .types
-                    .iter()
-                    .filter(|t| t.name.to_lowercase().contains(&search_lower))
-                    .collect()
-            };
-
-            for schema_type in &filtered_types {
-                let kind_color = match schema_type.kind {
-                    TypeKind::Object => Color::from_rgb(0.2, 0.6, 0.9),
-                    TypeKind::Interface => Color::from_rgb(0.5, 0.3, 0.8),
-                    TypeKind::Enum => Color::from_rgb(0.9, 0.6, 0.1),
-                    TypeKind::InputObject => Color::from_rgb(0.3, 0.7, 0.4),
-                    TypeKind::Scalar => Color::from_rgb(0.6, 0.6, 0.6),
-                    TypeKind::Union => Color::from_rgb(0.8, 0.4, 0.6),
-                    _ => Color::from_rgb(0.5, 0.5, 0.5),
-                };
-
-                let mut type_col = column![].spacing(1);
-                type_col = type_col.push(
-                    row![
-                        text(format!("[{}]", schema_type.kind))
-                            .size(11)
-                            .color(kind_color),
-                        text(&schema_type.name).size(13),
-                    ]
-                    .spacing(5),
-                );
-
-                if let Some(desc) = &schema_type.description {
-                    if !desc.is_empty() {
-                        let truncated: String = desc.chars().take(60).collect();
-                        let suffix = if desc.len() > 60 { "..." } else { "" };
-                        type_col = type_col.push(
-                            text(format!("{truncated}{suffix}"))
-                                .size(10)
-                                .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                        );
-                    }
-                }
-
-                let is_selected = self
-                    .schema_selected_type
-                    .as_ref()
-                    .is_some_and(|s| s == &schema_type.name);
-
-                let item = if is_selected {
-                    button(type_col).on_press(Message::SchemaTypeSelected(String::new()))
-                } else {
-                    button(type_col).on_press(Message::SchemaTypeSelected(schema_type.name.clone()))
-                };
-
-                types_list = types_list.push(item.padding(4));
-            }
-
-            let type_list_scroll = scrollable(types_list).height(Length::Fill);
-
-            let detail_panel: Element<Message> = if let Some(selected_name) =
-                &self.schema_selected_type
-            {
-                if let Some(selected_type) = schema.types.iter().find(|t| &t.name == selected_name)
-                {
-                    let mut detail = column![].spacing(5);
-
-                    detail = detail.push(
-                        row![
-                            text(format!("[{}]", selected_type.kind))
-                                .size(14)
-                                .color(Color::from_rgb(0.2, 0.6, 0.9)),
-                            text(&selected_type.name).size(16),
-                        ]
-                        .spacing(8),
-                    );
-
-                    if let Some(desc) = &selected_type.description {
-                        if !desc.is_empty() {
-                            detail = detail.push(
-                                text(desc.clone())
-                                    .size(12)
-                                    .color(Color::from_rgb(0.6, 0.6, 0.6)),
-                            );
-                        }
-                    }
-
-                    if !selected_type.fields.is_empty() {
-                        detail = detail.push(rule::horizontal(5));
-                        detail = detail.push(
-                            text(format!("Fields ({}):", selected_type.fields.len()))
-                                .size(13)
-                                .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                        );
-                        for field in &selected_type.fields {
-                            let mut field_col = column![].spacing(2);
-
-                            let field_name_row = row![
-                                button(
-                                    text(&field.name)
-                                        .size(12)
-                                        .color(Color::from_rgb(0.2, 0.8, 0.9))
-                                )
-                                .on_press(Message::InsertFieldIntoQuery(
-                                    field.name.clone(),
-                                    field
-                                        .args
-                                        .iter()
-                                        .map(|a| (a.name.clone(), a.arg_type.clone()))
-                                        .collect(),
-                                    field.return_type.clone(),
-                                ))
-                                .padding(0),
-                                text(": ").size(12).color(Color::from_rgb(0.5, 0.5, 0.5)),
-                                text(&field.return_type)
-                                    .size(12)
-                                    .color(Color::from_rgb(0.2, 0.6, 0.9)),
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center);
-
-                            if field.is_deprecated {
-                                let deprecation_text = match &field.deprecation_reason {
-                                    Some(reason) if !reason.is_empty() => {
-                                        format!(" [deprecated: {reason}]")
-                                    }
-                                    _ => " [deprecated]".to_string(),
-                                };
-                                let field_name_row = field_name_row.push(
-                                    text(deprecation_text)
-                                        .size(10)
-                                        .color(Color::from_rgb(0.8, 0.4, 0.1)),
-                                );
-                                field_col = field_col.push(field_name_row);
-                            } else {
-                                field_col = field_col.push(field_name_row);
-                            }
-
-                            if let Some(desc) = &field.description {
-                                if !desc.is_empty() {
-                                    field_col = field_col.push(
-                                        text(format!("  {desc}"))
-                                            .size(10)
-                                            .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                                    );
-                                }
-                            }
-
-                            if !field.args.is_empty() {
-                                let mut args_col = column![].spacing(1);
-                                for arg in &field.args {
-                                    let mut arg_row = row![
-                                        text(&arg.name)
-                                            .size(10)
-                                            .color(Color::from_rgb(0.7, 0.5, 0.9)),
-                                        text(": ").size(10).color(Color::from_rgb(0.5, 0.5, 0.5)),
-                                        text(&arg.arg_type)
-                                            .size(10)
-                                            .color(Color::from_rgb(0.2, 0.6, 0.9)),
-                                    ]
-                                    .spacing(2);
-
-                                    if let Some(default) = &arg.default_value {
-                                        arg_row = arg_row.push(
-                                            text(format!(" = {default}"))
-                                                .size(10)
-                                                .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                                        );
-                                    }
-
-                                    if let Some(desc) = &arg.description {
-                                        if !desc.is_empty() {
-                                            arg_row = arg_row.push(
-                                                text(format!("  ({desc})"))
-                                                    .size(9)
-                                                    .color(Color::from_rgb(0.4, 0.4, 0.4)),
-                                            );
-                                        }
-                                    }
-
-                                    args_col = args_col.push(arg_row);
-                                }
-                                field_col = field_col.push(container(args_col).padding(12));
-                            }
-
-                            detail = detail.push(field_col);
-                        }
-                    }
-
-                    if !selected_type.input_fields.is_empty() {
-                        detail = detail.push(rule::horizontal(5));
-                        detail = detail.push(
-                            text(format!(
-                                "Input Fields ({}):",
-                                selected_type.input_fields.len()
-                            ))
-                            .size(13)
-                            .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                        );
-                        for field in &selected_type.input_fields {
-                            let mut field_col = column![].spacing(1);
-                            field_col = field_col.push(
-                                row![
-                                    text(&field.name).size(12),
-                                    text(": ").size(12).color(Color::from_rgb(0.5, 0.5, 0.5)),
-                                    text(&field.field_type)
-                                        .size(12)
-                                        .color(Color::from_rgb(0.2, 0.6, 0.9)),
-                                ]
-                                .spacing(4),
-                            );
-                            if let Some(desc) = &field.description {
-                                if !desc.is_empty() {
-                                    field_col = field_col.push(
-                                        text(format!("  {desc}"))
-                                            .size(10)
-                                            .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                                    );
-                                }
-                            }
-                            if let Some(default) = &field.default_value {
-                                field_col = field_col.push(
-                                    text(format!("  Default: {default}"))
-                                        .size(10)
-                                        .color(Color::from_rgb(0.4, 0.4, 0.4)),
-                                );
-                            }
-                            detail = detail.push(field_col);
-                        }
-                    }
-
-                    if !selected_type.enum_values.is_empty() {
-                        detail = detail.push(rule::horizontal(5));
-                        detail = detail.push(
-                            text("Enum Values:")
-                                .size(13)
-                                .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                        );
-                        for val in &selected_type.enum_values {
-                            let mut val_row = column![].spacing(1);
-                            let mut val_text = row![text(&val.name).size(12)].spacing(4);
-                            if val.is_deprecated {
-                                let deprecation_text = match &val.deprecation_reason {
-                                    Some(reason) if !reason.is_empty() => {
-                                        format!(" [deprecated: {reason}]")
-                                    }
-                                    _ => " [deprecated]".to_string(),
-                                };
-                                val_text = val_text.push(
-                                    text(deprecation_text)
-                                        .size(10)
-                                        .color(Color::from_rgb(0.8, 0.4, 0.1)),
-                                );
-                            }
-                            val_row = val_row.push(val_text);
-                            if let Some(desc) = &val.description {
-                                if !desc.is_empty() {
-                                    val_row = val_row.push(
-                                        text(format!("  {desc}"))
-                                            .size(10)
-                                            .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                                    );
-                                }
-                            }
-                            detail = detail.push(val_row);
-                        }
-                    }
-
-                    if !selected_type.interfaces.is_empty() {
-                        detail = detail.push(rule::horizontal(5));
-                        detail = detail.push(
-                            text(format!(
-                                "Implements: {}",
-                                selected_type.interfaces.join(", ")
-                            ))
-                            .size(12),
-                        );
-                    }
-
-                    container(scrollable(detail))
-                        .padding(10)
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .into()
-                } else {
-                    container(text("Type not found"))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .align_x(Alignment::Center)
-                        .align_y(Alignment::Center)
-                        .into()
-                }
-            } else if let Some(qt) = &schema.query_type {
-                container(
-                    column![
-                        text("Select a type from the list to view its details.").size(12),
-                        text(format!("Query root: {qt}"))
-                            .size(12)
-                            .color(Color::from_rgb(0.2, 0.6, 0.9),),
-                        {
-                            let mut info = column![].spacing(2);
-                            if let Some(mt) = &schema.mutation_type {
-                                info = info.push(
-                                    text(format!("Mutation root: {mt}"))
-                                        .size(12)
-                                        .color(Color::from_rgb(0.2, 0.6, 0.9)),
-                                );
-                            }
-                            if let Some(st) = &schema.subscription_type {
-                                info = info.push(
-                                    text(format!("Subscription root: {st}"))
-                                        .size(12)
-                                        .color(Color::from_rgb(0.2, 0.6, 0.9)),
-                                );
-                            }
-                            info
-                        },
-                    ]
-                    .spacing(5),
-                )
-                .padding(10)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .into()
-            } else {
-                container(text("Schema loaded but no query type found."))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center)
-                    .into()
-            };
-
-            row![
-                container(type_list_scroll)
-                    .width(Length::FillPortion(1))
-                    .height(Length::Fill),
-                detail_panel
-            ]
-            .spacing(10)
-            .into()
-        } else {
-            container(
+            })
+            .push(
                 column![
-                    text("No schema loaded.").size(14),
-                    text("Click 'Fetch Schema' to introspect the GraphQL endpoint.")
-                        .size(12)
-                        .color(Color::from_rgb(0.5, 0.5, 0.5)),
+                    container(
+                        row![
+                            response_label,
+                            status_text,
+                            duration_text,
+                            size_text,
+                            save_status,
+                            copy_button,
+                            wrap_toggle
+                        ]
+                        .spacing(8)
+                        .width(Length::Fill)
+                        .align_y(Alignment::Center)
+                        .wrap()
+                    )
+                    .width(Length::Fill)
+                    .padding([7, 12])
+                    .style(theme::chrome),
+                    response_area,
                 ]
-                .spacing(5)
-                .align_x(Alignment::Center),
+                .height(Length::FillPortion(if is_schema { 4 } else { 6 })),
             )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(Alignment::Center)
-            .align_y(Alignment::Center)
-            .into()
-        };
-
-        container(column![header, rule::horizontal(5), content].spacing(5))
-            .padding(10)
             .width(Length::Fill)
             .height(Length::Fill)
             .into()

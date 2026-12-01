@@ -6,15 +6,37 @@
 #[derive(Debug, Default)]
 pub struct LineBuffer {
     buffer: Vec<u8>,
+    overflowed: bool,
 }
+
+pub const MAX_SSE_LINE_BYTES: usize = 1024 * 1024;
 
 impl LineBuffer {
     pub fn new() -> Self {
         Self::default()
     }
 
-    pub fn push(&mut self, chunk: &[u8]) {
+    pub fn push(&mut self, chunk: &[u8]) -> bool {
+        if self.overflowed {
+            return false;
+        }
         self.buffer.extend_from_slice(chunk);
+        let mut line_start = 0;
+        let oversized = self.buffer.iter().enumerate().any(|(index, byte)| {
+            if *byte == b'\n' {
+                let too_large = index.saturating_sub(line_start) > MAX_SSE_LINE_BYTES;
+                line_start = index + 1;
+                too_large
+            } else {
+                false
+            }
+        }) || self.buffer.len().saturating_sub(line_start) > MAX_SSE_LINE_BYTES;
+        if oversized {
+            self.buffer.clear();
+            self.overflowed = true;
+            return false;
+        }
+        true
     }
 
     /// Returns the next complete line without the trailing `\n` / `\r\n`.

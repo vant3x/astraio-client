@@ -11,39 +11,54 @@ impl AstraioApp {
             Message::HttpRequestViewMsg(index, msg) => {
                 super::handlers::http_request::handle_http_request_msg(self, index, msg)
             }
+            Message::HttpOperationFinished(operation_id, message) => {
+                if let Some(index) = self
+                    .request_tabs
+                    .iter()
+                    .position(|tab| tab.operation_id == Some(operation_id))
+                {
+                    super::handlers::http_request::handle_http_request_msg(self, index, message)
+                } else {
+                    Task::none()
+                }
+            }
             Message::HttpStreamChunk { stream_id, event } => {
                 use crate::http_client::response::HttpStreamEvent;
-                // Resolve the owning tab from the stream id: a subscription
-                // created before a tab was closed still carries the index it
-                // captured, which no longer matches `request_tabs`.
-                let tab_index = self
-                    .http_stream
-                    .receivers
+                let Some(index) = self
+                    .request_tabs
                     .iter()
-                    .find(|(_, (id, _))| *id == stream_id)
-                    .map(|(index, _)| *index);
-                let Some(tab_index) = tab_index else {
-                    // Receiver already dropped (tab closed / request cancelled).
+                    .position(|tab| tab.operation_id == Some(stream_id))
+                else {
                     return Task::none();
                 };
-                if let Some(view) = self.request_tabs.get_mut(tab_index) {
-                    view.update(http_request_view::Message::StreamEvent(
-                        tab_index,
-                        event.clone(),
-                    ));
-
-                    if matches!(
-                        event,
-                        HttpStreamEvent::StreamComplete { .. } | HttpStreamEvent::StreamError(_)
-                    ) {
-                        self.http_stream.receivers.remove(&tab_index);
+                if self
+                    .http_stream
+                    .receivers
+                    .get(&index)
+                    .is_none_or(|(id, _)| *id != stream_id)
+                {
+                    return Task::none();
+                }
+                match event {
+                    HttpStreamEvent::Finished(result) => {
+                        self.http_stream.receivers.remove(&index);
+                        super::handlers::http_request::handle_http_request_msg(
+                            self,
+                            index,
+                            http_request_view::Message::ResponseReceived(*result, Vec::new()),
+                        )
+                    }
+                    event => {
+                        self.request_tabs[index]
+                            .update(http_request_view::Message::StreamEvent(event));
+                        Task::none()
                     }
                 }
-                Task::none()
             }
             Message::AddRequestTab => {
                 let mut new_view = http_request_view::HttpRequestView {
                     request_config: self.global_config.request_config.clone(),
+                    highlighter_theme: self.app_settings_view.highlighter_theme,
                     sessions: crate::persistence::database::load_sessions(&self.db_conn)
                         .unwrap_or_default(),
                     ..http_request_view::HttpRequestView::default()
@@ -57,11 +72,20 @@ impl AstraioApp {
                 }
                 self.request_tabs.push(new_view);
                 self.active_request_tab_index = self.request_tabs.len() - 1;
-                Task::none()
+                iced::widget::operation::snap_to(
+                    super::view_render::REQUEST_TABS_SCROLL,
+                    iced::widget::scrollable::RelativeOffset::END,
+                )
             }
             Message::CloseRequestTab(index) => {
                 if index < self.request_tabs.len() && self.request_tabs.len() > 1 {
-                    self.request_tabs.remove(index);
+                    let mut closed = self.request_tabs.remove(index);
+                    if let Some(handle) = closed.abort_handle.take() {
+                        handle.abort();
+                    }
+                    if let Some(handle) = closed.stream_abort_handle.take() {
+                        handle.abort();
+                    }
                     self.http_stream.remove_tab(index);
                     if self.active_request_tab_index >= self.request_tabs.len() {
                         self.active_request_tab_index = self.request_tabs.len() - 1;
@@ -75,7 +99,13 @@ impl AstraioApp {
                     let index = self
                         .active_request_tab_index
                         .min(self.request_tabs.len() - 1);
-                    self.request_tabs.remove(index);
+                    let mut closed = self.request_tabs.remove(index);
+                    if let Some(handle) = closed.abort_handle.take() {
+                        handle.abort();
+                    }
+                    if let Some(handle) = closed.stream_abort_handle.take() {
+                        handle.abort();
+                    }
                     self.http_stream.remove_tab(index);
                     if self.active_request_tab_index >= self.request_tabs.len() {
                         self.active_request_tab_index = self.request_tabs.len() - 1;
@@ -138,6 +168,11 @@ impl AstraioApp {
                     View::CookieManager => View::CookieManager,
                     View::AppSettings => View::AppSettings,
                 };
+                Task::none()
+            }
+            Message::CloseWorkspacePanels => {
+                self.show_history = false;
+                self.show_collections = false;
                 Task::none()
             }
             Message::ToggleHistory => {
@@ -261,6 +296,11 @@ impl AstraioApp {
                 // running; with no handles there is nothing to drain.
                 if !self.mock.handles.is_empty() {
                     for handle in self.mock.handles.values() {
+                        self.mock.view.dropped_logs = self.mock.view.dropped_logs.saturating_add(
+                            handle
+                                .dropped_logs
+                                .swap(0, std::sync::atomic::Ordering::Relaxed),
+                        );
                         if let Ok(mut rx) = handle.log_rx.try_lock() {
                             while let Ok(log) = rx.try_recv() {
                                 self.mock.view.logs.push(log);
@@ -334,10 +374,24 @@ impl AstraioApp {
             Message::OAuth2StartAuth(index) => {
                 super::handlers::oauth2::handle_start_auth(self, index)
             }
-            Message::OAuth2AuthComplete(index, result, pkce_verifier) => {
+            Message::OAuth2AuthComplete(tab_id, result, pkce_verifier) => {
+                let Some(index) = self
+                    .request_tabs
+                    .iter()
+                    .position(|tab| tab.tab_id == tab_id)
+                else {
+                    return Task::none();
+                };
                 super::handlers::oauth2::handle_auth_complete(self, index, result, pkce_verifier)
             }
-            Message::OAuth2TokenReceived(index, result) => {
+            Message::OAuth2TokenReceived(tab_id, result) => {
+                let Some(index) = self
+                    .request_tabs
+                    .iter()
+                    .position(|tab| tab.tab_id == tab_id)
+                else {
+                    return Task::none();
+                };
                 super::handlers::oauth2::handle_token_received(self, index, result)
             }
             Message::OAuth2RefreshToken(index) => {
@@ -346,10 +400,24 @@ impl AstraioApp {
             Message::OAuth2StartDeviceAuth(index) => {
                 super::handlers::oauth2::handle_start_device_auth(self, index)
             }
-            Message::OAuth2DeviceAuthReceived(index, result) => {
+            Message::OAuth2DeviceAuthReceived(tab_id, result) => {
+                let Some(index) = self
+                    .request_tabs
+                    .iter()
+                    .position(|tab| tab.tab_id == tab_id)
+                else {
+                    return Task::none();
+                };
                 super::handlers::oauth2::handle_device_auth_received(self, index, result)
             }
-            Message::OAuth2DeviceTokenPoll(index, result) => {
+            Message::OAuth2DeviceTokenPoll(tab_id, result) => {
+                let Some(index) = self
+                    .request_tabs
+                    .iter()
+                    .position(|tab| tab.tab_id == tab_id)
+                else {
+                    return Task::none();
+                };
                 super::handlers::oauth2::handle_device_token_poll(self, index, result)
             }
             Message::OAuth2AutoPollToggle(index, enabled) => {
@@ -369,11 +437,10 @@ impl AstraioApp {
                 }
                 Task::none()
             }
-            Message::WsSendFromKeyboard => {
-                Self::send_ws_message(&mut self.websocket_view);
-                Task::none()
-            }
             Message::SendActiveRequest => {
+                if self.current_view != View::Main {
+                    return Task::none();
+                }
                 match self.active_protocol {
                     Protocol::WebSocket => {
                         Self::send_ws_message(&mut self.websocket_view);

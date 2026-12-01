@@ -15,13 +15,15 @@ pub fn create_collection(
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
     let secret_keys_json = serde_json::to_value(&secret_keys)
         .map_err(|e| rusqlite::Error::InvalidParameterName(e.to_string()))?;
+    let revision = format!("{:032x}", rand::random::<u128>());
     conn.execute(
-        "INSERT INTO collections (name, description, variables, secret_keys) VALUES (?1, ?2, ?3, ?4)",
+        "INSERT INTO collections (name, description, variables, secret_keys, keyring_revision) VALUES (?1, ?2, ?3, ?4, ?5)",
         params![
             name,
             description,
             &variables_json.to_string(),
-            &secret_keys_json.to_string()
+            &secret_keys_json.to_string(),
+            revision,
         ],
     )?;
     let id = conn.last_insert_rowid();
@@ -39,12 +41,13 @@ pub fn create_collection(
         sort_order: max_order + 1,
         variables,
         secret_keys,
+        keyring_revision: Some(revision),
     })
 }
 
 pub fn get_collections(conn: &Connection) -> Result<Vec<Collection>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, sort_order, variables, secret_keys FROM collections ORDER BY sort_order, name",
+        "SELECT id, name, description, sort_order, variables, secret_keys, keyring_revision FROM collections ORDER BY sort_order, name",
     )?;
     let rows = stmt.query_map([], |row| {
         let variables_json: String = row.get(4)?;
@@ -59,6 +62,7 @@ pub fn get_collections(conn: &Connection) -> Result<Vec<Collection>> {
             sort_order: row.get(3)?,
             variables,
             secret_keys,
+            keyring_revision: row.get(6)?,
         })
     })?;
     rows.collect()
@@ -155,7 +159,11 @@ pub fn save_collection_request(
     let headers: Vec<(String, String)> = params
         .headers
         .iter()
-        .filter(|(name, _)| !redact::is_sensitive_header_name(name))
+        .filter(|(name, value)| {
+            !redact::is_sensitive_header_name(name)
+                || redact::credential_reference(value)
+                || redact::is_redacted(value)
+        })
         .cloned()
         .collect();
     let headers_json = serde_json::to_string(&headers)
@@ -212,6 +220,80 @@ pub fn save_collection_request(
     })
 }
 
+pub fn update_collection_request(
+    conn: &Connection,
+    id: i32,
+    request: &SaveRequestParams,
+) -> Result<()> {
+    let headers: Vec<_> = request
+        .headers
+        .iter()
+        .filter(|(name, value)| {
+            !redact::is_sensitive_header_name(name)
+                || redact::credential_reference(value)
+                || redact::is_redacted(value)
+        })
+        .collect();
+    let to_sql_error =
+        |error: serde_json::Error| rusqlite::Error::ToSqlConversionFailure(Box::new(error));
+    let headers_json = serde_json::to_string(&headers).map_err(to_sql_error)?;
+    let params_json = serde_json::to_string(&request.params).map_err(to_sql_error)?;
+    let count = conn.execute(
+        "UPDATE collection_requests SET method = ?1, url = ?2, headers = ?3, body = ?4,
+         body_type = ?5, auth_type = ?6, auth_data = ?7, params = ?8, config_json = ?9, scripts = ?10
+         WHERE id = ?11",
+        params![request.method, request.url, headers_json, request.body, request.body_type.to_string(),
+            request.auth_type.to_string(), request.auth_data, params_json, request.config_json, request.scripts, id],
+    )?;
+    if count == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    Ok(())
+}
+
+/// Runs root requests first, then each branch in the saved folder order.
+pub fn get_collection_run_requests(
+    conn: &Connection,
+    collection_id: i32,
+) -> Result<Vec<CollectionRequest>> {
+    let folders = get_folders(conn, collection_id)?;
+    let mut children = std::collections::HashMap::<_, Vec<_>>::new();
+    for folder in folders {
+        children
+            .entry(folder.parent_folder_id)
+            .or_default()
+            .push(Some(folder.id));
+    }
+    let mut by_folder = std::collections::HashMap::<_, Vec<_>>::new();
+    for request in get_all_collection_requests(conn, collection_id)? {
+        by_folder
+            .entry(request.folder_id)
+            .or_default()
+            .push(request);
+    }
+    let mut pending_folders = vec![None];
+    let mut requests = Vec::new();
+    while let Some(parent) = pending_folders.pop() {
+        requests.extend(by_folder.remove(&parent).unwrap_or_default());
+        if let Some(branches) = children.remove(&parent) {
+            pending_folders.extend(branches.into_iter().rev());
+        }
+    }
+    Ok(requests)
+}
+
+pub fn get_all_collection_requests(
+    conn: &Connection,
+    collection_id: i32,
+) -> Result<Vec<CollectionRequest>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, collection_id, folder_id, name, method, url, headers, body, body_type, auth_type, auth_data, params, config_json, scripts, sort_order
+         FROM collection_requests WHERE collection_id = ?1 ORDER BY sort_order, id",
+    )?;
+    let rows = stmt.query_map([collection_id], parse_collection_request)?;
+    rows.collect()
+}
+
 pub fn get_collection_requests(
     conn: &Connection,
     collection_id: i32,
@@ -223,13 +305,6 @@ pub fn get_collection_requests(
     let rows = stmt.query_map(params![collection_id, folder_id], |row| {
         parse_collection_request(row)
     })?;
-    rows.collect()
-}
-
-/// Ids of every request in a collection, including those inside folders.
-pub fn get_collection_request_ids(conn: &Connection, collection_id: i32) -> Result<Vec<i32>> {
-    let mut stmt = conn.prepare("SELECT id FROM collection_requests WHERE collection_id = ?1")?;
-    let rows = stmt.query_map([collection_id], |row| row.get(0))?;
     rows.collect()
 }
 
@@ -275,7 +350,7 @@ pub fn get_collection_request_by_id(
 #[allow(dead_code)]
 pub fn get_collection_by_id(conn: &Connection, id: i32) -> Result<Option<Collection>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, sort_order, variables, secret_keys FROM collections WHERE id = ?1",
+        "SELECT id, name, description, sort_order, variables, secret_keys, keyring_revision FROM collections WHERE id = ?1",
     )?;
     let mut rows = stmt.query_map([id], |row| {
         let variables_json: String = row.get(4)?;
@@ -290,6 +365,7 @@ pub fn get_collection_by_id(conn: &Connection, id: i32) -> Result<Option<Collect
             sort_order: row.get(3)?,
             variables,
             secret_keys,
+            keyring_revision: row.get(6)?,
         })
     })?;
     match rows.next() {
@@ -301,7 +377,7 @@ pub fn get_collection_by_id(conn: &Connection, id: i32) -> Result<Option<Collect
 #[allow(dead_code)]
 pub fn get_collection_by_name(conn: &Connection, name: &str) -> Result<Option<Collection>> {
     let mut stmt = conn.prepare(
-        "SELECT id, name, description, sort_order, variables, secret_keys FROM collections WHERE name = ?1",
+        "SELECT id, name, description, sort_order, variables, secret_keys, keyring_revision FROM collections WHERE name = ?1",
     )?;
     let mut rows = stmt.query_map([name], |row| {
         let variables_json: String = row.get(4)?;
@@ -316,6 +392,7 @@ pub fn get_collection_by_name(conn: &Connection, name: &str) -> Result<Option<Co
             sort_order: row.get(3)?,
             variables,
             secret_keys,
+            keyring_revision: row.get(6)?,
         })
     })?;
     match rows.next() {

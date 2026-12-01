@@ -1,8 +1,9 @@
 use crate::ai::types::{AiChatMessage, AiRole};
-use crate::http_client::request::{HttpMethod, HttpRequest};
+use crate::http_client::request::HttpRequest;
 use crate::http_client::response::HttpResponse;
 use crate::persistence::redact::{
-    is_sensitive_header_name, redact_json, redact_secret_values, redact_url,
+    credential_header_values, is_sensitive_header_name, redact_json, redact_secret_values,
+    redact_url,
 };
 
 const MAX_REQUEST_BODY_BYTES: usize = 2_000;
@@ -21,10 +22,12 @@ pub struct AiContext {
     pub request_headers: Vec<(String, String)>,
     pub request_body: Option<String>,
     pub response_status: Option<u16>,
+    pub response_url: Option<String>,
     pub response_headers: Vec<(String, String)>,
     pub response_body: Option<String>,
     pub env_name: Option<String>,
     pub env_vars: Vec<(String, String)>,
+    pub known_secrets: Vec<String>,
 }
 
 impl AiContext {
@@ -56,12 +59,6 @@ impl AiContext {
         self
     }
 
-    pub fn with_request_owned(mut self, method: HttpMethod, url: String) -> Self {
-        self.method = Some(method.to_string());
-        self.url = Some(redact_url(&url));
-        self
-    }
-
     pub fn with_environment_owned(mut self, name: String, vars: Vec<(String, String)>) -> Self {
         self.env_name = Some(name);
         self.env_vars = vars;
@@ -83,8 +80,8 @@ impl AiContext {
             "- Transform data between formats".to_string(),
             String::new(),
             "RESPONSE FORMAT:".to_string(),
-            "- When generating HTTP requests, format as a clear request block with method, URL, \
-             headers, and body"
+            "- Put generated HTTP requests in a fenced http block. Start with METHOD and an absolute URL, \
+             add one header per line, then a blank line before the optional body."
                 .to_string(),
             "- When generating scripts, use valid JavaScript code blocks".to_string(),
             "- When generating mock data, use valid JSON".to_string(),
@@ -100,14 +97,24 @@ impl AiContext {
             parts.push(instructions.to_string());
         }
 
+        let instructions = redact_secret_values(&parts.join("\n"), &self.known_secrets);
+        let context = self.workspace_prompt();
+        if context.is_empty() {
+            instructions
+        } else {
+            format!("{instructions}\n\n{context}")
+        }
+    }
+
+    pub fn workspace_prompt(&self) -> String {
+        let mut parts = Vec::new();
         if self.method.is_some() || self.url.is_some() {
-            parts.push(String::new());
-            parts.push("CURRENT REQUEST CONTEXT:".to_string());
+            parts.push("CURRENT REQUEST DRAFT:".to_string());
             if let Some(method) = &self.method {
                 parts.push(format!("  Method: {method}"));
             }
             if let Some(url) = &self.url {
-                parts.push(format!("  URL: {url}"));
+                parts.push(format!("  URL: {}", redact_url(url)));
             }
 
             if !self.request_headers.is_empty() {
@@ -132,8 +139,11 @@ impl AiContext {
 
         if let Some(status) = self.response_status {
             parts.push(String::new());
-            parts.push("CURRENT RESPONSE CONTEXT:".to_string());
+            parts.push("LATEST HTTP RESPONSE:".to_string());
             parts.push(format!("  Status: {status}"));
+            if let Some(url) = &self.response_url {
+                parts.push(format!("  URL: {}", redact_url(url)));
+            }
 
             if !self.response_headers.is_empty() {
                 parts.push("  Headers:".to_string());
@@ -169,7 +179,7 @@ impl AiContext {
             }
         }
 
-        parts.join("\n")
+        redact_secret_values(&parts.join("\n"), &self.known_secrets)
     }
 
     pub fn build_messages(
@@ -183,10 +193,13 @@ impl AiContext {
             role: AiRole::System,
             content: self.build_system_prompt(custom_instructions),
         });
-        messages.extend(trimmed_history(history));
+        messages.extend(trimmed_history(history).into_iter().map(|mut message| {
+            message.content = redact_secret_values(&message.content, &self.known_secrets);
+            message
+        }));
         messages.push(AiChatMessage {
             role: AiRole::User,
-            content: user_prompt.to_string(),
+            content: redact_secret_values(user_prompt, &self.known_secrets),
         });
         messages
     }
@@ -208,25 +221,21 @@ fn redacted_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
 /// Values a provider could echo back in a body. Redacting by value catches
 /// `token=...` form bodies and plain-text payloads that key-based redaction
 /// cannot see.
-fn secret_values_from_headers(headers: &[(String, String)]) -> Vec<String> {
-    let mut values = Vec::new();
-
-    for (name, value) in headers {
-        if !is_sensitive_header_name(name) || value.len() < 3 {
-            continue;
-        }
-
-        values.push(value.clone());
-        for scheme in ["Bearer ", "bearer ", "Token ", "token "] {
-            if let Some(token) = value.strip_prefix(scheme) {
-                if token.len() >= 3 {
-                    values.push(token.to_string());
-                }
+pub(crate) fn secret_values_from_headers(headers: &[(String, String)]) -> Vec<String> {
+    headers
+        .iter()
+        .filter(|(name, value)| is_sensitive_header_name(name) && value.len() >= 3)
+        .flat_map(|(name, value)| {
+            let mut credentials = credential_header_values(name, value);
+            if let Some((_, token)) = value
+                .split_once(' ')
+                .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("token"))
+            {
+                credentials.push(token.to_owned());
             }
-        }
-    }
-
-    values
+            credentials
+        })
+        .collect()
 }
 
 fn redacted_body(body: &str, max_bytes: usize, secrets: &[String]) -> String {
@@ -297,11 +306,11 @@ mod tests {
 
     #[test]
     fn request_headers_are_redacted_by_name() {
-        let context = AiContext::new().with_request_owned(
-            HttpMethod::Post,
-            "https://example.com/users?token=abc123".into(),
-        );
-        let mut context = context;
+        let mut context = AiContext {
+            method: Some("POST".into()),
+            url: Some("https://example.com/users?token=abc123".into()),
+            ..AiContext::default()
+        };
         context.request_headers = vec![
             ("Authorization".into(), "Bearer super-secret".into()),
             ("Content-Type".into(), "application/json".into()),
@@ -328,6 +337,25 @@ mod tests {
         assert!(!prompt.contains("hunter2"), "{prompt}");
         assert!(!prompt.contains("token-value"), "{prompt}");
         assert!(prompt.contains("__redacted__"));
+    }
+
+    #[test]
+    fn workspace_preview_matches_the_sent_context_with_headers_hidden() {
+        let cookies = vec![("Set-Cookie".into(), "sid=example-secret; Path=/".into())];
+        let context = AiContext {
+            response_status: Some(200),
+            response_url: Some("https://example.com/?token=another-secret".into()),
+            response_body: Some("Session example-secret expired".into()),
+            known_secrets: secret_values_from_headers(&cookies),
+            ..Default::default()
+        };
+        let preview = context.workspace_prompt();
+        let messages = context.build_messages(None, "Explain example-secret", &[]);
+        assert!(messages[0].content.contains(&preview));
+        assert!(preview.contains("Session __redacted__ expired"));
+        assert!(!preview.contains("Set-Cookie"));
+        assert!(!preview.contains("another-secret"));
+        assert!(!messages[1].content.contains("example-secret"));
     }
 
     #[test]

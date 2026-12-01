@@ -6,7 +6,10 @@ astraio-contend-images-brand/
 *.db-journal
 .env
 .idea/
-.DS_Store**/.DS_Store
 .DS_Store
-LICENSING.md
-USAGE.md
+
+# Local notes and drafts
+*.[mM][dD]
+!/README.md
+!/CHANGELOG.md
+!/CONTRIBUTING.md

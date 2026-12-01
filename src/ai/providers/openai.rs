@@ -190,10 +190,9 @@ impl AiProviderAdapter for OpenAiProvider {
             .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
-        let text = response
-            .text()
+        let text = crate::ai::providers::common::read_limited_text(response)
             .await
-            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
+            .map_err(AiProviderError::new)?;
 
         if !status.is_success() {
             return Err(AiProviderError::with_code(
@@ -239,8 +238,7 @@ impl AiProviderAdapter for OpenAiProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response
-                .text()
+            let text = crate::ai::providers::common::read_limited_text(response)
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(AiProviderError::with_code(
@@ -257,7 +255,14 @@ impl AiProviderAdapter for OpenAiProvider {
             let mut usage_sent = false;
             let mut stream = stream;
 
-            while let Some(chunk_result) = stream.next().await {
+            loop {
+                let chunk_result = tokio::select! {
+                    _ = tx.closed() => return,
+                    item = stream.next() => match item {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 let chunk = match chunk_result {
                     Ok(chunk) => chunk,
                     Err(e) => {
@@ -268,7 +273,14 @@ impl AiProviderAdapter for OpenAiProvider {
                     }
                 };
 
-                lines.push(&chunk);
+                if !lines.push(&chunk) {
+                    let _ = tx
+                        .send(AiStreamEvent::Error(
+                            "Provider stream line exceeded the 1 MiB safety limit".to_string(),
+                        ))
+                        .await;
+                    return;
+                }
 
                 while let Some(line) = lines.next_line() {
                     let Some(data) = sse_data(&line) else {
@@ -323,10 +335,9 @@ impl AiProviderAdapter for OpenAiProvider {
             .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
-        let text = response
-            .text()
+        let text = crate::ai::providers::common::read_limited_text(response)
             .await
-            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
+            .map_err(AiProviderError::new)?;
 
         if !status.is_success() {
             return Err(AiProviderError::with_code(
@@ -414,5 +425,70 @@ mod tests {
         assert!(!is_chat_model("text-embedding-3-large"));
         assert!(!is_chat_model("whisper-1"));
         assert!(!is_chat_model("dall-e-3"));
+    }
+
+    #[tokio::test]
+    async fn openai_endpoint_lists_models_and_streams_with_bearer_auth() {
+        use axum::{
+            http::{header, HeaderMap},
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
+        use serde_json::{json, Value};
+
+        const TEST_KEY: &str = "sk-test-local-only";
+        let router = Router::new()
+            .route(
+                "/v1/models",
+                get(|headers: HeaderMap| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TEST_KEY}"));
+                    Json(
+                        json!({"data": [{"id": "gpt-4.1-mini"}, {"id": "text-embedding-3-small"}]}),
+                    )
+                }),
+            )
+            .route(
+                "/v1/chat/completions",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    assert_eq!(headers[header::AUTHORIZATION], format!("Bearer {TEST_KEY}"));
+                    assert_eq!(body["model"], "gpt-4.1-mini");
+                    if body["stream"] == true {
+                        assert_eq!(body["stream_options"]["include_usage"], true);
+                        (
+                            [(header::CONTENT_TYPE, "text/event-stream")],
+                            concat!(
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
+                                "data: {\"usage\":{\"total_tokens\":5}}\n\n",
+                                "data: [DONE]\n\n",
+                            ),
+                        )
+                            .into_response()
+                    } else {
+                        Json(json!({"choices": [{"message": {"content": "OK"}}]})).into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let provider = OpenAiProvider::new(TEST_KEY.into(), base_url);
+
+        assert_eq!(provider.fetch_models().await.unwrap(), ["gpt-4.1-mini"]);
+        assert_eq!(
+            provider
+                .chat(request("gpt-4.1-mini"))
+                .await
+                .unwrap()
+                .content,
+            "OK"
+        );
+        let mut stream = provider.chat_stream(request("gpt-4.1-mini")).await.unwrap();
+        assert!(matches!(stream.recv().await, Some(AiStreamEvent::Delta(text)) if text == "Hello"));
+        assert!(
+            matches!(stream.recv().await, Some(AiStreamEvent::Usage(usage)) if usage.total_tokens == 5)
+        );
+        assert!(stream.recv().await.is_none());
+        server.abort();
     }
 }

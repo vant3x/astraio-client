@@ -55,6 +55,7 @@ pub enum View {
 pub enum Message {
     // HTTP Request tab messages
     HttpRequestViewMsg(usize, http_request_view::Message),
+    HttpOperationFinished(u64, http_request_view::Message),
     AddRequestTab,
     CloseRequestTab(usize),
     CloseActiveRequestTab,
@@ -80,6 +81,7 @@ pub enum Message {
     HistorySaved(Result<crate::persistence::database::RequestHistoryEntry, String>),
     HistorySearchDebounced,
     ToggleHistory,
+    CloseWorkspacePanels,
 
     // Collection messages
     CollectionMsg(collection_view::Message),
@@ -90,13 +92,12 @@ pub enum Message {
     WsEvent(crate::protocols::websocket::WsEvent),
     WsConnected(
         WsSender,
-        Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::protocols::websocket::WsEvent>>>>,
+        Arc<Mutex<Option<mpsc::Receiver<crate::protocols::websocket::WsEvent>>>>,
         Option<mpsc::UnboundedSender<()>>,
         Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
         Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
         Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     ),
-    WsSendFromKeyboard,
 
     // GraphQL messages
     GraphQLMsg(graphql_view::Message),

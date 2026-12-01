@@ -38,8 +38,12 @@ pub fn delete_and_refresh(conn: &Connection, id: i32) -> Result<Vec<Collection>,
 // SQLite: values are stored in the OS keyring under `collection:col_vars_<id>:<key>`
 // and blanked in the database row. `get_all_secure` fills them back in memory.
 
-pub fn secret_identifier(collection_id: i32) -> String {
-    format!("col_vars_{collection_id}")
+pub fn secret_identifier(collection: &Collection) -> String {
+    let id = collection.id;
+    collection.keyring_revision.as_ref().map_or_else(
+        || format!("col_vars_{id}"),
+        |revision| format!("col_vars_{id}_{revision}"),
+    )
 }
 
 fn stripped_variables(
@@ -70,7 +74,7 @@ pub fn restore_collection_secrets(store: &SecretStore, collection: &mut Collecti
         return;
     }
     for (key, value) in
-        store.load_named_secrets("collection", &secret_identifier(collection.id), &missing)
+        store.load_named_secrets("collection", &secret_identifier(collection), &missing)
     {
         if let Some((_, entry)) = collection.variables.iter_mut().find(|(k, _)| *k == key) {
             *entry = value;
@@ -96,7 +100,10 @@ pub fn update_variables_secure(
     variables: &[(String, String)],
     secret_keys: &[String],
 ) -> Result<(), AppError> {
-    let identifier = secret_identifier(collection_id);
+    let Some(mut collection) = database::get_collection_by_id(conn, collection_id)? else {
+        return Ok(());
+    };
+    let identifier = secret_identifier(&collection);
 
     let secrets: Vec<(String, String)> = variables
         .iter()
@@ -107,14 +114,13 @@ pub fn update_variables_secure(
 
     // Drop keyring entries that are no longer referenced: keys untoggled since
     // the last save plus secret keys the user emptied.
-    if let Some(previous) = database::get_collection_by_id(conn, collection_id)? {
-        let stale: Vec<String> = previous
-            .secret_keys
-            .into_iter()
-            .filter(|key| !secret_keys.contains(key))
-            .collect();
-        store.delete_named_secrets("collection", &identifier, &stale);
-    }
+    let stale = collection
+        .secret_keys
+        .iter()
+        .filter(|key| !secret_keys.contains(key))
+        .cloned()
+        .collect::<Vec<_>>();
+    store.delete_named_secrets("collection", &identifier, &stale);
     let emptied: Vec<String> = variables
         .iter()
         .filter(|(key, value)| value.is_empty() && secret_keys.contains(key))
@@ -122,11 +128,9 @@ pub fn update_variables_secure(
         .collect();
     store.delete_named_secrets("collection", &identifier, &emptied);
 
-    if let Some(mut collection) = database::get_collection_by_id(conn, collection_id)? {
-        collection.variables = stripped_variables(variables, secret_keys);
-        collection.secret_keys = secret_keys.to_vec();
-        update(conn, &collection)?;
-    }
+    collection.variables = stripped_variables(variables, secret_keys);
+    collection.secret_keys = secret_keys.to_vec();
+    update(conn, &collection)?;
     Ok(())
 }
 
@@ -136,21 +140,43 @@ pub fn delete_and_refresh_secure(
     store: &SecretStore,
     id: i32,
 ) -> Result<Vec<Collection>, AppError> {
-    let secret_keys = database::get_collection_by_id(conn, id)?
-        .map(|c| c.secret_keys)
-        .unwrap_or_default();
-    store.delete_named_secrets("collection", &secret_identifier(id), &secret_keys);
-
-    // Requests are removed by the database cascade; clear their keyring
-    // entries too so auth/proxy secrets do not linger.
-    if let Ok(request_ids) = database::get_collection_request_ids(conn, id) {
-        for request_id in request_ids {
-            store.delete_request_secrets(&format!("req_{request_id}"));
-        }
-    }
-
+    let collection = database::get_collection_by_id(conn, id)?;
+    let requests = database::get_collection_run_requests(conn, id)?;
     delete(conn, id)?;
+    if let Some(collection) = collection {
+        store.delete_named_secrets(
+            "collection",
+            &secret_identifier(&collection),
+            &collection.secret_keys,
+        );
+    }
+    for request in requests {
+        clear_saved_request_secrets(store, &request);
+    }
     get_all_secure(conn, store)
+}
+
+pub fn clear_saved_request_secrets(store: &SecretStore, request: &CollectionRequest) {
+    let config: crate::http_client::config::RequestConfig = request
+        .config_json
+        .as_deref()
+        .and_then(|raw| serde_json::from_str(raw).ok())
+        .unwrap_or_default();
+    let identifier = config.request_keyring_id(request.id);
+    if request.auth_data.is_some() || request.config_json.is_some() {
+        store.delete_request_secrets(&identifier);
+    }
+    let fields: Vec<_> = request
+        .headers
+        .iter()
+        .chain(&request.params)
+        .filter_map(|(_, value)| {
+            value
+                .strip_prefix(crate::services::request_restoration::SECRET_FIELD_PREFIX)
+                .map(str::to_owned)
+        })
+        .collect();
+    store.delete_named_secrets("request_field", &identifier, &fields);
 }
 
 pub fn rename(conn: &Connection, collection: &Collection, new_name: &str) -> Result<(), AppError> {
@@ -281,7 +307,8 @@ mod tests {
                 description TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 variables TEXT NOT NULL DEFAULT '[]',
-                secret_keys TEXT NOT NULL DEFAULT '[]'
+                secret_keys TEXT NOT NULL DEFAULT '[]',
+                keyring_revision TEXT
             )",
             [],
         )

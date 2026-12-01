@@ -1,9 +1,9 @@
-use crate::http_client::config::RequestConfig;
-use crate::http_client::request::{HttpMethod, HttpRequest};
-use crate::persistence::database::CollectionRequest;
+use crate::persistence::redact::redact_url;
+use crate::services::request_execution::{self, RequestDraft, RunVariables};
 use crate::ui::app::AstraioApp;
 use crate::ui::message::Message;
 use crate::ui::views::collection_runner::{self, CollectionRunnerState, RequestRunResult};
+use futures::SinkExt;
 use iced::Task;
 
 pub fn handle_message(app: &mut AstraioApp, msg: collection_runner::Message) -> Task<Message> {
@@ -17,28 +17,52 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_runner::Message) -> 
                 Some(r) => r,
                 None => return Task::none(),
             };
-            let env = app.active_environment.clone();
-            let collection_vars = runner
+            let collection = app
+                .collection_view
+                .collections
+                .iter()
+                .find(|c| c.id == runner.collection_id);
+            let variables = RunVariables::new(collection, app.active_environment.as_ref());
+            let items = runner
                 .requests
-                .first()
-                .map(|_r| {
-                    app.collection_view
-                        .collections
-                        .iter()
-                        .find(|c| c.id == runner.collection_id)
-                        .map(|c| c.variables.clone())
-                        .unwrap_or_default()
+                .iter()
+                .map(|entry| {
+                    RequestDraft::from_saved(
+                        entry,
+                        &app.global_config.request_config,
+                        &app.secret_store,
+                    )
+                    .map_err(|error| error.to_string())
                 })
-                .unwrap_or_default();
+                .collect();
+            let max_response_bytes = app.global_config.max_body_size;
 
-            return Task::perform(
-                run_collection_async(runner, env, collection_vars),
-                |results| {
-                    Message::CollectionRunnerMsg(collection_runner::Message::RunCompleted(results))
-                },
-            );
+            let run_id = app.http_stream.next_stream_id();
+            if let Some(previous) = app.collection_runner_abort.take() {
+                previous.abort();
+            }
+            app.collection_runner_id = Some(run_id);
+            let stream = iced::stream::channel(16, move |mut sender| async move {
+                run_collection_async(
+                    runner,
+                    items,
+                    variables,
+                    max_response_bytes,
+                    run_id,
+                    &mut sender,
+                )
+                .await;
+                let _ = sender
+                    .send(collection_runner::Message::RunCompleted(run_id))
+                    .await;
+            });
+            let (task, abort) = Task::run(stream, Message::CollectionRunnerMsg).abortable();
+            app.collection_runner_abort = Some(abort);
+            return task;
         }
-        collection_runner::Message::RequestCompleted(result) => {
+        collection_runner::Message::RequestCompleted(run_id, result)
+            if app.collection_runner_id == Some(run_id) =>
+        {
             if let Some(runner) = &mut app.collection_runner_state {
                 if result.passed {
                     runner.passed += 1;
@@ -60,176 +84,99 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_runner::Message) -> 
             }
         }
         collection_runner::Message::Stop => {
+            app.collection_runner_id = None;
+            if let Some(abort) = app.collection_runner_abort.take() {
+                abort.abort();
+            }
             if let Some(runner) = &mut app.collection_runner_state {
                 runner.is_cancelled = true;
                 runner.is_running = false;
             }
         }
         collection_runner::Message::Close => {
+            app.collection_runner_id = None;
+            if let Some(abort) = app.collection_runner_abort.take() {
+                abort.abort();
+            }
             app.show_collection_runner = false;
             app.collection_runner_state = None;
         }
-        collection_runner::Message::RunCompleted(results) => {
+        collection_runner::Message::RunCompleted(run_id)
+            if app.collection_runner_id == Some(run_id) =>
+        {
+            app.collection_runner_id = None;
+            app.collection_runner_abort = None;
             if let Some(runner) = &mut app.collection_runner_state {
-                runner.results = results;
-                runner.passed = runner.results.iter().filter(|r| r.passed).count();
-                runner.failed = runner.results.iter().filter(|r| !r.passed).count();
                 runner.is_running = false;
-                runner.current_index = runner.results.len();
             }
         }
+        collection_runner::Message::RunCompleted(_)
+        | collection_runner::Message::RequestCompleted(_, _) => {}
     }
     Task::none()
 }
 
 async fn run_collection_async(
     runner: CollectionRunnerState,
-    active_environment: Option<crate::persistence::database::Environment>,
-    collection_variables: Vec<(String, String)>,
-) -> Vec<RequestRunResult> {
-    let mut results = Vec::new();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(30))
-        .build()
-        .unwrap_or_else(|_| reqwest::Client::new());
-
-    let delay_ms: u64 = runner.delay_ms.parse().unwrap_or(0);
-
-    for (i, entry) in runner.requests.iter().enumerate() {
+    drafts: Vec<Result<RequestDraft, String>>,
+    mut variables: RunVariables,
+    max_response_bytes: usize,
+    run_id: u64,
+    sender: &mut futures::channel::mpsc::Sender<collection_runner::Message>,
+) {
+    let mut clients = Default::default();
+    let cookies = Default::default();
+    let delay = std::time::Duration::from_millis(runner.delay_ms.parse().unwrap_or(0));
+    for (index, (entry, draft)) in runner.requests.iter().zip(drafts).enumerate() {
         if runner.is_cancelled {
             break;
         }
-
-        let mut request = build_request_from_entry(entry);
-
-        // Apply environment variables
-        if let Some(env) = &active_environment {
-            apply_variables(&mut request, &env.variables);
-        }
-
-        // Apply collection variables (override env)
-        if !collection_variables.is_empty() {
-            apply_variables(&mut request, &collection_variables);
-        }
-
         let start = std::time::Instant::now();
-        let result = execute_single(&client, &request).await;
-        let duration = start.elapsed().as_millis() as u64;
-
-        let run_result = RequestRunResult {
+        let (status_code, passed, error) = match draft.and_then(|draft| {
+            draft
+                .prepare(&variables)
+                .map(|request| (request, draft.scripts))
+                .map_err(|error| error.to_string())
+        }) {
+            Ok((request, scripts)) => match request_execution::execute_saved(
+                request,
+                scripts,
+                &mut variables,
+                &mut clients,
+                &cookies,
+                max_response_bytes,
+            )
+            .await
+            {
+                Ok(result) => (
+                    Some(result.response.status),
+                    (200..300).contains(&result.response.status) && result.error.is_none(),
+                    result.error,
+                ),
+                Err(error) => (None, false, Some(error.to_string())),
+            },
+            Err(error) => (None, false, Some(error)),
+        };
+        let result = RequestRunResult {
             request_id: entry.id,
             name: entry.name.clone(),
             method: entry.method.clone(),
-            url: entry.url.clone(),
-            status_code: result.status,
-            duration_ms: duration,
-            passed: result.success,
-            error: result.error,
+            url: redact_url(&entry.url),
+            status_code,
+            duration_ms: start.elapsed().as_millis() as u64,
+            passed,
+            error,
         };
-
-        results.push(run_result);
-
-        // Check stop on failure
-        if runner.stop_on_failure && !results.last().is_none_or(|r| r.passed) {
-            break;
+        if sender
+            .send(collection_runner::Message::RequestCompleted(run_id, result))
+            .await
+            .is_err()
+            || (runner.stop_on_failure && !passed)
+        {
+            return;
         }
-
-        // Delay between requests
-        if delay_ms > 0 && i < runner.requests.len() - 1 {
-            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+        if !delay.is_zero() && index + 1 < runner.requests.len() {
+            tokio::time::sleep(delay).await;
         }
-    }
-
-    results
-}
-
-fn build_request_from_entry(entry: &CollectionRequest) -> HttpRequest {
-    let mut headers = entry.headers.clone();
-
-    if entry.body.is_some()
-        && entry.body_type == crate::persistence::database::CollectionBodyType::Text
-    {
-        let content_type = if let Some(body) = &entry.body {
-            if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
-                "application/json"
-            } else if body.trim_start().starts_with('<') {
-                "application/xml"
-            } else {
-                "text/plain"
-            }
-        } else {
-            "text/plain"
-        };
-        headers.push(("Content-Type".to_string(), content_type.to_string()));
-    }
-
-    let method = entry.method.parse().unwrap_or(HttpMethod::Get);
-
-    HttpRequest {
-        method,
-        url: entry.url.clone(),
-        headers,
-        body: entry.body.clone(),
-        config: RequestConfig::default(),
-        multipart_fields: Vec::new(),
-        auth: None,
-    }
-}
-
-fn apply_variables(request: &mut HttpRequest, variables: &[(String, String)]) {
-    for (key, value) in variables {
-        let placeholder = format!("{{{{{key}}}}}");
-        request.url = request.url.replace(placeholder.as_str(), value);
-        for (_, v) in &mut request.headers {
-            *v = v.replace(placeholder.as_str(), value);
-        }
-        if let Some(body) = &mut request.body {
-            *body = body.replace(placeholder.as_str(), value);
-        }
-    }
-}
-
-struct SingleResult {
-    status: Option<u16>,
-    success: bool,
-    error: Option<String>,
-}
-
-async fn execute_single(client: &reqwest::Client, request: &HttpRequest) -> SingleResult {
-    let method = match request.method {
-        HttpMethod::Get => reqwest::Method::GET,
-        HttpMethod::Post => reqwest::Method::POST,
-        HttpMethod::Put => reqwest::Method::PUT,
-        HttpMethod::Delete => reqwest::Method::DELETE,
-        HttpMethod::Patch => reqwest::Method::PATCH,
-        HttpMethod::Head => reqwest::Method::HEAD,
-        HttpMethod::Options => reqwest::Method::OPTIONS,
-        _ => reqwest::Method::GET,
-    };
-
-    let mut req_builder = client.request(method, &request.url);
-
-    for (key, value) in &request.headers {
-        req_builder = req_builder.header(key, value);
-    }
-
-    if let Some(body) = &request.body {
-        req_builder = req_builder.body(body.clone());
-    }
-
-    match req_builder.send().await {
-        Ok(response) => {
-            let status = response.status().as_u16();
-            SingleResult {
-                status: Some(status),
-                success: (200..300).contains(&status),
-                error: None,
-            }
-        }
-        Err(e) => SingleResult {
-            status: None,
-            success: false,
-            error: Some(e.to_string()),
-        },
     }
 }

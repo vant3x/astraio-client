@@ -30,6 +30,8 @@ pub struct HttpResponse {
     #[serde(with = "duration_millis")]
     pub duration: Duration,
     pub size: u64,
+    #[serde(default)]
+    pub truncated: bool,
     pub redirect_chain: Vec<String>,
 }
 
@@ -56,22 +58,12 @@ mod duration_millis {
 /// Events emitted during a streaming HTTP response.
 #[derive(Debug, Clone)]
 pub enum HttpStreamEvent {
-    /// Response headers received (status + headers).
     HeadersReceived {
         status: u16,
         headers: Vec<(String, String)>,
-        url: String,
-        #[allow(dead_code)]
-        method: String,
     },
-    /// A chunk of the response body arrived.
-    BodyChunk(Vec<u8>),
-    /// The response body is binary (base64-encoded in the final response).
-    BodyChunkBinary(Vec<u8>),
-    /// The stream finished successfully. Contains the total size.
-    StreamComplete { total_size: u64 },
-    /// The stream failed.
-    StreamError(String),
+    BodyChunk(bytes::Bytes),
+    Finished(Box<Result<HttpResponse, crate::error::AppError>>),
 }
 
 #[cfg(test)]
@@ -90,6 +82,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(150),
             size: 2,
+            truncated: false,
             redirect_chain: vec![],
         };
         assert_eq!(resp.status, 200);
@@ -109,6 +102,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(200),
             size: 13,
+            truncated: false,
             redirect_chain: vec!["https://old.example.com".to_string()],
         };
         let cloned = resp.clone();
@@ -131,6 +125,7 @@ mod tests {
                 body_encoding: BodyEncoding::default(),
                 duration: Duration::ZERO,
                 size: 0,
+                truncated: false,
                 redirect_chain: vec![],
             };
             assert_eq!(resp.status, status);
@@ -148,6 +143,7 @@ mod tests {
             body_encoding: BodyEncoding::default(),
             duration: Duration::ZERO,
             size: 0,
+            truncated: false,
             redirect_chain: vec![
                 "https://old.example.com".to_string(),
                 "https://intermediate.example.com".to_string(),
@@ -167,6 +163,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(150),
             size: 14,
+            truncated: false,
             redirect_chain: vec![],
         };
         let json = serde_json::to_string(&resp).unwrap();
@@ -205,6 +202,7 @@ mod tests {
             body_encoding: BodyEncoding::default(),
             duration: Duration::from_millis(50),
             size: 0,
+            truncated: false,
             redirect_chain: vec!["https://old.example.com".to_string()],
         };
         let json = serde_json::to_string(&resp).unwrap();

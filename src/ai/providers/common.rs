@@ -14,6 +14,7 @@ pub fn http_client() -> reqwest::Client {
     CLIENT
         .get_or_init(|| {
             reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(15))
                 .read_timeout(Duration::from_secs(300))
                 .user_agent(format!("Astraio/{}", env!("CARGO_PKG_VERSION")))
@@ -21,6 +22,22 @@ pub fn http_client() -> reqwest::Client {
                 .unwrap_or_else(|_| reqwest::Client::new())
         })
         .clone()
+}
+
+/// Reads provider responses with a hard memory bound, including error bodies.
+pub async fn read_limited_text(response: reqwest::Response) -> Result<String, String> {
+    const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
+    let mut stream = response.bytes_stream();
+    let mut bytes = Vec::new();
+    use futures_util::StreamExt;
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| format!("Failed to read response: {error}"))?;
+        if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            return Err("Provider response exceeded the 8 MiB safety limit".to_string());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes).map_err(|_| "Provider response was not valid UTF-8".to_string())
 }
 
 /// Extracts a human-readable message from the many error shapes returned by

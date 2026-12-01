@@ -3,7 +3,7 @@ use crate::persistence::database::{
     CollectionAuthType, CollectionBodyType, CollectionRequest, RequestHistoryEntry,
 };
 use crate::ui::components::key_value_editor::KeyValueEntry;
-use crate::ui::views::http_request_view::{BodyType, HttpRequestView, MultipartEntry};
+use crate::ui::views::http_request_view::{BodyType, ContentType, HttpRequestView, MultipartEntry};
 
 pub fn build_view_from_history(entry: &RequestHistoryEntry) -> Option<HttpRequestView> {
     let mut view = HttpRequestView::default();
@@ -27,6 +27,13 @@ pub fn build_view_from_collection_request(req: &CollectionRequest) -> HttpReques
     let mut view = HttpRequestView {
         url_input: req.url.clone(),
         method: req.method.clone(),
+        collection_request_id: Some(req.id),
+        request_content_type: match req.body_type {
+            CollectionBodyType::Json => ContentType::Json,
+            CollectionBodyType::Xml => ContentType::Xml,
+            CollectionBodyType::Html => ContentType::Html,
+            _ => ContentType::Text,
+        },
         ..Default::default()
     };
 
@@ -36,8 +43,31 @@ pub fn build_view_from_collection_request(req: &CollectionRequest) -> HttpReques
 
     if req.body_type == CollectionBodyType::Multipart {
         view.body_type = BodyType::Multipart;
+        if let Some(fields) = req.body.as_deref().and_then(|body| {
+            serde_json::from_str::<Vec<crate::http_client::request::MultipartField>>(body).ok()
+        }) {
+            view.restore_multipart(&fields);
+            view.body_input = iced::widget::text_editor::Content::new();
+        }
     } else if req.body_type == CollectionBodyType::FormUrlencoded {
         view.body_type = BodyType::FormUrlencoded;
+        if let Some(body) = &req.body {
+            view.form_entries = url::form_urlencoded::parse(body.as_bytes())
+                .into_owned()
+                .enumerate()
+                .map(
+                    |(id, (name, value))| crate::ui::views::http_request_view::MultipartEntry {
+                        id,
+                        name,
+                        value,
+                        is_file: false,
+                        filename: None,
+                    },
+                )
+                .collect();
+            view.form_next_id = view.form_entries.len();
+            view.body_input = iced::widget::text_editor::Content::new();
+        }
     }
 
     view.headers_editor.entries = req
@@ -64,66 +94,7 @@ pub fn build_view_from_collection_request(req: &CollectionRequest) -> HttpReques
         })
         .collect();
 
-    if let Some(data) = &req.auth_data {
-        if data.starts_with('{') {
-            if let Ok(auth) = serde_json::from_str::<crate::data::auth::Auth>(data) {
-                view.auth = auth;
-            }
-        } else {
-            match req.auth_type {
-                CollectionAuthType::Bearer => {
-                    view.auth = crate::data::auth::Auth::BearerToken(data.clone());
-                }
-                CollectionAuthType::Basic => {
-                    let parts: Vec<&str> = data.splitn(2, ':').collect();
-                    if parts.len() == 2 {
-                        view.auth = crate::data::auth::Auth::Basic {
-                            user: parts[0].to_string(),
-                            pass: parts[1].to_string(),
-                        };
-                    }
-                }
-                CollectionAuthType::ApiKey => {
-                    let parts: Vec<&str> = data.splitn(3, ':').collect();
-                    if parts.len() == 3 {
-                        let location = match parts[2] {
-                            "query" => crate::data::auth::ApiKeyLocation::Query,
-                            _ => crate::data::auth::ApiKeyLocation::Header,
-                        };
-                        view.auth = crate::data::auth::Auth::ApiKey {
-                            key: parts[0].to_string(),
-                            value: parts[1].to_string(),
-                            location,
-                        };
-                    } else if parts.len() == 2 {
-                        view.auth = crate::data::auth::Auth::ApiKey {
-                            key: parts[0].to_string(),
-                            value: parts[1].to_string(),
-                            location: crate::data::auth::ApiKeyLocation::Header,
-                        };
-                    }
-                }
-                CollectionAuthType::Digest => {
-                    let parts: Vec<&str> = data.splitn(2, ':').collect();
-                    if parts.len() == 2 {
-                        view.auth = crate::data::auth::Auth::Digest {
-                            user: parts[0].to_string(),
-                            pass: parts[1].to_string(),
-                        };
-                    }
-                }
-                CollectionAuthType::Oauth2 => {
-                    view.auth = crate::data::auth::Auth::OAuth2(Box::new(
-                        crate::data::auth::OAuth2Config {
-                            access_token: data.clone(),
-                            ..Default::default()
-                        },
-                    ));
-                }
-                CollectionAuthType::None => {}
-            }
-        }
-    }
+    view.auth = collection_auth(&req.auth_type, req.auth_data.as_deref()).unwrap_or_default();
 
     if let Some(config_data) = &req.config_json {
         if let Ok(config) =
@@ -140,6 +111,84 @@ pub fn build_view_from_collection_request(req: &CollectionRequest) -> HttpReques
     }
 
     view
+}
+
+pub const SECRET_FIELD_PREFIX: &str = "__astraio_secret_field_";
+
+pub fn restore_collection_fields(
+    view: &mut HttpRequestView,
+    store: &crate::services::secret_store::SecretStore,
+    request_id: i32,
+) -> Result<(), crate::error::AppError> {
+    let identifier = view.request_config.request_keyring_id(request_id);
+    let mut missing = Vec::new();
+    for field in view
+        .headers_editor
+        .entries
+        .iter_mut()
+        .chain(&mut view.params_editor.entries)
+    {
+        if let Some(reference) = field.value.strip_prefix(SECRET_FIELD_PREFIX) {
+            field.secret = true;
+            match store.get_secret("request_field", &identifier, reference) {
+                Ok(Some(value)) => field.value = value,
+                _ => {
+                    field.value = crate::persistence::redact::REDACTED.to_owned();
+                    missing.push(field.key.clone());
+                }
+            }
+        } else if crate::persistence::redact::is_redacted(&field.value) {
+            field.secret = true;
+        }
+    }
+    if !missing.is_empty() {
+        return Err(crate::error::AppError::Validation(format!(
+            "Enter values for secret fields: {}",
+            missing.join(", ")
+        )));
+    }
+    Ok(())
+}
+
+pub fn collection_auth(
+    kind: &CollectionAuthType,
+    data: Option<&str>,
+) -> Option<crate::data::auth::Auth> {
+    use crate::data::auth::{ApiKeyLocation, Auth, OAuth2Config};
+
+    let data = data?;
+    if let Ok(auth) = serde_json::from_str(data) {
+        return Some(auth);
+    }
+    match kind {
+        CollectionAuthType::None => Some(Auth::None),
+        CollectionAuthType::Bearer => Some(Auth::BearerToken(data.to_owned())),
+        CollectionAuthType::Basic | CollectionAuthType::Digest => {
+            let (user, pass) = data.split_once(':')?;
+            let (user, pass) = (user.to_owned(), pass.to_owned());
+            match kind {
+                CollectionAuthType::Basic => Some(Auth::Basic { user, pass }),
+                _ => Some(Auth::Digest { user, pass }),
+            }
+        }
+        CollectionAuthType::ApiKey => {
+            let (key, value) = data.split_once(':')?;
+            let (value, location) = match value.rsplit_once(':') {
+                Some((value, "query")) => (value, ApiKeyLocation::Query),
+                Some((value, "header")) => (value, ApiKeyLocation::Header),
+                _ => (value, ApiKeyLocation::Header),
+            };
+            Some(Auth::ApiKey {
+                key: key.to_owned(),
+                value: value.to_owned(),
+                location,
+            })
+        }
+        CollectionAuthType::Oauth2 => Some(Auth::OAuth2(Box::new(OAuth2Config {
+            access_token: data.to_owned(),
+            ..Default::default()
+        }))),
+    }
 }
 
 fn apply_request_to_view(view: &mut HttpRequestView, request: &HttpRequest) {
@@ -233,6 +282,7 @@ fn apply_request_to_view(view: &mut HttpRequestView, request: &HttpRequest) {
                         name: k,
                         value: v,
                         is_file: false,
+                        filename: None,
                     })
                     .collect();
                 view.form_next_id = view.form_entries.len();

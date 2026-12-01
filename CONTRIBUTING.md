@@ -1,71 +1,33 @@
 # Contributing to Astraio Client
 
-Thanks for your interest in contributing! This guide will help you get started.
+Install [stable Rust](https://rustup.rs/) and Git. On Debian or Ubuntu, install the native dependencies used by CI.
 
-## Development Setup
-
-### Prerequisites
-
-- [Rust](https://www.rust-lang.org/tools/install) 1.75+
-- Platform-specific dependencies (Linux only):
-  ```bash
-  sudo apt install libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi-dev libxinerama-dev libglib2.0-dev libgtk-3-dev
-  ```
-
-### Build & Run
-
-```bash
-git clone https://github.com/vant3x/astraio-client-rust.git
-cd astraio-client-rust
-cargo run           # Debug build
-cargo run --release # Release build
+```sh
+sudo apt install libxkbcommon-dev libwayland-dev libxrandr-dev libxcursor-dev libxi6 libxinerama-dev libglib2.0-dev libgtk-3-dev libxdo-dev
 ```
 
-### Run Tests
-
-```bash
-cargo test
+```sh
+git clone https://github.com/vant3x/astranova-client-rust.git
+cd astranova-client-rust
+cargo run --locked
 ```
 
-## Pull Request Checklist
+## Pull requests
 
-Before submitting a PR, make sure:
+Run the following checks from the client checkout.
 
-- [ ] `cargo fmt` — code is formatted
-- [ ] `cargo clippy -- -D warnings` — no clippy warnings
-- [ ] `cargo test` — all tests pass
-- [ ] New features have tests where applicable
-- [ ] Commit messages are clear and concise
-
-## Code Style
-
-- Follow existing patterns in the codebase
-- Keep view functions focused (~200-400 lines per file)
-- Use `Message` variants for UI events, handlers in `src/ui/handlers/`
-- Prefer `#[derive(Default)]` over manual `impl Default`
-- Never commit secrets, API keys, or credentials
-
-## Architecture
-
-```
-src/
-├── ui/          # Iced GUI (app.rs, views/, handlers/, components/)
-├── http_client/ # HTTP client, request/response models
-├── protocols/   # WebSocket, GraphQL, script engine
-├── data/        # Data models (auth, OAuth2)
-├── persistence/ # SQLite database
-├── services/    # Business logic
-├── import/      # cURL, Postman import
-├── export/      # Postman, HAR export
-└── openapi/     # OpenAPI/Swagger import
+```sh
+cargo fmt -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
 ```
 
-## Reporting Issues
+Describe the behavior change and how you verified it. Include screenshots for visible UI changes and update [CHANGELOG.md](CHANGELOG.md) for user-facing changes. Update the [web documentation](https://github.com/vant3x/Astranovaclient-web/tree/main/content) when a workflow changes.
 
-- Use [GitHub Issues](https://github.com/vant3x/astraio-client-rust/issues)
-- Include OS, Rust version, and steps to reproduce
-- For security issues, email alejandrovelasquezmol@gmail.com directly
+Read the [architecture guide](https://astraio.vercel.app/docs/contributors/architecture) for the boundaries between Iced, the CLI, request execution, and persistence.
 
-## License
+## Reporting issues
 
-By contributing, you agree that your contributions will be licensed under the [MIT License](LICENSE).
+Include the Astraio version, operating system, and steps to reproduce. Remove credentials and private request data from examples and screenshots. Report security issues privately to the maintainer at `alejandrovelasquezmol@gmail.com`. [GitHub Issues](https://github.com/vant3x/astranova-client-rust/issues)
+
+Contributions are licensed under the [MIT License](LICENSE).

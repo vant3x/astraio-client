@@ -84,9 +84,9 @@ pub fn create_and_refresh_secure(
     conn: &Connection,
     store: &SecretStore,
     name: &str,
-) -> Result<Vec<Environment>, AppError> {
-    create(conn, name)?;
-    get_all_secure(conn, store)
+) -> Result<(i32, Vec<Environment>), AppError> {
+    let id = create(conn, name)?.id;
+    Ok((id, get_all_secure(conn, store)?))
 }
 
 pub fn save_and_refresh_secure(

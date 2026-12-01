@@ -1,104 +1,45 @@
-use crate::http_client::client;
-use crate::http_client::config::RequestConfig;
-use crate::protocols::script_engine::ScriptEngineV2;
-use crate::protocols::scripts::{ScriptContext, ScriptEngine};
+use crate::http_client::client::{self, client_for_request, needs_custom_client};
+use crate::persistence::redact::redact_secret_values;
+use crate::protocols::script_engine::ScriptOutput;
+use crate::services::request_execution::{self, RunVariables};
 use crate::ui::app::AstraioApp;
 use crate::ui::message::Message;
 use crate::ui::views::http_request_view;
 use iced::Task;
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-pub(crate) fn build_client_cache_key(config: &RequestConfig) -> String {
-    let proxy_part = match (&config.proxy_url, &config.proxy) {
-        (Some(url), _) => url.clone(),
-        (None, Some(proxy)) => {
-            let user = proxy.auth.as_ref().map_or("", |a| a.username.as_str());
-            format!("{}:{}", proxy.url, user)
-        }
-        (None, None) => String::new(),
+fn report_script(
+    output: &mut http_request_view::ScriptOutput,
+    report: Result<ScriptOutput, crate::error::AppError>,
+    secrets: &[String],
+    pre: bool,
+) {
+    let (logs, errors) = if pre {
+        (&mut output.pre_logs, &mut output.pre_errors)
+    } else {
+        (&mut output.post_logs, &mut output.post_errors)
     };
-    format!(
-        "{}|{}|{}|{}|{}|{}|{}",
-        proxy_part,
-        config.tls.verify_ssl,
-        config.tls.ca_cert_path.as_deref().unwrap_or(""),
-        config.tls.client_cert_path.as_deref().unwrap_or(""),
-        config.tls.client_key_path.as_deref().unwrap_or(""),
-        config.timeout.as_millis(),
-        config.cookie_store,
-    )
-}
-
-/// Whether the shared default client can serve this request, or a bespoke one
-/// (proxy / TLS / cookie store settings) has to be built.
-fn truncate_history_body(body: &str, max: usize) -> String {
-    if body.len() <= max {
-        return body.to_string();
-    }
-    let mut cut = max;
-    while cut > 0 && !body.is_char_boundary(cut) {
-        cut -= 1;
-    }
-    let mut truncated = String::with_capacity(cut + 32);
-    truncated.push_str(&body[..cut]);
-    truncated.push_str("\n...[body truncated]");
-    truncated
-}
-
-pub(crate) fn needs_custom_client(config: &RequestConfig) -> bool {
-    config.proxy_url.is_some()
-        || config.proxy.is_some()
-        || !config.tls.verify_ssl
-        || config.tls.ca_cert_path.is_some()
-        || config.tls.client_cert_path.is_some()
-        || !config.cookie_store
-}
-
-/// Returns the cached client for `config`, building and caching it on a miss.
-///
-/// `cache` and `fallback` are passed as separate `AstraioApp` fields so this
-/// can be called while `app.request_tabs` is still mutably borrowed, which it
-/// is for the whole of [`handle_http_request_msg`].
-///
-/// The cache is capped at [`CLIENT_CACHE_MAX`] entries, evicting the least
-/// recently used one.
-pub(crate) fn client_for_request(
-    config: &RequestConfig,
-    cache: &mut HashMap<String, (Arc<reqwest::Client>, std::time::Instant)>,
-    fallback: &Arc<reqwest::Client>,
-) -> Arc<reqwest::Client> {
-    const CLIENT_CACHE_MAX: usize = 20;
-
-    let cache_key = build_client_cache_key(config);
-    if let Some((cached, last_used)) = cache.get_mut(&cache_key) {
-        *last_used = std::time::Instant::now();
-        return Arc::clone(cached);
-    }
-
-    if cache.len() >= CLIENT_CACHE_MAX {
-        if let Some(oldest_key) = cache
-            .iter()
-            .min_by_key(|(_, (_, t))| *t)
-            .map(|(k, _)| k.clone())
-        {
-            cache.remove(&oldest_key);
+    let scrub = |text: &str| redact_secret_values(text, secrets);
+    match report {
+        Ok(report) => {
+            logs.extend(report.logs.iter().map(|line| scrub(line)));
+            errors.extend(report.errors.iter().map(|line| scrub(line)));
+            output.extracted_vars = report
+                .variables
+                .into_iter()
+                .map(|(key, value)| (key, scrub(&value)))
+                .collect();
+            output
+                .test_results
+                .extend(report.test_results.into_iter().map(|test| {
+                    http_request_view::TestResult {
+                        name: scrub(&test.name),
+                        passed: test.passed,
+                        message: test.message.as_deref().map(scrub),
+                    }
+                }));
         }
-    }
-
-    let mut config = config.clone();
-    config.cookie_store = false;
-
-    match client::build_client(&config) {
-        Ok(c) => {
-            let c = Arc::new(c);
-            cache.insert(cache_key, (Arc::clone(&c), std::time::Instant::now()));
-            c
-        }
-        Err(e) => {
-            log::error!("Failed to build custom client: {e}");
-            Arc::clone(fallback)
-        }
+        Err(error) => errors.push(scrub(&error.to_string())),
     }
 }
 
@@ -113,6 +54,10 @@ pub fn handle_http_request_msg(
     if index >= app.request_tabs.len() {
         log::debug!("Dropping request-view message for out-of-range tab {index}");
         return Task::none();
+    }
+
+    if matches!(msg, http_request_view::Message::ExplainWithAi) {
+        return super::ai::explain_http_response(app, index);
     }
 
     // Handle SessionLoad separately to avoid borrow conflicts with app.sync_cookie_data_to_tabs
@@ -188,311 +133,225 @@ pub fn handle_http_request_msg(
     };
 
     match msg {
+        http_request_view::Message::PreRequestScriptCompleted(prepared) => {
+            view.prepared_pre_request = Some(*prepared);
+            handle_http_request_msg(app, index, http_request_view::Message::SendRequest)
+        }
         http_request_view::Message::SendRequest => {
-            let mut temp_view = view.clone_for_send();
+            let prepared = if let Some(prepared) = view.prepared_pre_request.take() {
+                prepared
+            } else {
+                if let Some(handle) = view.abort_handle.take() {
+                    handle.abort();
+                }
+                if let Some(handle) = view.stream_abort_handle.take() {
+                    handle.abort();
+                }
+                app.http_stream.receivers.remove(&index);
+                let operation_id = app.http_stream.next_stream_id();
+                view.operation_id = Some(operation_id);
+                view.pending_cookies = false;
+                view.update(http_request_view::Message::SetIdle);
 
-            // Collect collection variables if a collection is selected
-            let (collection_vars, collection_secret_keys): (Vec<(String, String)>, Vec<String>) =
-                if let Some(selected) = &app.collection_view.selected_item {
-                    match selected {
-                        crate::ui::views::collection_view::TreeItemId::Collection(idx) => app
-                            .collection_view
-                            .collections
-                            .get(*idx)
-                            .map(|c| (c.variables.clone(), c.secret_keys.clone()))
-                            .unwrap_or_default(),
-                        crate::ui::views::collection_view::TreeItemId::Folder(folder_id) => app
+                let collection_id = if let Some(id) = view.collection_request_id {
+                    crate::persistence::database::get_collection_request_by_id(&app.db_conn, id)
+                        .ok()
+                        .flatten()
+                        .map(|request| request.collection_id)
+                } else {
+                    use crate::ui::views::collection_view::TreeItemId;
+                    match app.collection_view.selected_item.as_ref() {
+                        Some(TreeItemId::Collection(idx)) => {
+                            app.collection_view.collections.get(*idx).map(|c| c.id)
+                        }
+                        Some(TreeItemId::Folder(id)) => app
                             .collection_view
                             .folders
                             .iter()
-                            .find(|f| f.id == *folder_id)
-                            .and_then(|f| {
-                                app.collection_view
-                                    .collections
-                                    .iter()
-                                    .find(|c| c.id == f.collection_id)
-                            })
-                            .map(|c| (c.variables.clone(), c.secret_keys.clone()))
-                            .unwrap_or_default(),
-                        crate::ui::views::collection_view::TreeItemId::Request(req_id) => app
+                            .find(|f| f.id == *id)
+                            .map(|f| f.collection_id),
+                        Some(TreeItemId::Request(id)) => app
                             .collection_view
                             .requests
                             .iter()
-                            .find(|r| r.id == *req_id)
-                            .and_then(|r| {
-                                app.collection_view
-                                    .collections
-                                    .iter()
-                                    .find(|c| c.id == r.collection_id)
-                            })
-                            .map(|c| (c.variables.clone(), c.secret_keys.clone()))
-                            .unwrap_or_default(),
+                            .find(|r| r.id == *id)
+                            .map(|r| r.collection_id),
+                        None => None,
                     }
-                } else {
-                    (Vec::new(), Vec::new())
                 };
-
-            let mut secret_values: Vec<String> = collection_vars
-                .iter()
-                .filter(|(key, value)| !value.is_empty() && collection_secret_keys.contains(key))
-                .map(|(_, value)| value.clone())
-                .collect();
-
-            if let Some(env) = &app.active_environment {
-                // Merge: collection vars first, then environment vars override
-                let merged = crate::utils::merge_variables(&collection_vars, &env.variables);
-                let merged_env = crate::persistence::database::Environment {
-                    id: env.id,
-                    name: env.name.clone(),
-                    variables: merged,
-                    secret_keys: env.secret_keys.clone(),
-                    default_endpoint: env.default_endpoint.clone(),
+                let collection = collection_id
+                    .and_then(|id| app.collection_view.collections.iter().find(|c| c.id == id));
+                let mut draft = view.clone_for_send();
+                if let Ok(scripts) = view.parse_scripts_from_editors() {
+                    draft.scripts = scripts;
+                }
+                let variables = RunVariables::new(collection, app.active_environment.as_ref());
+                let request = match draft.prepare(&variables) {
+                    Ok(request) => request,
+                    Err(error) => {
+                        app.toast_manager.error(error.to_string());
+                        return Task::none();
+                    }
                 };
-                temp_view.apply_environment(&merged_env);
-                secret_values.extend(
-                    merged_env
-                        .variables
-                        .iter()
-                        .filter(|(key, value)| {
-                            !value.is_empty() && merged_env.secret_keys.contains(key)
-                        })
-                        .map(|(_, value)| value.clone()),
-                );
-                let unresolved = temp_view.has_unresolved_variables();
-                if !unresolved.is_empty() {
-                    app.toast_manager
-                        .warning(format!("Unresolved variables: {}", unresolved.join(", ")));
-                }
-            } else if !collection_vars.is_empty() {
-                // Apply collection variables even without an environment
-                let dummy_env = crate::persistence::database::Environment {
-                    id: 0,
-                    name: "collection".to_string(),
-                    variables: collection_vars,
-                    secret_keys: Vec::new(),
-                    default_endpoint: None,
+                let mut prepared = http_request_view::PreparedPreRequest {
+                    secrets: request_execution::request_secrets(&request, &variables),
+                    request,
+                    variables,
+                    scripts: draft.scripts,
+                    output: Default::default(),
+                    delay_ms: 0,
                 };
-                temp_view.apply_environment(&dummy_env);
-            }
-
-            // Validate URL before sending
-            let url = temp_view.url_input.trim();
-            if url.is_empty() {
-                app.toast_manager.error("URL is required".to_string());
-                return Task::none();
-            }
-            if reqwest::Url::parse(url).is_err() {
-                app.toast_manager.error(format!("Invalid URL: {url}"));
-                return Task::none();
-            }
-
-            // Auto-detect JSON body if content type is not explicitly set
-            let body_text = temp_view.body_input.text();
-            if !body_text.trim().is_empty()
-                && temp_view.request_content_type
-                    == crate::ui::views::http_request_view::ContentType::Text
-            {
-                let trimmed = body_text.trim();
-                if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
-                    || (trimmed.starts_with('[') && trimmed.ends_with(']')))
-                    && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
-                {
-                    temp_view.request_content_type =
-                        crate::ui::views::http_request_view::ContentType::Json;
+                if request_execution::has_pre_script(&prepared.scripts) {
+                    view.update(http_request_view::Message::SetLoading);
+                    let (task, handle) = Task::perform(
+                        async move {
+                            tokio::task::spawn_blocking(move || {
+                                let result = request_execution::run_pre_script(
+                                    &prepared.scripts,
+                                    &mut prepared.request,
+                                    &mut prepared.variables,
+                                );
+                                prepared.secrets.extend(request_execution::request_secrets(
+                                    &prepared.request,
+                                    &prepared.variables,
+                                ));
+                                let output = result.map(|(output, delay)| {
+                                    prepared.delay_ms = delay;
+                                    output
+                                });
+                                report_script(
+                                    &mut prepared.output,
+                                    output,
+                                    &prepared.secrets,
+                                    true,
+                                );
+                                prepared
+                            })
+                            .await
+                        },
+                        move |result| {
+                            let message = match result {
+                                Ok(prepared) => {
+                                    http_request_view::Message::PreRequestScriptCompleted(Box::new(
+                                        prepared,
+                                    ))
+                                }
+                                Err(_) => http_request_view::Message::ResponseReceived(
+                                    Err(crate::error::AppError::Runtime(
+                                        "Pre-request script worker stopped".into(),
+                                    )),
+                                    Vec::new(),
+                                ),
+                            };
+                            Message::HttpOperationFinished(operation_id, message)
+                        },
+                    )
+                    .abortable();
+                    view.abort_handle = Some(handle);
+                    return task;
                 }
-            }
-
-            let mut request = match temp_view.build_request() {
-                Ok(r) => r,
-                Err(e) => {
-                    app.toast_manager
-                        .error(format!("Failed to build request: {e}"));
-                    return Task::none();
-                }
+                prepared
             };
 
-            let mut script_context = ScriptContext::new();
-            if let Some(env) = &app.active_environment {
-                for (key, value) in &env.variables {
-                    script_context.variables.insert(key.clone(), value.clone());
-                }
+            let http_request_view::PreparedPreRequest {
+                request,
+                mut variables,
+                scripts,
+                mut output,
+                delay_ms,
+                secrets,
+            } = prepared;
+            let operation_id = view.operation_id.expect("active HTTP operation");
+            if !output.pre_errors.is_empty() || output.test_results.iter().any(|test| !test.passed)
+            {
+                app.toast_manager
+                    .error("Pre-request script failed. See the script output for details.");
+                view.update(http_request_view::Message::SetIdle);
+                view.update(http_request_view::Message::ScriptOutputUpdated(output));
+                return Task::none();
             }
-
-            let pre_request_script = temp_view.scripts.pre_request.clone();
-            let pre_request_js = temp_view.scripts.js_pre_request.clone();
-            let mut delay_ms: Option<u64> = None;
-            let mut script_output = http_request_view::ScriptOutput::default();
-
-            // Detect if content is JS code or old JSON DSL
-            let is_js_code = !pre_request_js.trim().is_empty()
-                && serde_json::from_str::<crate::protocols::scripts::Script>(&pre_request_js)
-                    .is_err();
-
-            if is_js_code {
-                // QuickJS engine path
-                let mut variables = script_context.variables.clone();
-                match ScriptEngineV2::execute_pre_request(
-                    &pre_request_js,
-                    &mut request,
-                    &mut variables,
-                ) {
-                    Ok(output) => {
-                        script_output.pre_logs = output.logs;
-                        script_output.pre_errors = output.errors;
-                        script_output.extracted_vars = output
-                            .variables
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        script_output.test_results = output
-                            .test_results
-                            .iter()
-                            .map(|t| http_request_view::TestResult {
-                                name: t.name.clone(),
-                                passed: t.passed,
-                                message: t.message.clone(),
-                            })
-                            .collect();
-                        script_context.variables = variables;
-                    }
-                    Err(e) => {
-                        script_output.pre_errors.push(e.to_string());
-                    }
-                }
-            } else if !pre_request_script.actions.is_empty() {
-                // Legacy JSON DSL engine path
-                for action in &pre_request_script.actions {
-                    if let crate::protocols::scripts::ScriptAction::Delay { ms } = action {
-                        delay_ms = Some(ms.saturating_add(delay_ms.unwrap_or(0)));
-                    }
-                }
-                if let Err(e) = ScriptEngine::execute_pre_request(
-                    &pre_request_script,
-                    &mut request,
-                    &mut script_context,
-                ) {
-                    script_output.pre_errors.push(e.to_string());
-                }
-                script_output.pre_logs.append(&mut script_context.logs);
-                script_output.pre_errors.append(&mut script_context.errors);
+            if let Err(error) = request_execution::validate_request(&request) {
+                view.update(http_request_view::Message::SetIdle);
+                app.toast_manager.error(error.to_string());
+                return Task::none();
             }
-
-            for log in &script_output.pre_logs {
+            for log in &output.pre_logs {
                 app.toast_manager.info(format!("[Pre-request] {log}"));
             }
 
-            let request_url = request.url.clone();
-            let request_method = request.method.to_string();
-
-            // Inject cookies from jar into request
-            if request.config.cookie_store {
-                if let Ok(jar) = app.cookie_jar.lock() {
-                    if let Some(cookie_header) = jar.to_cookie_header(&request.url) {
-                        request
-                            .headers
-                            .retain(|(k, _)| !k.eq_ignore_ascii_case("cookie"));
-                        request.headers.push(("cookie".to_string(), cookie_header));
+            let cookies = app.cookie_jar.clone();
+            view.pending_request_data = serde_json::to_string(&request).ok();
+            view.pending_secret_values.clone_from(&secrets);
+            let http_client = if needs_custom_client(&request.config) {
+                match client_for_request(&request.config, &mut app.custom_clients) {
+                    Ok(client) => client,
+                    Err(error) => {
+                        view.update(http_request_view::Message::SetIdle);
+                        app.toast_manager
+                            .error(request_execution::redact_error(error, &secrets).to_string());
+                        view.pending_request_data = None;
+                        return Task::none();
                     }
                 }
-            }
-
-            secret_values.sort_unstable();
-            secret_values.dedup();
-            view.pending_secret_values = secret_values;
-            view.pending_request_data = serde_json::to_string(&request).ok();
-            view.update(http_request_view::Message::SetLoading);
-
-            let http_client = if needs_custom_client(&request.config) {
-                client_for_request(&request.config, &mut app.custom_clients, &app.http_client)
             } else {
                 Arc::clone(&app.http_client)
             };
+            let max_response_bytes = app.global_config.max_body_size;
+            view.pending_cookies = request.config.cookie_store;
+            view.update(http_request_view::Message::SetLoading);
+            view.update(http_request_view::Message::ScriptOutputUpdated(
+                output.clone(),
+            ));
 
-            let post_response_script = view.scripts.post_response.clone();
-            let post_response_js = view.scripts.js_post_response.clone();
-            let is_post_js = !post_response_js.trim().is_empty()
-                && serde_json::from_str::<crate::protocols::scripts::Script>(&post_response_js)
-                    .is_err();
-            let has_scripts = is_post_js || !post_response_script.actions.is_empty();
-
-            if has_scripts {
-                // Buffered path: scripts need the full response body
+            if request_execution::has_post_script(&scripts) {
                 let (task, handle) = Task::perform(
                     async move {
-                        if let Some(ms) = delay_ms {
-                            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                        if delay_ms != 0 {
+                            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                         }
-
-                        let response = client::send_request(&http_client, request).await;
-
-                        match response {
-                            Ok(mut resp) => {
-                                let mut warnings: Vec<String> = Vec::new();
-                                let mut post_ctx = script_context;
-
-                                if is_post_js {
-                                    let mut variables = post_ctx.variables.clone();
-                                    match ScriptEngineV2::execute_post_response(
-                                        &post_response_js,
-                                        &resp,
-                                        &mut variables,
-                                    ) {
-                                        Ok(output) => {
-                                            script_output.post_logs = output.logs;
-                                            script_output.post_errors = output.errors;
-                                            script_output.extracted_vars = output
-                                                .variables
-                                                .iter()
-                                                .map(|(k, v)| (k.clone(), v.clone()))
-                                                .collect();
-                                            script_output.test_results = output
-                                                .test_results
-                                                .iter()
-                                                .map(|t| http_request_view::TestResult {
-                                                    name: t.name.clone(),
-                                                    passed: t.passed,
-                                                    message: t.message.clone(),
-                                                })
-                                                .collect();
-                                        }
-                                        Err(e) => {
-                                            warnings
-                                                .push(format!("Post-response script error: {e}"));
-                                        }
-                                    }
-                                } else {
-                                    if let Err(e) = ScriptEngine::execute_post_response(
-                                        &post_response_script,
-                                        &resp,
-                                        &mut post_ctx,
-                                    ) {
-                                        warnings.push(format!("Post-response script error: {e}"));
-                                    }
-                                    script_output.post_logs.append(&mut post_ctx.logs);
-                                    script_output.post_errors.append(&mut post_ctx.errors);
-                                    for (k, v) in &post_ctx.variables {
-                                        script_output.extracted_vars.push((k.clone(), v.clone()));
-                                    }
+                        let response = client::execute(
+                            &http_client,
+                            request,
+                            max_response_bytes,
+                            None,
+                            Some(&cookies),
+                        )
+                        .await
+                        .map_err(|error| request_execution::redact_error(error, &secrets));
+                        let mut warnings = Vec::new();
+                        if let Ok(response) = &response {
+                            let response = response.clone();
+                            let script_report = tokio::task::spawn_blocking(move || {
+                                let report = request_execution::run_post_script(
+                                    &scripts,
+                                    &response,
+                                    &mut variables,
+                                );
+                                (report, variables)
+                            })
+                            .await;
+                            let mut secrets = secrets;
+                            let report = match script_report {
+                                Ok((report, variables)) => {
+                                    secrets.extend(variables.secrets().iter().cloned());
+                                    report
                                 }
-
-                                for log in &script_output.post_logs {
-                                    warnings.push(log.clone());
-                                }
-                                let output_json =
-                                    serde_json::to_string(&script_output).unwrap_or_default();
-                                warnings.push(format!("__SCRIPT_OUTPUT__{output_json}"));
-                                resp.url = request_url;
-                                resp.method = request_method
-                                    .parse()
-                                    .unwrap_or(crate::http_client::request::HttpMethod::Get);
-                                (Ok(resp), warnings)
-                            }
-                            Err(e) => (Err(e), Vec::new()),
+                                Err(_) => Err(crate::error::AppError::Runtime(
+                                    "Post-response script worker stopped".into(),
+                                )),
+                            };
+                            report_script(&mut output, report, &secrets, false);
+                            warnings.extend(output.post_logs.iter().cloned());
+                            warnings.push(format!(
+                                "__SCRIPT_OUTPUT__{}",
+                                serde_json::to_string(&output).unwrap_or_default()
+                            ));
                         }
+                        (response, warnings)
                     },
                     move |(result, warnings)| {
-                        Message::HttpRequestViewMsg(
-                            index,
+                        Message::HttpOperationFinished(
+                            operation_id,
                             http_request_view::Message::ResponseReceived(result, warnings),
                         )
                     },
@@ -501,41 +360,100 @@ pub fn handle_http_request_msg(
                 view.abort_handle = Some(handle);
                 task
             } else {
-                // Streaming path: UI stays responsive while body downloads
-                // Abort any previous streaming download for this tab first.
-                if let Some(prev) = view.stream_abort_handle.take() {
-                    prev.abort();
-                }
-                let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-                let stream_id = app.http_stream.next_stream_id();
+                let (tx, rx) = tokio::sync::mpsc::channel(16);
                 app.http_stream
                     .receivers
-                    .insert(index, (stream_id, Arc::new(Mutex::new(Some(rx)))));
-
-                let http_client_clone = http_client;
-
+                    .insert(index, (operation_id, Arc::new(Mutex::new(Some(rx)))));
                 let stream_task = tokio::spawn(async move {
-                    if let Some(ms) = delay_ms {
-                        tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    if delay_ms != 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
                     }
-                    if let Err(e) =
-                        client::send_request_stream(&http_client_clone, request, tx.clone()).await
-                    {
-                        let _ =
-                            tx.send(crate::http_client::response::HttpStreamEvent::StreamError(
-                                e.to_string(),
-                            ));
-                    }
+                    let result = client::execute(
+                        &http_client,
+                        request,
+                        max_response_bytes,
+                        Some(&tx),
+                        Some(&cookies),
+                    )
+                    .await
+                    .map_err(|error| request_execution::redact_error(error, &secrets));
+                    let _ = tx
+                        .send(crate::http_client::response::HttpStreamEvent::Finished(
+                            Box::new(result),
+                        ))
+                        .await;
                 });
                 view.stream_abort_handle = Some(stream_task.abort_handle());
                 Task::none()
             }
         }
-        http_request_view::Message::ResponseReceived(ref result, ref warnings) => {
+        http_request_view::Message::ResponseReceived(result, warnings) => {
+            let response = match result {
+                Ok(response) => response,
+                Err(error) => {
+                    return handle_http_request_msg(
+                        app,
+                        index,
+                        http_request_view::Message::ResponsePrepared(Err(error), warnings),
+                    );
+                }
+            };
+            let Some(operation_id) = view.operation_id else {
+                return Task::none();
+            };
+            let request_data = view.pending_request_data.take();
+            let secrets = std::mem::take(&mut view.pending_secret_values);
+            view.prepare_response();
+            let (task, handle) = Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        use crate::persistence::redact::{
+                            redact_json, redact_secret_values, redact_url,
+                        };
+
+                        let request_data = request_data
+                            .map(|data| redact_secret_values(&redact_json(&data), &secrets));
+                        let response_data = crate::services::history_service::http_response_data(
+                            &response, &secrets,
+                        );
+                        let history_url =
+                            redact_secret_values(&redact_url(&response.url), &secrets);
+                        let preview = http_request_view::ResponsePreview::new(&response);
+                        Box::new(http_request_view::PreparedResponse {
+                            response,
+                            preview,
+                            history_url,
+                            request_data,
+                            response_data,
+                        })
+                    })
+                    .await
+                    .map_err(|_| {
+                        crate::error::AppError::Runtime(
+                            "Response preparation worker stopped".into(),
+                        )
+                    })
+                },
+                move |result| {
+                    Message::HttpOperationFinished(
+                        operation_id,
+                        http_request_view::Message::ResponsePrepared(result, warnings.clone()),
+                    )
+                },
+            )
+            .abortable();
+            view.abort_handle = Some(handle);
+            task
+        }
+        http_request_view::Message::ResponsePrepared(result, warnings) => {
             let Some(view) = app.request_tabs.get_mut(index) else {
                 return Task::none();
             };
-            for warning in warnings {
+            let persist_cookies = std::mem::take(&mut view.pending_cookies);
+            view.operation_id = None;
+            view.abort_handle = None;
+            view.stream_abort_handle = None;
+            for warning in &warnings {
                 if let Some(json) = warning.strip_prefix("__SCRIPT_OUTPUT__") {
                     if let Ok(output) =
                         serde_json::from_str::<http_request_view::ScriptOutput>(json)
@@ -549,65 +467,18 @@ pub fn handle_http_request_msg(
             }
             let mut history_task = Task::none();
             match result {
-                Ok(response) => {
-                    use crate::persistence::redact::{redact_json, redact_secret_values};
-                    // Redact before anything is kept in memory or written to the
-                    // DB: history rows are indexed, exported and rendered.
-                    let secret_values = std::mem::take(&mut view.pending_secret_values);
-                    let request_data = view
-                        .pending_request_data
-                        .take()
-                        .map(|d| redact_secret_values(&redact_json(&d), &secret_values));
-                    // Cap the body before serializing: bodies can reach ~10MB
-                    // and only MAX_HISTORY_RESPONSE_BYTES are persisted.
-                    let max = crate::persistence::database::MAX_HISTORY_RESPONSE_BYTES;
-                    let body = truncate_history_body(&response.body, max);
-                    let summary = serde_json::json!({
-                        "url": &response.url,
-                        "method": &response.method,
-                        "status": response.status,
-                        "headers": &response.headers,
-                        "body": body,
-                        "body_encoding": &response.body_encoding,
-                        "duration": response.duration.as_millis() as u64,
-                        "size": response.size,
-                        "redirect_chain": &response.redirect_chain,
-                    });
-                    let response_data = Some(redact_secret_values(
-                        &redact_json(&summary.to_string()),
-                        &secret_values,
-                    ));
-
-                    let (new_total, new_domains) = {
-                        if let Ok(mut jar) = app.cookie_jar.lock() {
-                            for (key, value) in &response.headers {
-                                if key.eq_ignore_ascii_case("set-cookie") {
-                                    jar.insert_from_set_cookie(value, &response.url);
-                                }
-                            }
-                            let total = jar.total_count();
-                            let domains = jar.domain_count();
-                            if let Err(e) =
-                                crate::persistence::database::save_cookies(&app.db_conn, &jar)
-                            {
-                                log::warn!("Failed to persist cookies: {e}");
-                            }
-                            (total, domains)
-                        } else {
-                            log::error!("Failed to acquire cookie_jar lock for response cookies");
-                            (0, 0)
-                        }
-                    };
-                    view.cookie_count = new_total;
-                    view.cookie_domain_count = new_domains;
-
+                Ok(prepared) => {
+                    let http_request_view::PreparedResponse {
+                        response,
+                        preview,
+                        history_url: url,
+                        request_data,
+                        response_data,
+                    } = *prepared;
+                    let response_data = Some(response_data);
                     let method = response.method.to_string();
                     let status = Some(response.status);
                     let duration_ms = Some(response.duration.as_millis() as u64);
-                    let url = redact_secret_values(
-                        &crate::persistence::redact::redact_url(&response.url),
-                        &secret_values,
-                    );
 
                     history_task = if let Some(db_path) = app.db_path.clone() {
                         Task::perform(
@@ -696,15 +567,20 @@ pub fn handle_http_request_msg(
                             response.duration.as_millis()
                         ));
                     }
+                    view.show_response(response, preview);
                 }
                 Err(e) => {
+                    view.pending_request_data = None;
+                    view.pending_secret_values.clear();
+                    view.show_response_error(&e);
                     app.toast_manager.error(format!("Request failed: {e}"));
                 }
             }
-            if let Some(v) = app.request_tabs.get_mut(index) {
-                v.update(msg);
+            if persist_cookies {
+                app.persist_response_cookies();
+            } else {
+                app.sync_cookie_data_to_tabs();
             }
-            app.sync_cookie_data_to_tabs();
             history_task
         }
         http_request_view::Message::MultipartBrowseFile(entry_id) => {
@@ -737,17 +613,10 @@ pub fn handle_http_request_msg(
             })
         }
         http_request_view::Message::DownloadResponse => {
-            let view = app.request_tabs.get(index).cloned();
+            let response = view.last_response.clone();
             Task::perform(
                 async move {
-                    let view = match view {
-                        Some(v) => v,
-                        None => return Err("No tab".to_string()),
-                    };
-                    let response = match &view.last_response {
-                        Some(r) => r.clone(),
-                        None => return Err("No response".to_string()),
-                    };
+                    let response = response.ok_or_else(|| "No response".to_string())?;
                     let content_type = response
                         .headers
                         .iter()
@@ -789,7 +658,12 @@ pub fn handle_http_request_msg(
                         "bin"
                     };
 
-                    let suggested_name = format!("response.{ext}");
+                    let stem = if response.truncated {
+                        "response-partial"
+                    } else {
+                        "response"
+                    };
+                    let suggested_name = format!("{stem}.{ext}");
 
                     let save_dialog = rfd::AsyncFileDialog::new()
                         .set_file_name(suggested_name)
@@ -851,6 +725,9 @@ pub fn handle_http_request_msg(
                 handle.abort();
             }
             app.http_stream.receivers.remove(&index);
+            view.operation_id = None;
+            view.pending_request_data = None;
+            view.pending_secret_values.clear();
             view.update(http_request_view::Message::SetIdle);
             app.toast_manager.warning("Request cancelled".to_string());
             Task::none()
@@ -1062,7 +939,9 @@ pub fn handle_http_request_msg(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::http_client::config::TlsConfig;
+    use crate::http_client::client::build_client_cache_key;
+    use crate::http_client::config::{RequestConfig, TlsConfig};
+    use std::collections::HashMap;
 
     #[test]
     fn default_config_reuses_the_shared_client() {
@@ -1081,13 +960,12 @@ mod tests {
             cookie_store: false,
             ..RequestConfig::default()
         };
-        assert!(needs_custom_client(&no_cookie_store));
+        assert!(!needs_custom_client(&no_cookie_store));
     }
 
     #[test]
     fn client_cache_evicts_the_least_recently_used_entry() {
         let mut cache = HashMap::new();
-        let fallback = Arc::new(reqwest::Client::new());
         let mut last_key = String::new();
 
         // `timeout` is part of the cache key, so each config misses.
@@ -1097,7 +975,7 @@ mod tests {
                 ..RequestConfig::default()
             };
             last_key = build_client_cache_key(&config);
-            let client = client_for_request(&config, &mut cache, &fallback);
+            let client = client_for_request(&config, &mut cache).unwrap();
             assert!(Arc::ptr_eq(&client, &cache.get(&last_key).unwrap().0));
         }
 
@@ -1111,16 +989,28 @@ mod tests {
         assert!(!cache.contains_key(&build_client_cache_key(&oldest)));
         assert!(cache.contains_key(&last_key));
     }
-
     #[test]
-    fn truncate_history_body_keeps_utf8_boundaries() {
-        let short = "hello";
-        assert_eq!(truncate_history_body(short, 10), short);
-
-        let body = "á".repeat(10);
-        let out = truncate_history_body(&body, 5);
-        assert!(out.starts_with("áá"));
-        assert!(out.ends_with("...[body truncated]"));
-        assert!(out.is_char_boundary(out.len()));
+    fn script_display_redacts_fixture_credentials_from_logs_and_assertions() {
+        let secret = "SCRIPT-CREDENTIAL-FIXTURE";
+        let mut output = http_request_view::ScriptOutput::default();
+        report_script(
+            &mut output,
+            Ok(ScriptOutput {
+                variables: HashMap::from([("input".into(), secret.into())]),
+                logs: vec![format!("header value {secret}")],
+                errors: vec![format!("script error {secret}")],
+                test_results: vec![crate::protocols::script_engine::TestResult {
+                    name: "failed test".into(),
+                    passed: false,
+                    message: Some(secret.into()),
+                }],
+            }),
+            &[secret.into()],
+            true,
+        );
+        let serialized = serde_json::to_string(&output).unwrap();
+        assert!(!serialized.contains(secret));
+        assert!(serialized.contains("header value __redacted__"));
+        assert!(!output.test_results[0].passed);
     }
 }

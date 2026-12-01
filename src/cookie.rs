@@ -69,6 +69,7 @@ pub struct Cookie {
     pub name: String,
     pub value: String,
     pub domain: String,
+    pub host_only: bool,
     pub path: String,
     pub secure: bool,
     pub http_only: bool,
@@ -171,11 +172,12 @@ impl CookieJar {
         }
 
         let mut domain = String::new();
-        let mut path = "/".to_string();
+        let mut path = None;
         let mut secure = false;
         let mut http_only = false;
         let mut same_site = SameSite::default();
         let mut expires = None;
+        let mut max_age = None;
 
         for part in &parts[1..] {
             let part = part.trim();
@@ -194,20 +196,29 @@ impl CookieJar {
                     }
                 }
                 "domain" => domain = value.unwrap_or_default().to_string(),
-                "path" => path = value.unwrap_or("/").to_string(),
+                "path" => {
+                    path = value
+                        .filter(|path| path.starts_with('/'))
+                        .map(str::to_string)
+                }
+                "max-age" => max_age = value.and_then(|value| value.parse::<i64>().ok()),
                 "expires" => expires = value.map(str::to_string),
                 _ => {}
             }
         }
 
-        let Some(host) = reqwest::Url::parse(request_url)
-            .ok()
-            .and_then(|url| url.host_str().map(|host| host.to_ascii_lowercase()))
-        else {
+        let Ok(url) = reqwest::Url::parse(request_url) else {
             return;
         };
+        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
+            return;
+        };
+        if secure && url.scheme() != "https" {
+            return;
+        }
 
-        if domain.is_empty() {
+        let host_only = domain.is_empty();
+        if host_only {
             domain = host;
         } else {
             let normalized = domain
@@ -238,10 +249,24 @@ impl CookieJar {
             domain = normalized;
         }
 
+        let path = path.unwrap_or_else(|| {
+            let (parent, _) = url.path().rsplit_once('/').unwrap_or_default();
+            if parent.is_empty() {
+                "/".to_string()
+            } else {
+                parent.to_string()
+            }
+        });
+        if let Some(age) = max_age {
+            let now = chrono::Utc::now().timestamp();
+            let timestamp = now.saturating_add(age.max(0)).min(253_402_300_799);
+            expires = chrono::DateTime::from_timestamp(timestamp, 0).map(|time| time.to_rfc3339());
+        }
         let cookie = Cookie {
             name,
             value,
             domain,
+            host_only,
             path,
             secure,
             http_only,
@@ -263,7 +288,7 @@ impl CookieJar {
         };
 
         let host = parsed.host_str().unwrap_or("");
-        let is_secure = parsed.scheme() == "https";
+        let is_secure = matches!(parsed.scheme(), "https" | "wss");
         let request_path = parsed.path();
         let now = chrono::Utc::now().timestamp();
 
@@ -272,7 +297,7 @@ impl CookieJar {
         for (domain, cookies) in &self.cookies {
             if Self::domain_matches(host, domain) {
                 for cookie in cookies {
-                    if cookie.is_expired(now) {
+                    if cookie.is_expired(now) || (cookie.host_only && host != domain) {
                         continue;
                     }
                     if cookie.path_matches(request_path) && (!cookie.secure || is_secure) {
@@ -282,6 +307,7 @@ impl CookieJar {
             }
         }
 
+        result.sort_by_key(|cookie| std::cmp::Reverse(cookie.path.len()));
         result
     }
 
@@ -405,67 +431,57 @@ impl CookieJar {
             String::new(),
         ];
         for cookie in self.all_cookies() {
-            let domain = if cookie.domain.starts_with('.') {
-                cookie.domain.clone()
-            } else {
-                format!(".{}", cookie.domain)
-            };
-            let include_subdomains = if cookie.domain.starts_with('.') {
-                "TRUE"
-            } else {
-                "FALSE"
-            };
+            let subdomains = if cookie.host_only { "FALSE" } else { "TRUE" };
             let secure = if cookie.secure { "TRUE" } else { "FALSE" };
+            let marker = if cookie.http_only { "#HttpOnly_" } else { "" };
             let expires = cookie
                 .expires
-                .as_ref()
-                .and_then(|e| parse_cookie_expiry(e))
+                .as_deref()
+                .and_then(parse_cookie_expiry)
                 .unwrap_or(0);
             lines.push(format!(
-                "{}\t{}\t{}\t{}\t{}\t{}",
-                domain, include_subdomains, cookie.path, secure, expires, cookie.name
+                "{marker}{}\t{subdomains}\t{}\t{secure}\t{expires}\t{}\t{}",
+                cookie.domain, cookie.path, cookie.name, cookie.value
             ));
-            lines.push(cookie.value.clone());
         }
         lines.join("\n")
     }
 
     pub fn from_netscape(content: &str) -> Result<CookieJar, String> {
         let mut jar = CookieJar::new();
-        let lines: Vec<&str> = content.lines().collect();
-        let mut i = 0;
-        while i < lines.len() {
-            let line = lines[i].trim();
+        let mut lines = content.lines().peekable();
+        while let Some(line) = lines.next() {
+            let (http_only, line) = (
+                line.starts_with("#HttpOnly_"),
+                line.trim_start_matches("#HttpOnly_"),
+            );
             if line.is_empty() || line.starts_with('#') {
-                i += 1;
                 continue;
             }
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() < 7 {
-                i += 1;
+            let parts: Vec<_> = line.splitn(7, '\t').collect();
+            let [domain, subdomains, path, secure, expires, name, ..] = parts.as_slice() else {
                 continue;
-            }
-            let domain = parts[0].to_string();
-            let path = parts[2].to_string();
-            let secure = parts[3].eq_ignore_ascii_case("TRUE");
-            let name = parts[5].to_string();
-            let value = if i + 1 < lines.len() {
-                let v = lines[i + 1].trim().to_string();
-                i += 2;
-                v
-            } else {
-                i += 1;
-                String::new()
             };
+            let value = parts
+                .get(6)
+                .copied()
+                .or_else(|| lines.next_if(|line| !line.contains('\t') && !line.starts_with('#')))
+                .unwrap_or_default();
             jar.insert(Cookie {
-                name,
-                value,
-                domain,
-                path,
-                secure,
-                http_only: false,
+                name: name.to_string(),
+                value: value.to_string(),
+                domain: domain.trim_start_matches('.').to_ascii_lowercase(),
+                host_only: !subdomains.eq_ignore_ascii_case("TRUE"),
+                path: path.to_string(),
+                secure: secure.eq_ignore_ascii_case("TRUE"),
+                http_only,
                 same_site: SameSite::Lax,
-                expires: None,
+                expires: expires
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|timestamp| *timestamp != 0)
+                    .and_then(|timestamp| chrono::DateTime::from_timestamp(timestamp, 0))
+                    .map(|timestamp| timestamp.to_rfc3339()),
             });
         }
         Ok(jar)
@@ -481,6 +497,7 @@ impl CookieJar {
                     "name": c.name,
                     "value": c.value,
                     "domain": c.domain,
+                    "hostOnly": c.host_only,
                     "path": c.path,
                     "secure": c.secure,
                     "httpOnly": c.http_only,
@@ -499,7 +516,12 @@ impl CookieJar {
         for v in cookies {
             let name = v["name"].as_str().unwrap_or("").to_string();
             let value = v["value"].as_str().unwrap_or("").to_string();
-            let domain = v["domain"].as_str().unwrap_or("").to_string();
+            let domain = v["domain"]
+                .as_str()
+                .unwrap_or("")
+                .trim_start_matches('.')
+                .to_ascii_lowercase();
+            let host_only = v["hostOnly"].as_bool().unwrap_or(true);
             let path = v["path"].as_str().unwrap_or("/").to_string();
             let secure = v["secure"].as_bool().unwrap_or(false);
             let http_only = v["httpOnly"].as_bool().unwrap_or(false);
@@ -516,6 +538,7 @@ impl CookieJar {
                 name,
                 value,
                 domain,
+                host_only,
                 path,
                 secure,
                 http_only,
@@ -538,6 +561,38 @@ impl CookieJar {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_only_scope_survives_sqlite_and_exports() {
+        let mut jar = CookieJar::new();
+        jar.insert_from_set_cookie(
+            "session=sample; Secure; HttpOnly",
+            "https://parent.example.test/api/login",
+        );
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        crate::persistence::database::init_schema(&conn).unwrap();
+        crate::persistence::database::save_cookies(&conn, &jar).unwrap();
+
+        let jars = [
+            crate::persistence::database::load_cookies(&conn).unwrap(),
+            CookieJar::from_json(&jar.to_json_pretty().unwrap()).unwrap(),
+            CookieJar::from_netscape(&jar.to_netscape()).unwrap(),
+        ];
+        for restored in jars {
+            assert!(restored
+                .to_cookie_header("https://parent.example.test/api/")
+                .is_some());
+            assert!(restored
+                .to_cookie_header("https://child.parent.example.test/api/")
+                .is_none());
+            assert!(restored
+                .to_cookie_header("https://parent.example.test/")
+                .is_none());
+            assert!(restored
+                .to_cookie_header("http://parent.example.test/api/")
+                .is_none());
+        }
+    }
 
     #[test]
     fn parse_simple_set_cookie() {
@@ -631,6 +686,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -648,6 +704,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: ".example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -690,6 +747,7 @@ mod tests {
             name: "old".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -700,6 +758,7 @@ mod tests {
             name: "fresh".to_string(),
             value: "2".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -718,6 +777,7 @@ mod tests {
             name: "old".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -728,6 +788,7 @@ mod tests {
             name: "fresh".to_string(),
             value: "2".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -746,6 +807,7 @@ mod tests {
             name: "token".to_string(),
             value: r#"val"ue"#.to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -763,6 +825,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: true,
             http_only: false,
@@ -780,6 +843,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: true,
             http_only: false,
@@ -797,6 +861,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/api".to_string(),
             secure: false,
             http_only: false,
@@ -820,6 +885,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -830,6 +896,7 @@ mod tests {
             name: "b".to_string(),
             value: "2".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -849,6 +916,7 @@ mod tests {
             name: "sid".to_string(),
             value: "old".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -859,6 +927,7 @@ mod tests {
             name: "sid".to_string(),
             value: "new".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -876,6 +945,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -893,6 +963,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "a.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -903,6 +974,7 @@ mod tests {
             name: "b".to_string(),
             value: "2".to_string(),
             domain: "b.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -921,6 +993,7 @@ mod tests {
             name: "a".to_string(),
             value: "1".to_string(),
             domain: "a.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -931,6 +1004,7 @@ mod tests {
             name: "b".to_string(),
             value: "2".to_string(),
             domain: "a.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -941,6 +1015,7 @@ mod tests {
             name: "c".to_string(),
             value: "3".to_string(),
             domain: "b.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: false,
             http_only: false,
@@ -964,6 +1039,7 @@ mod tests {
             name: "sid".to_string(),
             value: "abc".to_string(),
             domain: "example.com".to_string(),
+            host_only: false,
             path: "/".to_string(),
             secure: true,
             http_only: true,

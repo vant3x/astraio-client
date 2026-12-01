@@ -1,4 +1,30 @@
 use crate::error::AppError;
+
+#[derive(Debug)]
+pub struct ImportedCollection {
+    pub name: String,
+    #[allow(dead_code)]
+    pub description: Option<String>,
+    pub folders: Vec<ImportedFolder>,
+    pub requests: Vec<ImportedRequest>,
+}
+
+#[derive(Debug)]
+pub struct ImportedFolder {
+    pub name: String,
+    pub requests: Vec<ImportedRequest>,
+}
+
+#[derive(Debug)]
+pub struct ImportedRequest {
+    pub name: String,
+    pub method: String,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<String>,
+    pub params: Vec<(String, String)>,
+}
+
 use crate::export::har::HarLog;
 use serde::Deserialize;
 
@@ -7,15 +33,12 @@ struct HarRoot {
     log: HarLog,
 }
 
-pub fn parse_har_collection(
-    json: &str,
-) -> Result<crate::import::postman::ImportedCollection, AppError> {
+pub fn parse_har_collection(json: &str) -> Result<ImportedCollection, AppError> {
     let root: HarRoot = serde_json::from_str(json)
         .map_err(|e| AppError::Parse(format!("Invalid HAR JSON: {e}")))?;
 
     use std::collections::HashMap;
-    let mut folders_map: HashMap<String, Vec<crate::import::postman::ImportedRequest>> =
-        HashMap::new();
+    let mut folders_map: HashMap<String, Vec<ImportedRequest>> = HashMap::new();
     let mut root_requests = Vec::new();
 
     for entry in &root.log.entries {
@@ -45,14 +68,13 @@ pub fn parse_har_collection(
             .map(|qp| (qp.name.clone(), qp.value.clone()))
             .collect();
 
-        let imported_req = crate::import::postman::ImportedRequest {
+        let imported_req = ImportedRequest {
             name,
             method: req.method.clone(),
             url,
             headers,
             body,
             params,
-            scripts: None,
         };
 
         if let Some(h) = host {
@@ -64,7 +86,7 @@ pub fn parse_har_collection(
 
     let mut folders = Vec::new();
     for (host_name, reqs) in folders_map {
-        folders.push(crate::import::postman::ImportedFolder {
+        folders.push(ImportedFolder {
             name: host_name,
             requests: reqs,
         });
@@ -76,7 +98,7 @@ pub fn parse_har_collection(
         format!("HAR - {}", root.log.creator.name)
     };
 
-    Ok(crate::import::postman::ImportedCollection {
+    Ok(ImportedCollection {
         name: col_name,
         description: Some(format!("Imported from HAR v{}", root.log.version)),
         folders,

@@ -110,26 +110,88 @@ pub fn validate_query(query: &str) -> Result<(), AppError> {
         return Err(AppError::Validation("Query must start with a valid operation: query, mutation, subscription, fragment, or shorthand { }".to_string()));
     }
 
-    // Count braces, skipping string literals
-    let mut open_braces = 0;
-    let mut close_braces = 0;
-    let mut in_string = false;
-    let mut chars = trimmed.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '"' if !in_string => in_string = true,
-            '"' if in_string => in_string = false,
-            '\\' if in_string => {
+    // Lightweight lexer for delimiter errors. This is intentionally not a
+    // GraphQL grammar/parser; the server remains authoritative for semantics.
+    let mut stack: Vec<(char, usize, usize)> = Vec::new();
+    let mut chars = trimmed.char_indices().peekable();
+    let (mut line, mut column) = (1usize, 1usize);
+    while let Some((_, ch)) = chars.next() {
+        if ch == '#' {
+            for (_, rest) in chars.by_ref() {
+                if rest == '\n' {
+                    break;
+                }
+            }
+            line += 1;
+            column = 1;
+            continue;
+        }
+        if ch == '"' {
+            let triple = chars.peek().is_some_and(|(_, c)| *c == '"');
+            if triple {
                 chars.next();
-            } // skip escaped char
-            '{' if !in_string => open_braces += 1,
-            '}' if !in_string => close_braces += 1,
-            _ => {}
+                if chars.peek().is_some_and(|(_, c)| *c == '"') {
+                    chars.next();
+                }
+                let mut closed = false;
+                while let Some((_, c)) = chars.next() {
+                    if c == '"'
+                        && chars.next_if(|(_, next)| *next == '"').is_some()
+                        && chars.next_if(|(_, next)| *next == '"').is_some()
+                    {
+                        closed = true;
+                        break;
+                    }
+                }
+                if !closed {
+                    return Err(AppError::Validation(format!(
+                        "Unterminated block string at line {line}, column {column}"
+                    )));
+                }
+            } else {
+                let mut escaped = false;
+                let mut closed = false;
+                for (_, c) in chars.by_ref() {
+                    if c == '"' && !escaped {
+                        closed = true;
+                        break;
+                    }
+                    escaped = c == '\\' && !escaped;
+                }
+                if !closed {
+                    return Err(AppError::Validation(format!(
+                        "Unterminated string at line {line}, column {column}"
+                    )));
+                }
+            }
+            column += 1;
+            continue;
+        }
+        if matches!(ch, '{' | '(' | '[') {
+            stack.push((ch, line, column));
+        } else if matches!(ch, '}' | ')' | ']') {
+            let expected = match ch {
+                '}' => '{',
+                ')' => '(',
+                ']' => '[',
+                _ => unreachable!(),
+            };
+            match stack.pop() {
+                Some((open, _, _)) if open == expected => {},
+                Some((open, open_line, open_column)) => return Err(AppError::Validation(format!("Mismatched delimiter '{ch}' at line {line}, column {column}; '{open}' opened at line {open_line}, column {open_column}"))),
+                None => return Err(AppError::Validation(format!("Unexpected '{ch}' at line {line}, column {column}"))),
+            }
+        }
+        if ch == '\n' {
+            line += 1;
+            column = 1;
+        } else {
+            column += 1;
         }
     }
-    if open_braces != close_braces {
+    if let Some((open, open_line, open_column)) = stack.pop() {
         return Err(AppError::Validation(format!(
-            "Unbalanced braces: {open_braces} opening, {close_braces} closing"
+            "Unclosed '{open}' opened at line {open_line}, column {open_column}"
         )));
     }
 
@@ -277,6 +339,7 @@ pub mod graphql_ws {
 #[derive(Debug, Clone)]
 pub enum SubscriptionUpdate {
     Connected,
+    Dropped(u64),
     Data(GraphQLResponse),
     Error(String),
     Completed,
@@ -289,7 +352,7 @@ pub async fn run_subscription(
     request: crate::protocols::websocket::WsRequest,
     graphql_request: GraphQLRequest,
     subscription_id: String,
-    updates: tokio::sync::mpsc::UnboundedSender<SubscriptionUpdate>,
+    updates: tokio::sync::mpsc::Sender<SubscriptionUpdate>,
     stop: tokio::sync::mpsc::UnboundedReceiver<()>,
 ) {
     let result =
@@ -299,14 +362,14 @@ pub async fn run_subscription(
         Ok(()) => SubscriptionUpdate::Completed,
         Err(e) => SubscriptionUpdate::Error(e.to_string()),
     };
-    let _ = updates.send(update);
+    let _ = updates.send(update).await;
 }
 
 async fn run_subscription_inner(
     request: crate::protocols::websocket::WsRequest,
     graphql_request: GraphQLRequest,
     subscription_id: &str,
-    updates: &tokio::sync::mpsc::UnboundedSender<SubscriptionUpdate>,
+    updates: &tokio::sync::mpsc::Sender<SubscriptionUpdate>,
     mut stop: tokio::sync::mpsc::UnboundedReceiver<()>,
 ) -> Result<(), AppError> {
     use crate::protocols::websocket::WsEvent;
@@ -342,6 +405,7 @@ async fn run_subscription_inner(
                 }
                 event = receiver.recv() => {
                     match event {
+                        Some(WsEvent::Dropped(count)) => { let _ = updates.send(SubscriptionUpdate::Dropped(count)).await; }
                         Some(WsEvent::Message(msg)) => {
                             match serde_json::from_str::<ServerMessage>(&msg.data) {
                                 Ok(ServerMessage::ConnectionAck { .. }) => break,
@@ -391,7 +455,7 @@ async fn run_subscription_inner(
             },
         )?;
 
-        if updates.send(SubscriptionUpdate::Connected).is_err() {
+        if updates.send(SubscriptionUpdate::Connected).await.is_err() {
             let _ = sender.send_close("UI closed");
             return Ok(());
         }
@@ -408,6 +472,7 @@ async fn run_subscription_inner(
                 }
                 event = receiver.recv() => {
                     match event {
+                        Some(WsEvent::Dropped(count)) => { let _ = updates.send(SubscriptionUpdate::Dropped(count)).await; }
                         Some(WsEvent::Message(msg)) => {
                             let server_msg = match serde_json::from_str::<ServerMessage>(&msg.data) {
                                 Ok(server_msg) => server_msg,
@@ -418,7 +483,7 @@ async fn run_subscription_inner(
                             };
                             match server_msg {
                                 ServerMessage::Next { id, payload } if id == subscription_id => {
-                                    if updates.send(SubscriptionUpdate::Data(payload.into_response())).is_err() {
+                                    if updates.send(SubscriptionUpdate::Data(payload.into_response())).await.is_err() {
                                         return Ok(());
                                     }
                                 }
@@ -766,7 +831,7 @@ mod tests {
             .unwrap();
         });
 
-        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::channel(128);
         let (stop_tx, stop_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = tokio::spawn(run_subscription(
             crate::protocols::websocket::WsRequest {
@@ -864,7 +929,7 @@ mod tests {
             assert!(text.contains("sub_test"));
         });
 
-        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (updates_tx, mut updates_rx) = tokio::sync::mpsc::channel(128);
         let (stop_tx, stop_rx) = tokio::sync::mpsc::unbounded_channel();
         let handle = tokio::spawn(run_subscription(
             crate::protocols::websocket::WsRequest {

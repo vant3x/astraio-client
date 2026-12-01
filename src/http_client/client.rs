@@ -1,13 +1,16 @@
 use super::config::RequestConfig;
 use super::request::{HttpMethod, HttpRequest, MultipartField, MultipartValue};
 use super::response::{BodyEncoding, HttpResponse, HttpStreamEvent};
+use crate::cookie::CookieJar;
 use crate::data::auth::Auth;
 use crate::error::AppError;
 use base64::Engine;
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
 const MAX_BODY_SIZE: usize = 10 * 1024 * 1024;
 
 fn is_binary_content_type(content_type: &str) -> bool {
@@ -25,69 +28,100 @@ fn is_binary_content_type(content_type: &str) -> bool {
         || content_type.contains("application/x-sharedlib")
 }
 
-async fn read_response_body(
-    mut res: reqwest::Response,
-) -> Result<(String, BodyEncoding, u64), AppError> {
-    let content_type = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let declared_size = res.content_length();
-    let binary = is_binary_content_type(&content_type);
+pub(crate) type ClientCache = HashMap<String, (Arc<reqwest::Client>, Instant)>;
 
-    // Read incrementally and retain at most MAX_BODY_SIZE bytes. A huge
-    // response used to be fully buffered by `res.bytes()`/`res.text()` and
-    // only then truncated, which could exhaust memory.
-    let mut retained = Vec::new();
-    let mut total_size = 0u64;
-    while let Some(chunk) = res.chunk().await? {
-        total_size += chunk.len() as u64;
-        if retained.len() < MAX_BODY_SIZE {
-            let remaining = MAX_BODY_SIZE - retained.len();
-            let take = remaining.min(chunk.len());
-            retained.extend_from_slice(&chunk[..take]);
-        }
-        // If the server declared a body larger than the cap, we already have
-        // everything we need and can stop reading early.
-        if declared_size.is_some_and(|len| len as usize > MAX_BODY_SIZE)
-            && retained.len() >= MAX_BODY_SIZE
+pub(crate) fn build_client_cache_key(config: &RequestConfig) -> String {
+    use sha2::{Digest, Sha256};
+    let fingerprint = |bytes: &[u8]| {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    let proxy_part = if let Some(proxy) = &config.proxy {
+        let user = proxy
+            .auth
+            .as_ref()
+            .map_or("", |auth| auth.username.as_str());
+        let password = proxy
+            .auth
+            .as_ref()
+            .map_or("", |auth| auth.password.as_str());
+        let key_material = format!("{}\0{}\0{}", proxy.url, user, password);
+        format!("proxy:{}", fingerprint(key_material.as_bytes()))
+    } else {
+        config
+            .proxy_url
+            .as_deref()
+            .filter(|url| !url.is_empty())
+            .map_or_else(String::new, |url| {
+                format!("flat:{}", fingerprint(url.as_bytes()))
+            })
+    };
+    format!(
+        "{}|{}|{}|{}|{}|{}",
+        proxy_part,
+        config.tls.verify_ssl,
+        config.tls.ca_cert_path.as_deref().unwrap_or(""),
+        config.tls.client_cert_path.as_deref().unwrap_or(""),
+        config.tls.client_key_path.as_deref().unwrap_or(""),
+        config.timeout.as_millis(),
+    )
+}
+
+pub(crate) fn needs_custom_client(config: &RequestConfig) -> bool {
+    config
+        .proxy_url
+        .as_deref()
+        .is_some_and(|url| !url.is_empty())
+        || config.proxy.is_some()
+        || !config.tls.verify_ssl
+        || config.tls.ca_cert_path.is_some()
+        || config.tls.client_cert_path.is_some()
+}
+
+/// Returns a pooled client with the requested TLS and proxy configuration.
+pub(crate) fn client_for_request(
+    config: &RequestConfig,
+    cache: &mut ClientCache,
+) -> Result<Arc<reqwest::Client>, AppError> {
+    const CLIENT_CACHE_MAX: usize = 20;
+
+    let cache_key = build_client_cache_key(config);
+    if let Some((cached, last_used)) = cache.get_mut(&cache_key) {
+        *last_used = std::time::Instant::now();
+        return Ok(Arc::clone(cached));
+    }
+
+    if cache.len() >= CLIENT_CACHE_MAX {
+        if let Some(oldest_key) = cache
+            .iter()
+            .min_by_key(|(_, (_, t))| *t)
+            .map(|(k, _)| k.clone())
         {
-            break;
+            cache.remove(&oldest_key);
         }
     }
 
-    let size = declared_size.unwrap_or(total_size).max(total_size);
-    if binary {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&retained);
-        Ok((encoded, BodyEncoding::Base64, size))
-    } else {
-        let text = String::from_utf8_lossy(&retained);
-        if size > MAX_BODY_SIZE as u64 {
-            let truncated = crate::utils::truncate_str(&text, MAX_BODY_SIZE);
-            let display = format!(
-                "{truncated}\n\n--- Response truncated ({size} bytes total, showing first {MAX_BODY_SIZE} bytes) ---"
-            );
-            Ok((display, BodyEncoding::Text, size))
-        } else {
-            Ok((text.into_owned(), BodyEncoding::Text, size))
+    match build_client(config) {
+        Ok(c) => {
+            let c = Arc::new(c);
+            cache.insert(cache_key, (Arc::clone(&c), std::time::Instant::now()));
+            Ok(c)
         }
+        Err(e) => Err(e),
     }
 }
 
+pub(crate) fn client_builder() -> reqwest::ClientBuilder {
+    // AstraIO's request loop handles redirects and owns the retry budget.
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+}
+
 pub fn build_client(config: &RequestConfig) -> Result<reqwest::Client, AppError> {
-    let mut builder = reqwest::Client::builder();
-
-    // User-Agent
-    if !config.user_agent.is_empty() {
-        builder = builder.user_agent(&config.user_agent);
-    }
-
-    // Cookie store
-    if config.cookie_store {
-        builder = builder.cookie_store(true);
-    }
+    let mut builder = client_builder();
 
     // Proxy: prefer ProxyConfig (with auth) over flat proxy_url.
     // If no proxy is configured, reqwest automatically reads HTTP_PROXY/HTTPS_PROXY/NO_PROXY
@@ -102,7 +136,7 @@ pub fn build_client(config: &RequestConfig) -> Result<reqwest::Client, AppError>
             reqwest::Proxy::all(&proxy_config.url)?
         };
         builder = builder.proxy(proxy);
-    } else if let Some(proxy_url) = &config.proxy_url {
+    } else if let Some(proxy_url) = config.proxy_url.as_deref().filter(|url| !url.is_empty()) {
         let proxy = reqwest::Proxy::all(proxy_url)?;
         builder = builder.proxy(proxy);
     }
@@ -142,10 +176,7 @@ pub fn build_client(config: &RequestConfig) -> Result<reqwest::Client, AppError>
         builder = builder.identity(identity);
     }
 
-    builder
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .map_err(|e| AppError::Http(e.to_string()))
+    builder.build().map_err(|e| AppError::Http(e.to_string()))
 }
 
 async fn build_multipart_form(
@@ -186,7 +217,7 @@ async fn build_multipart_form(
 }
 
 /// Returns true if `a` and `b` share scheme + host + (explicit or default) port.
-fn same_origin(a: &str, b: &str) -> bool {
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
     match (reqwest::Url::parse(a), reqwest::Url::parse(b)) {
         (Ok(ua), Ok(ub)) => {
             ua.scheme() == ub.scheme()
@@ -203,11 +234,23 @@ async fn build_request_builder(
     request: &HttpRequest,
     current_url: &str,
     original_url: &str,
+    cookies: Option<&Mutex<CookieJar>>,
 ) -> Result<reqwest::RequestBuilder, AppError> {
     let method: reqwest::Method = request.method.to_string().parse()?;
     let mut req_builder = client.request(method, current_url.to_string());
 
     req_builder = req_builder.timeout(request.config.timeout);
+
+    // Apply the configured user agent per request so shared clients and
+    // settings changes cannot leave a stale client-level value in use.
+    if !request.config.user_agent.is_empty()
+        && !request
+            .headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("user-agent"))
+    {
+        req_builder = req_builder.header(reqwest::header::USER_AGENT, &request.config.user_agent);
+    }
 
     // If a redirect took us to a different origin, drop credential-bearing
     // headers so they aren't leaked to a host the user didn't explicitly
@@ -215,13 +258,38 @@ async fn build_request_builder(
     let cross_origin = current_url != original_url && !same_origin(original_url, current_url);
 
     for (key, value) in &request.headers {
-        if cross_origin && crate::persistence::redact::is_sensitive_header_name(key) {
-            log::warn!(
-                "Stripping '{key}' header on cross-origin redirect ({original_url} -> {current_url})"
-            );
+        let auth_header = matches!(
+            &request.auth,
+            Some(Auth::ApiKey { key: name, location: crate::data::auth::ApiKeyLocation::Header, .. })
+                if name.eq_ignore_ascii_case(key)
+        );
+        let marked_secret = request
+            .config
+            .sensitive_header_names
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case(key));
+        if cross_origin
+            && (auth_header
+                || marked_secret
+                || crate::persistence::redact::is_sensitive_header_name(key))
+        {
             continue;
         }
         req_builder = req_builder.header(key, value);
+    }
+
+    let manual_cookie = !cross_origin
+        && request
+            .headers
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("cookie"));
+    if !manual_cookie {
+        if let Some(header) = cookies
+            .and_then(|jar| jar.lock().ok())
+            .and_then(|jar| jar.to_cookie_header(current_url))
+        {
+            req_builder = req_builder.header(reqwest::header::COOKIE, header);
+        }
     }
 
     if !request.multipart_fields.is_empty() {
@@ -234,6 +302,20 @@ async fn build_request_builder(
     Ok(req_builder)
 }
 
+fn capture_cookies(cookies: Option<&Mutex<CookieJar>>, response: &reqwest::Response) {
+    use reqwest::header::SET_COOKIE;
+    if !response.headers().contains_key(SET_COOKIE) {
+        return;
+    }
+    if let Some(mut jar) = cookies.and_then(|jar| jar.lock().ok()) {
+        for header in response.headers().get_all(SET_COOKIE) {
+            if let Ok(value) = header.to_str() {
+                jar.insert_from_set_cookie(value, response.url().as_str());
+            }
+        }
+    }
+}
+
 async fn attempt_digest_auth(
     client: &reqwest::Client,
     request: &HttpRequest,
@@ -241,7 +323,8 @@ async fn attempt_digest_auth(
     www_auth: &str,
     user: &str,
     pass: &str,
-) -> Result<Option<(u16, Vec<(String, String)>, String, BodyEncoding, u64)>, AppError> {
+    cookies: Option<&Mutex<CookieJar>>,
+) -> Result<Option<reqwest::Response>, AppError> {
     let mut challenge = www_auth.to_string();
     let mut nonce_count = 1u32;
 
@@ -271,9 +354,14 @@ async fn attempt_digest_auth(
             .headers
             .push(("Authorization".to_string(), digest_header));
         let retry_builder =
-            build_request_builder(client, &retry_request, current_url, &request.url).await?;
+            build_request_builder(client, &retry_request, current_url, &request.url, cookies)
+                .await?;
 
-        let retry_res = retry_builder.send().await.map_err(AppError::from)?;
+        let retry_res = retry_builder
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        capture_cookies(cookies, &retry_res);
         let response_status = retry_res.status().as_u16();
 
         if response_status == 401
@@ -295,353 +383,251 @@ async fn attempt_digest_auth(
             }
         }
 
-        let response_headers = retry_res
-            .headers()
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_string()))
-            .collect();
-        let (body, encoding, size) = read_response_body(retry_res).await?;
-        return Ok(Some((
-            response_status,
-            response_headers,
-            body,
-            encoding,
-            size,
-        )));
+        return Ok(Some(retry_res));
     }
 
     Ok(None)
 }
 
+#[cfg(test)]
 pub async fn send_request(
     client: &reqwest::Client,
     request: HttpRequest,
 ) -> Result<HttpResponse, AppError> {
-    let url_for_log = request.url.clone();
-    let method_for_log = request.method.clone();
-    let max_retries = request.config.retry.max_retries;
-    let backoff_ms = request.config.retry.backoff_ms;
-    let max_redirects = match request.config.redirect_policy {
-        crate::http_client::config::RedirectPolicy::NoFollow => 0,
-        crate::http_client::config::RedirectPolicy::Limited(limit) => limit as usize,
-        crate::http_client::config::RedirectPolicy::Follow => request.config.max_redirects as usize,
-    };
-
-    let mut last_error = String::new();
-    let mut retry_delay_override: Option<Duration> = None;
-
-    for attempt in 0..=max_retries {
-        last_error.clear();
-        if attempt > 0 {
-            let default_delay =
-                Duration::from_millis(backoff_ms.saturating_mul(u64::from(attempt)));
-            let delay = retry_delay_override
-                .take()
-                .map_or(default_delay, |delay| delay.max(default_delay));
-            log::info!(
-                "Retry attempt {attempt}/{max_retries} after {}ms backoff",
-                delay.as_millis()
-            );
-            tokio::time::sleep(delay).await;
-        }
-
-        let mut redirect_chain: Vec<String> = Vec::new();
-        let mut current_url = request.url.clone();
-        let mut current_request = request.clone();
-        let mut response_status = 0u16;
-        let mut response_headers = Vec::new();
-        let mut response_body = String::new();
-        let mut response_body_encoding = BodyEncoding::Text;
-        let mut response_size = 0u64;
-        let total_start = Instant::now();
-
-        loop {
-            let req_builder =
-                match build_request_builder(client, &current_request, &current_url, &request.url)
-                    .await
-                {
-                    Ok(b) => b,
-                    Err(e) => {
-                        last_error = e.to_string();
-                        break;
-                    }
-                };
-
-            log::info!(
-                "Sending {} request to: {} (attempt {}/{})",
-                current_request.method,
-                current_url,
-                attempt + 1,
-                max_retries + 1
-            );
-
-            match req_builder.send().await {
-                Ok(res) => {
-                    let status = res.status().as_u16();
-                    let res_headers: Vec<(String, String)> = res
-                        .headers()
-                        .iter()
-                        .map(|(name, value)| {
-                            (name.to_string(), value.to_str().unwrap_or("").to_string())
-                        })
-                        .collect();
-
-                    if status == 401 {
-                        if let Some(Auth::Digest { user, pass }) = &current_request.auth {
-                            if !same_origin(&request.url, &current_url) {
-                                log::warn!(
-                                    "Refusing to send Digest credentials across origins ({} -> {current_url})",
-                                    request.url
-                                );
-                            } else if let Some(www_auth) = res
-                                .headers()
-                                .get("www-authenticate")
-                                .and_then(|v| v.to_str().ok())
-                            {
-                                if www_auth.starts_with("Digest ") {
-                                    match attempt_digest_auth(
-                                        client,
-                                        &current_request,
-                                        &current_url,
-                                        www_auth,
-                                        user,
-                                        pass,
-                                    )
-                                    .await
-                                    {
-                                        Ok(Some((status, headers, body, encoding, size))) => {
-                                            response_status = status;
-                                            response_headers = headers;
-                                            response_body = body;
-                                            response_body_encoding = encoding;
-                                            response_size = size;
-                                            break;
-                                        }
-                                        Ok(None) => {}
-                                        Err(e) => {
-                                            last_error = e.to_string();
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    let is_redirect = matches!(
-                        request.config.redirect_policy,
-                        crate::http_client::config::RedirectPolicy::Follow
-                            | crate::http_client::config::RedirectPolicy::Limited(_)
-                    ) && (status == 301
-                        || status == 302
-                        || status == 303
-                        || status == 307
-                        || status == 308);
-
-                    if is_redirect && redirect_chain.len() < max_redirects {
-                        let location = res
-                            .headers()
-                            .get("location")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("");
-
-                        if location.is_empty() {
-                            response_status = status;
-                            response_headers = res_headers;
-                            match read_response_body(res).await {
-                                Ok((body, encoding, size)) => {
-                                    response_body = body;
-                                    response_body_encoding = encoding;
-                                    response_size = size;
-                                }
-                                Err(e) => {
-                                    last_error = e.to_string();
-                                    break;
-                                }
-                            }
-                            break;
-                        }
-
-                        redirect_chain.push(current_url.clone());
-                        log::debug!("Redirect {status} -> {location}");
-
-                        // 303 always switches to GET (except HEAD). 301/302
-                        // are widely treated as POST -> GET. 307/308 preserve
-                        // both method and body.
-                        let switch_to_get = (status == 303
-                            && current_request.method != HttpMethod::Head)
-                            || (matches!(status, 301 | 302)
-                                && current_request.method == HttpMethod::Post);
-                        if switch_to_get {
-                            current_request.method = HttpMethod::Get;
-                            current_request.body = None;
-                            current_request.multipart_fields.clear();
-                            current_request
-                                .headers
-                                .retain(|(name, _)| !is_body_header(name));
-                        }
-
-                        current_url = if location.starts_with("http://")
-                            || location.starts_with("https://")
-                        {
-                            location.to_string()
-                        } else {
-                            match reqwest::Url::parse(&current_url) {
-                                Ok(base) => match base.join(location) {
-                                    Ok(joined) => joined.to_string(),
-                                    Err(e) => {
-                                        last_error = e.to_string();
-                                        break;
-                                    }
-                                },
-                                Err(e) => {
-                                    last_error = e.to_string();
-                                    break;
-                                }
-                            }
-                        };
-                        continue;
-                    }
-
-                    response_status = status;
-                    response_headers = res_headers;
-                    match read_response_body(res).await {
-                        Ok((body, encoding, size)) => {
-                            response_body = body;
-                            response_body_encoding = encoding;
-                            response_size = size;
-                        }
-                        Err(e) => {
-                            last_error = e.to_string();
-                            break;
-                        }
-                    }
-                    break;
-                }
-                Err(e) => {
-                    last_error = e.to_string();
-                    log::warn!(
-                        "Request failed (attempt {}/{}): {}",
-                        attempt + 1,
-                        max_retries + 1,
-                        last_error
-                    );
-                    break;
-                }
-            }
-        }
-
-        if last_error.is_empty() {
-            let total_duration = total_start.elapsed();
-            log::debug!("Total request completed in: {total_duration:?}");
-
-            let response = HttpResponse {
-                url: url_for_log.clone(),
-                method: method_for_log.clone(),
-                status: response_status,
-                headers: response_headers,
-                body: response_body,
-                body_encoding: response_body_encoding,
-                duration: total_duration,
-                size: response_size,
-                redirect_chain,
-            };
-
-            // Retry retryable statuses only when the user configured retries.
-            if attempt < max_retries && is_retryable_status(response.status) {
-                let default_delay =
-                    Duration::from_millis(backoff_ms.saturating_mul(u64::from(attempt + 1)));
-                retry_delay_override = Some(
-                    retry_after_delay(&response.headers)
-                        .map_or(default_delay, |delay| delay.max(default_delay)),
-                );
-                log::warn!(
-                    "Retrying after HTTP {} (attempt {}/{})",
-                    response.status,
-                    attempt + 1,
-                    max_retries + 1
-                );
-                continue;
-            }
-
-            return Ok(response);
-        }
-
-        if attempt == max_retries {
-            return Err(AppError::Http(last_error));
-        }
-    }
-
-    Err(AppError::Http(last_error))
+    execute(
+        client,
+        request,
+        MAX_BODY_SIZE,
+        None,
+        Some(&Mutex::default()),
+    )
+    .await
 }
 
-/// Stream an HTTP response, sending events as headers and body chunks arrive.
-/// This keeps the UI responsive for large responses.
-pub async fn send_request_stream(
+pub async fn execute(
     client: &reqwest::Client,
     request: HttpRequest,
-    tx: tokio::sync::mpsc::UnboundedSender<HttpStreamEvent>,
-) -> Result<(), AppError> {
-    let method_str = request.method.to_string();
+    max_body_size: usize,
+    progress: Option<&tokio::sync::mpsc::Sender<HttpStreamEvent>>,
+    cookies: Option<&Mutex<CookieJar>>,
+) -> Result<HttpResponse, AppError> {
+    use crate::http_client::config::RedirectPolicy;
 
-    let req_builder = build_request_builder(client, &request, &request.url, &request.url).await?;
+    let cookies = cookies.filter(|_| request.config.cookie_store);
+    let start = Instant::now();
+    let max_redirects = match request.config.redirect_policy {
+        RedirectPolicy::NoFollow => 0,
+        RedirectPolicy::Limited(limit) => limit as usize,
+        RedirectPolicy::Follow => request.config.max_redirects as usize,
+    };
+    // Each retry starts at the original URL, even after a redirect changed
+    // the method. Decide using the original request to avoid replaying a write.
+    let max_retries = if request.config.retry.allow_non_idempotent
+        || matches!(
+            request.method,
+            HttpMethod::Get
+                | HttpMethod::Head
+                | HttpMethod::Options
+                | HttpMethod::Trace
+                | HttpMethod::Put
+                | HttpMethod::Delete
+        ) {
+        request.config.retry.max_retries
+    } else {
+        0
+    };
+    let mut retry_after = Duration::ZERO;
+    let mut attempt = 0;
+    let (mut response, redirect_chain) = 'attempts: loop {
+        if attempt > 0 {
+            let delay = Duration::from_millis(
+                request
+                    .config
+                    .retry
+                    .backoff_ms
+                    .saturating_mul(u64::from(attempt)),
+            );
+            tokio::time::sleep(delay.max(retry_after)).await;
+        }
+        let mut current_request = request.clone();
+        let mut current_url = request.url.clone();
+        let mut redirects = Vec::new();
 
-    log::info!("Streaming {} request to: {}", method_str, request.url);
-
-    let res = req_builder.send().await.map_err(|e| {
-        let _ = tx.send(HttpStreamEvent::StreamError(e.to_string()));
-        AppError::from(e)
-    })?;
-
-    let status = res.status().as_u16();
-    let headers: Vec<(String, String)> = res
-        .headers()
-        .iter()
-        .map(|(name, value)| (name.to_string(), value.to_str().unwrap_or("").to_string()))
-        .collect();
-
-    let content_type = res
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-
-    let binary = is_binary_content_type(&content_type);
-
-    let _ = tx.send(HttpStreamEvent::HeadersReceived {
-        status,
-        headers,
-        url: request.url.clone(),
-        method: method_str.clone(),
-    });
-
-    let mut total_size: u64 = 0;
-    let mut res = res;
-
-    while let Some(chunk_result) = res.chunk().await.transpose() {
-        match chunk_result {
-            Ok(chunk) => {
-                total_size += chunk.len() as u64;
-                let event = if binary {
-                    HttpStreamEvent::BodyChunkBinary(chunk.to_vec())
-                } else {
-                    HttpStreamEvent::BodyChunk(chunk.to_vec())
-                };
-                if tx.send(event).is_err() {
-                    break;
+        loop {
+            let builder = build_request_builder(
+                client,
+                &current_request,
+                &current_url,
+                &request.url,
+                cookies,
+            )
+            .await?;
+            let mut response = match builder.send().await {
+                Ok(response) => response,
+                Err(error)
+                    if attempt < max_retries
+                        && (error.is_connect() || error.is_timeout() || error.is_request()) =>
+                {
+                    attempt += 1;
+                    retry_after = Duration::ZERO;
+                    continue 'attempts;
+                }
+                Err(error) => return Err(error.without_url().into()),
+            };
+            capture_cookies(cookies, &response);
+            if response.status().as_u16() == 401 && same_origin(&request.url, &current_url) {
+                if let Some(Auth::Digest { user, pass }) = &current_request.auth {
+                    if let Some(challenge) = response
+                        .headers()
+                        .get("www-authenticate")
+                        .and_then(|value| value.to_str().ok())
+                        .filter(|value| value.starts_with("Digest "))
+                    {
+                        if let Some(authenticated) = attempt_digest_auth(
+                            client,
+                            &current_request,
+                            &current_url,
+                            challenge,
+                            user,
+                            pass,
+                            cookies,
+                        )
+                        .await?
+                        {
+                            response = authenticated;
+                        }
+                    }
                 }
             }
-            Err(e) => {
-                let _ = tx.send(HttpStreamEvent::StreamError(e.to_string()));
-                return Err(AppError::Http(e.to_string()));
+            let status = response.status().as_u16();
+            if attempt < max_retries && is_retryable_status(status) {
+                retry_after = retry_after_delay(&response_headers(&response)).unwrap_or_default();
+                attempt += 1;
+                continue 'attempts;
             }
+            let location = response
+                .headers()
+                .get("location")
+                .and_then(|value| value.to_str().ok())
+                .filter(|value| !value.is_empty());
+            if redirects.len() < max_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
+                if let Some(location) = location {
+                    let next = response.url().join(location).map_err(|error| {
+                        AppError::Http(format!("Invalid redirect location: {error}"))
+                    })?;
+                    if !matches!(next.scheme(), "https" | "http") {
+                        return Err(AppError::Http("Unsupported redirect scheme".to_string()));
+                    }
+                    if current_request.method != HttpMethod::Head
+                        && (status == 303
+                            || (matches!(status, 301 | 302)
+                                && current_request.method == HttpMethod::Post))
+                    {
+                        current_request.method = HttpMethod::Get;
+                        current_request.body = None;
+                        current_request.multipart_fields.clear();
+                        current_request
+                            .headers
+                            .retain(|(name, _)| !is_body_header(name));
+                    }
+                    redirects.push(current_url);
+                    current_url = next.into();
+                    continue;
+                }
+            }
+            break 'attempts (response, redirects);
+        }
+    };
+
+    let status = response.status().as_u16();
+    let url = response.url().to_string();
+    let headers = response_headers(&response);
+    let binary = response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(is_binary_content_type);
+    if let Some(progress) = progress {
+        send_progress(
+            progress,
+            HttpStreamEvent::HeadersReceived {
+                status,
+                headers: headers.clone(),
+            },
+        )
+        .await?;
+    }
+
+    let declared_size = response.content_length();
+    let mut retained = Vec::new();
+    let mut received = 0u64;
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(reqwest::Error::without_url)?
+    {
+        received += chunk.len() as u64;
+        let take = (max_body_size - retained.len()).min(chunk.len());
+        retained.extend_from_slice(&chunk[..take]);
+        if let Some(progress) = progress.filter(|_| !binary && take > 0) {
+            send_progress(progress, HttpStreamEvent::BodyChunk(chunk.slice(..take))).await?;
+        }
+        if received > max_body_size as u64
+            || (retained.len() == max_body_size
+                && declared_size.is_some_and(|size| size > received))
+        {
+            break;
         }
     }
 
-    let _ = tx.send(HttpStreamEvent::StreamComplete { total_size });
+    let (body, body_encoding) = if binary {
+        (
+            base64::engine::general_purpose::STANDARD.encode(retained),
+            BodyEncoding::Base64,
+        )
+    } else {
+        (
+            String::from_utf8_lossy(&retained).into_owned(),
+            BodyEncoding::Text,
+        )
+    };
+    Ok(HttpResponse {
+        url,
+        method: request.method,
+        status,
+        headers,
+        body,
+        body_encoding,
+        duration: start.elapsed(),
+        size: declared_size.unwrap_or(received).max(received),
+        truncated: received > max_body_size as u64
+            || (received == max_body_size as u64
+                && declared_size.is_some_and(|size| size > received)),
+        redirect_chain,
+    })
+}
 
-    Ok(())
+fn response_headers(response: &reqwest::Response) -> Vec<(String, String)> {
+    response
+        .headers()
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.to_string(),
+                value.to_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn send_progress(
+    progress: &tokio::sync::mpsc::Sender<HttpStreamEvent>,
+    event: HttpStreamEvent,
+) -> Result<(), AppError> {
+    progress
+        .send(event)
+        .await
+        .map_err(|_| AppError::Http("Response consumer closed".to_string()))
 }
 
 fn is_retryable_status(status: u16) -> bool {
@@ -929,6 +915,60 @@ mod tests {
         stream.write_all(response.as_bytes()).await.unwrap();
     }
 
+    #[tokio::test]
+    async fn streamed_binary_preserves_fragments_and_matches_buffered_mode() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_http_request(&mut stream).await;
+                stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\n\x00\r\n").await.unwrap();
+                tokio::task::yield_now().await;
+                stream
+                    .write_all(b"2\r\n\xFE\xFF\r\n0\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let request = HttpRequest {
+            url,
+            method: HttpMethod::Get,
+            headers: Vec::new(),
+            body: None,
+            multipart_fields: Vec::new(),
+            config: RequestConfig::default(),
+            auth: None,
+        };
+        let client = build_client(&request.config).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let streamed = execute(&client, request.clone(), 3, Some(&tx), None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            rx.recv().await,
+            Some(HttpStreamEvent::HeadersReceived { status: 200, .. })
+        ));
+        assert!(!streamed.truncated);
+        assert_eq!(streamed.body_encoding, BodyEncoding::Base64);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&streamed.body)
+                .unwrap(),
+            [0, 254, 255]
+        );
+        let buffered = execute(&client, request, 2, None, None).await.unwrap();
+        assert!(buffered.truncated);
+        assert_eq!(
+            base64::engine::general_purpose::STANDARD
+                .decode(&buffered.body)
+                .unwrap(),
+            [0, 254]
+        );
+        server.await.unwrap();
+    }
+
     #[test]
     fn parse_digest_params_extracts_realm_and_nonce() {
         let header = r#"Digest realm="test@example.com", nonce="abc123", qop="auth""#;
@@ -1082,6 +1122,7 @@ mod tests {
                 retry: RetryConfig {
                     max_retries: 1,
                     backoff_ms: 1,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -1126,6 +1167,7 @@ mod tests {
                 retry: RetryConfig {
                     max_retries: 1,
                     backoff_ms: 1,
+                    ..Default::default()
                 },
                 ..Default::default()
             },
@@ -1139,6 +1181,145 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.body, "ok");
         server.await.unwrap();
+    }
+
+    #[derive(Clone, Copy)]
+    enum WriteFailure {
+        ServiceUnavailable,
+        Disconnect,
+    }
+
+    async fn check_write_retry(method: HttpMethod, failure: WriteFailure, allow: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done, mut done_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let mut writes = Vec::new();
+            loop {
+                let mut socket = tokio::select! {
+                    accepted = listener.accept() => accepted.unwrap().0,
+                    _ = &mut done_rx => break,
+                };
+                let (headers, body) = read_http_request(&mut socket).await;
+                writes.push((headers.lines().next().unwrap().to_string(), body));
+
+                if writes.len() > 1 {
+                    write_response(&mut socket, "200 OK", &[], "written").await;
+                } else if matches!(failure, WriteFailure::ServiceUnavailable) {
+                    write_response(
+                        &mut socket,
+                        "503 Service Unavailable",
+                        &[("Retry-After", "0")],
+                        "unavailable after write",
+                    )
+                    .await;
+                }
+                // Dropping the socket here closes it after reading the complete write.
+            }
+            writes
+        });
+        let request_line = format!("{method} /write HTTP/1.1");
+        let request = HttpRequest {
+            method,
+            url: format!("http://{addr}/write"),
+            headers: vec![],
+            body: Some("fixture".to_string()),
+            config: RequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: RetryConfig {
+                    max_retries: 1,
+                    backoff_ms: 1,
+                    allow_non_idempotent: allow,
+                },
+                ..Default::default()
+            },
+            multipart_fields: vec![],
+            auth: None,
+        };
+        let client = build_client(&request.config).unwrap();
+        let result = send_request(&client, request).await;
+        done.send(()).unwrap();
+        let writes = server.await.unwrap();
+
+        let expected_writes = if allow { 2 } else { 1 };
+        assert_eq!(
+            writes,
+            vec![(request_line, b"fixture".to_vec()); expected_writes]
+        );
+        if allow {
+            let response = result.unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, "written");
+        } else {
+            match failure {
+                WriteFailure::ServiceUnavailable => {
+                    let response = result.unwrap();
+                    assert_eq!(response.status, 503);
+                    assert_eq!(response.body, "unavailable after write");
+                }
+                WriteFailure::Disconnect => {
+                    assert!(matches!(result, Err(AppError::HttpTransport(_))))
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_repeat_writes_without_opt_in() {
+        for method in [HttpMethod::Post, HttpMethod::Patch] {
+            check_write_retry(method.clone(), WriteFailure::ServiceUnavailable, false).await;
+            check_write_retry(method, WriteFailure::Disconnect, false).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_repeats_writes_with_explicit_opt_in() {
+        for method in [HttpMethod::Post, HttpMethod::Patch] {
+            check_write_retry(method.clone(), WriteFailure::ServiceUnavailable, true).await;
+            check_write_retry(method, WriteFailure::Disconnect, true).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_does_not_replay_post_after_redirect_turns_it_into_get() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut first).await;
+            assert!(headers.starts_with("POST /write HTTP/1.1"));
+            assert_eq!(body, b"fixture");
+            write_response(&mut first, "303 See Other", &[("Location", "/result")], "").await;
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (headers, body) = read_http_request(&mut second).await;
+            assert!(headers.starts_with("GET /result HTTP/1.1"));
+            assert!(body.is_empty());
+            write_response(&mut second, "503 Service Unavailable", &[], "unavailable").await;
+        });
+
+        let request = HttpRequest {
+            method: HttpMethod::Post,
+            url: format!("http://{addr}/write"),
+            headers: vec![],
+            body: Some("fixture".to_owned()),
+            config: RequestConfig {
+                timeout: Duration::from_secs(2),
+                retry: RetryConfig {
+                    max_retries: 1,
+                    backoff_ms: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            multipart_fields: vec![],
+            auth: None,
+        };
+        let client = build_client(&request.config).unwrap();
+        let response = send_request(&client, request).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(response.status, 503);
+        assert_eq!(response.url, format!("http://{addr}/result"));
     }
 
     #[tokio::test]
@@ -1230,6 +1411,86 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.redirect_chain.len(), 1);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn redirect_selects_cookies_for_the_destination_host() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let origin = format!("http://origin.test:{}", addr.port());
+        let destination = format!("http://destination.test:{}", addr.port());
+        let location = format!("{destination}/area/finish");
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut first).await;
+            assert!(headers.lines().any(|line| line == "cookie: manual=fixture"));
+            write_response(
+                &mut first,
+                "302 Found",
+                &[
+                    ("Location", &location),
+                    ("Set-Cookie", "origin=only; Path=/"),
+                ],
+                "",
+            )
+            .await;
+
+            let (mut second, _) = listener.accept().await.unwrap();
+            let (headers, _) = read_http_request(&mut second).await;
+            assert!(headers.starts_with("GET /area/finish HTTP/1.1"));
+            let cookie = headers.lines().find(|line| line.starts_with("cookie:"));
+            assert_eq!(cookie, Some("cookie: existing=\"destination\""));
+            write_response(
+                &mut second,
+                "200 OK",
+                &[("Set-Cookie", "final=destination")],
+                "ok",
+            )
+            .await;
+        });
+
+        let jar = Mutex::new(CookieJar::new());
+        jar.lock()
+            .unwrap()
+            .insert_from_set_cookie("existing=destination; Path=/", &destination);
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url: format!("{origin}/start"),
+            headers: vec![("Cookie".into(), "manual=fixture".into())],
+            body: None,
+            config: RequestConfig {
+                timeout: Duration::from_secs(3),
+                ..Default::default()
+            },
+            multipart_fields: vec![],
+            auth: None,
+        };
+        let client = client_builder()
+            .no_proxy()
+            .resolve("origin.test", addr)
+            .resolve("destination.test", addr)
+            .build()
+            .unwrap();
+        let response = execute(&client, request, 1024, None, Some(&jar))
+            .await
+            .unwrap();
+        assert_eq!(response.status, 200);
+        server.await.unwrap();
+
+        let jar = jar.lock().unwrap();
+        assert_eq!(
+            jar.to_cookie_header(&origin).as_deref(),
+            Some("origin=\"only\"")
+        );
+        assert_eq!(
+            jar.to_cookie_header(&destination).as_deref(),
+            Some("existing=\"destination\"")
+        );
+        assert_eq!(
+            jar.to_cookie_header(&format!("{destination}/area/other"))
+                .as_deref(),
+            Some("final=\"destination\"; existing=\"destination\"")
+        );
     }
 
     #[tokio::test]

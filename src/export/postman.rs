@@ -136,6 +136,7 @@ mod tests {
             sort_order: 0,
             variables: Vec::new(),
             secret_keys: Vec::new(),
+            keyring_revision: None,
         }
     }
 

@@ -2,19 +2,31 @@ use crate::ai::types::{AiProvider, AiProviderConfig, AiRole, AiUsage};
 use crate::ui::theme::{self, ThemePalette};
 
 use iced::{
-    widget::{button, column, container, row, rule, scrollable, text, text_input},
+    widget::{button, column, container, row, rule, scrollable, text, text_editor, text_input},
     Alignment, Color, Element, Length, Renderer, Theme,
 };
+use iced_aw::ContextMenu;
 use iced_fonts::lucide;
 
+pub(crate) const API_KEY_INPUT_ID: &str = "ai-provider-api-key";
+pub(crate) const COMPOSER_ID: &str = "ai-chat-composer";
+pub(crate) const MESSAGES_ID: &str = "ai-chat-messages";
+
+#[derive(Clone)]
+pub struct ApiKeyInput(pub String);
+
+impl std::fmt::Debug for ApiKeyInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 #[allow(clippy::enum_variant_names)]
 pub enum Message {
-    InputChanged(String),
+    EditPrompt(text_editor::Action),
     SendMessage,
     StopStreaming,
-    ReceiveStreamStart,
     ReceiveStreamChunk(String),
     ReceiveStreamEnd,
     ReceiveUsage(AiUsage),
@@ -22,34 +34,49 @@ pub enum Message {
     ProviderSelected(AiProvider),
     ActiveProviderSelected(ProviderOption),
     ModelChanged(String),
-    ApiKeyChanged(String),
+    ApiKeyChanged(ApiKeyInput),
+    PasteApiKey,
+    ApiKeyPasted(u64, Option<ApiKeyInput>),
     BaseUrlChanged(String),
     ProviderNameChanged(String),
     MaxTokensChanged(String),
     TemperatureChanged(String),
     FetchModels,
-    ModelsFetched(Result<Vec<String>, String>),
+    CancelFetchModels,
+    ModelsFetched(u64, Result<Vec<String>, String>),
+    TestProviderConnection,
+    ProviderConnectionFinished(u64, Result<(), String>),
     ToggleSettings,
+    BackToMainApp,
     SaveProviderConfig,
     EditProvider(usize),
     CancelEditProvider,
     SetDefaultProvider(usize),
-    DeleteProvider(usize),
+    AskDeleteProvider(i32),
+    CancelDeleteProvider,
+    DeleteProvider(i32),
     ClearChat,
+    ChatScrolled(bool),
+    JumpToLatest,
     CopyMessage(usize),
-    ApplyToRequest(String),
+    ApplyToRequest(usize),
     AutoContextToggled(bool),
+    ToggleContextPreview,
+    RefreshContext,
+    ContextUrlToggled(bool),
+    ContextHeadersToggled(bool),
+    ContextBodiesToggled(bool),
+    ContextEnvironmentToggled(bool),
     SystemPromptChanged(String),
-    NewConversation,
-    SelectConversation(usize),
-    DeleteConversation(usize),
     QuickAction(QuickAction),
     TabChanged(AiTab),
     MockDescriptionChanged(String),
     MockCountChanged(String),
     MockFormatChanged(MockFormat),
     GenerateMockData,
-    MockDataFinished(Result<String, String>),
+    MockDataFinished(MockFormat, Result<String, String>),
+    CopyMockData,
+    OpenMockAsRequest,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,14 +108,12 @@ impl std::fmt::Display for AiTab {
 }
 
 #[derive(Debug, Clone)]
-#[allow(dead_code)]
 pub enum QuickAction {
     GenerateRequest,
     ExplainResponse,
     GenerateScript,
     GenerateMockData,
     DebugError,
-    TransformFormat,
 }
 
 impl QuickAction {
@@ -99,7 +124,6 @@ impl QuickAction {
             QuickAction::GenerateScript => "Generate Script",
             QuickAction::GenerateMockData => "Generate Mock Data",
             QuickAction::DebugError => "Debug Error",
-            QuickAction::TransformFormat => "Transform",
         }
     }
 
@@ -110,20 +134,6 @@ impl QuickAction {
             QuickAction::GenerateScript => lucide::code().into(),
             QuickAction::GenerateMockData => lucide::database().into(),
             QuickAction::DebugError => lucide::bug().into(),
-            QuickAction::TransformFormat => lucide::repeat().into(),
-        }
-    }
-
-    pub fn prompt_prefix(&self) -> &str {
-        match self {
-            QuickAction::GenerateRequest => "Generate an HTTP request for: ",
-            QuickAction::ExplainResponse => "Explain this API response and identify any issues: ",
-            QuickAction::GenerateScript => "Generate a pre-request JavaScript script that: ",
-            QuickAction::GenerateMockData => {
-                "Generate realistic mock data for an API endpoint that returns: "
-            }
-            QuickAction::DebugError => "Help me debug this API error: ",
-            QuickAction::TransformFormat => "Transform this data: ",
         }
     }
 }
@@ -136,6 +146,7 @@ pub struct ChatBubble {
     pub timestamp: String,
     pub tokens_used: u32,
     pub is_streaming: bool,
+    pub interrupted: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +155,8 @@ pub struct MockDataConfig {
     pub count: String,
     pub format: MockFormat,
     pub output: String,
+    pub output_format: MockFormat,
+    pub error: Option<String>,
     pub is_generating: bool,
 }
 
@@ -154,6 +167,8 @@ impl Default for MockDataConfig {
             count: "5".to_string(),
             format: MockFormat::Json,
             output: String::new(),
+            output_format: MockFormat::Json,
+            error: None,
             is_generating: false,
         }
     }
@@ -180,15 +195,34 @@ impl MockFormat {
     pub fn all() -> &'static [MockFormat] {
         &[MockFormat::Json, MockFormat::Csv, MockFormat::Xml]
     }
+
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Json => "application/json",
+            Self::Csv => "text/csv",
+            Self::Xml => "application/xml",
+        }
+    }
 }
 
-#[derive(Debug, Clone, Default)]
+pub struct ContextAttachment {
+    pub context: crate::ai::context::AiContext,
+    pub preview: String,
+}
+
+#[derive(Default)]
 pub struct AiChatView {
-    pub input: String,
+    pub input: text_editor::Content,
     pub messages: Vec<ChatBubble>,
     pub is_streaming: bool,
     pub active_tab: AiTab,
     pub auto_context: bool,
+    pub show_context_preview: bool,
+    pub context_attachment: Option<ContextAttachment>,
+    pub context_include_url: bool,
+    pub context_include_headers: bool,
+    pub context_include_bodies: bool,
+    pub context_include_environment: bool,
     pub system_prompt: String,
     pub show_settings: bool,
     pub providers: Vec<AiProviderConfig>,
@@ -198,27 +232,37 @@ pub struct AiChatView {
     pub editing_model: String,
     pub editing_provider_name: String,
     pub editing_provider_id: Option<i32>,
+    pub deleting_provider_id: Option<i32>,
     pub editing_max_tokens: String,
     pub editing_temperature: String,
     pub selected_provider_type: AiProvider,
     pub available_models: Vec<String>,
     pub is_fetching_models: bool,
+    pub settings_task: Option<iced::task::Handle>,
+    pub settings_revision: u64,
+    pub api_key_saved: bool,
+    pub is_testing_provider: bool,
+    pub provider_test_status: Option<Result<(), String>>,
     pub last_usage: Option<AiUsage>,
     pub mock_data: MockDataConfig,
     pub error_message: Option<String>,
+    pub follow_chat: bool,
 }
 
 impl AiChatView {
     pub fn new() -> Self {
+        let provider = AiProvider::default();
         Self {
-            system_prompt: "You are an expert API development assistant. Help generate requests, \
-             explain responses, create scripts, and generate mock data for testing."
-                .to_string(),
-            available_models: AiProvider::default()
+            context_include_url: true,
+            follow_chat: true,
+            available_models: provider
                 .known_models()
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
+            editing_provider_name: provider.to_string(),
+            editing_base_url: provider.default_base_url().to_string(),
+            editing_model: provider.default_model().to_string(),
             editing_max_tokens: "8192".to_string(),
             editing_temperature: "0.7".to_string(),
             ..Default::default()
@@ -233,6 +277,7 @@ impl AiChatView {
             timestamp: now,
             tokens_used: tokens,
             is_streaming: false,
+            interrupted: false,
         });
     }
 
@@ -247,6 +292,7 @@ impl AiChatView {
             timestamp: now,
             tokens_used: 0,
             is_streaming: true,
+            interrupted: false,
         });
     }
 
@@ -269,7 +315,7 @@ impl AiChatView {
         self.last_usage = Some(usage);
     }
 
-    pub fn finish_streaming(&mut self) {
+    pub fn finish_streaming(&mut self, interrupted: bool) {
         self.is_streaming = false;
         if self.messages.last().is_some_and(|last| {
             last.role == AiRole::Assistant && last.is_streaming && last.content.is_empty()
@@ -277,6 +323,17 @@ impl AiChatView {
             self.messages.pop();
         } else if let Some(last) = self.messages.last_mut() {
             last.is_streaming = false;
+            last.interrupted = interrupted;
+        }
+        if interrupted {
+            if let Some(user) = self
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|m| m.role == AiRole::User)
+            {
+                user.interrupted = true;
+            }
         }
     }
 
@@ -293,141 +350,193 @@ impl AiChatView {
 
     pub fn view(&self, theme: &Theme) -> Element<'_, Message, Theme, Renderer> {
         let c = theme::palette(theme);
-        let header = self.render_header(c);
-        let content = match self.active_tab {
-            AiTab::Chat => self.render_chat(c),
-            AiTab::MockData => self.render_mock_data(c),
+        let content = if self.show_settings {
+            self.render_settings(c)
+        } else if self.providers.is_empty() {
+            self.render_empty_state(c)
+        } else {
+            match self.active_tab {
+                AiTab::Chat => self.render_chat(c),
+                AiTab::MockData => self.render_mock_data(c),
+            }
         };
 
-        column![header, rule::horizontal(1), content]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        column![
+            self.render_header(),
+            rule::horizontal(1).style(theme::divider),
+            content
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
-    fn render_header(&self, _c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
+    fn render_header(&self) -> Element<'_, Message, Theme, Renderer> {
+        if self.show_settings {
+            return row![
+                text("AI Settings").size(16).font(theme::heading_font()),
+                iced::widget::Space::new().width(Length::Fill),
+                button(text("Done").size(13))
+                    .style(theme::secondary_button)
+                    .on_press(Message::ToggleSettings),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .padding([8, 12])
+            .into();
+        }
+
         let tabs = row![
             button(text("Chat").size(13))
-                .style(if self.active_tab == AiTab::Chat {
-                    primary_button_style()
-                } else {
-                    secondary_button_style()
-                })
+                .style(theme::selectable_button(self.active_tab == AiTab::Chat))
                 .on_press(Message::TabChanged(AiTab::Chat)),
             button(text("Mock Data").size(13))
-                .style(if self.active_tab == AiTab::MockData {
-                    primary_button_style()
-                } else {
-                    secondary_button_style()
-                })
+                .style(theme::selectable_button(self.active_tab == AiTab::MockData))
                 .on_press(Message::TabChanged(AiTab::MockData)),
         ]
         .spacing(4);
 
-        let settings_btn = button(row![lucide::settings().size(14)].spacing(4))
-            .style(ghost_button_style())
-            .on_press(Message::ToggleSettings);
+        let settings_btn = button(
+            row![lucide::settings().size(14), text("Settings").size(13)]
+                .spacing(6)
+                .align_y(Alignment::Center),
+        )
+        .style(theme::secondary_button)
+        .on_press(Message::ToggleSettings);
 
         row![
-            text("AI Assistant").size(16).font(iced::Font::default()),
-            iced::widget::Space::new().width(Length::Fill),
+            button(row![lucide::arrow_left().size(13), text("Request").size(13)].spacing(5))
+                .style(theme::secondary_button)
+                .on_press(Message::BackToMainApp),
             tabs,
-            iced::widget::Space::new().width(Length::Fill),
             settings_btn,
         ]
         .spacing(12)
         .align_y(Alignment::Center)
         .padding(iced::Padding::from([8, 12]))
+        .wrap()
         .into()
     }
 
     fn render_chat(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
-        if self.show_settings {
-            return self.render_settings(c);
-        }
-
-        let provider_info = self.render_provider_bar(c);
-        let messages_area = self.render_messages(c);
-        let quick_actions = self.render_quick_actions(c);
-        let input_area = self.render_input(c);
-
         column![
-            provider_info,
-            rule::horizontal(1),
-            messages_area,
-            quick_actions,
-            rule::horizontal(1),
-            input_area,
+            row![
+                self.render_provider_picker(),
+                self.last_usage.as_ref().map(|usage| text(format!(
+                    "{} tokens",
+                    usage.total_tokens
+                ))
+                .size(11)
+                .color(c.text_muted)),
+                button(text("New chat").size(12))
+                    .style(theme::secondary_button)
+                    .on_press_maybe((!self.messages.is_empty()).then_some(Message::ClearChat)),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .padding([6, 12])
+            .wrap(),
+            self.render_context(c),
+            rule::horizontal(1).style(theme::divider),
+            self.render_messages(c),
+            (!self.follow_chat && !self.messages.is_empty()).then(|| {
+                button(text("Jump to latest").size(12))
+                    .style(theme::secondary_button)
+                    .on_press(Message::JumpToLatest)
+            }),
+            self.error_message
+                .as_ref()
+                .map(|error| container(text(error).size(12).color(c.error)).padding([6, 12])),
+            self.render_quick_actions(),
+            rule::horizontal(1).style(theme::divider),
+            self.render_input(c),
         ]
         .height(Length::Fill)
         .into()
     }
 
-    fn render_provider_bar(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
+    fn render_provider_picker(&self) -> Element<'_, Message, Theme, Renderer> {
         let options = self.provider_options();
         let selected = self
             .active_provider_index
             .and_then(|index| options.iter().find(|option| option.index == index).cloned());
 
-        let provider_picker: Element<'_, Message, Theme, Renderer> = if options.is_empty() {
-            text("No provider configured")
-                .size(12)
-                .color(c.text_secondary)
-                .into()
-        } else {
-            iced::widget::pick_list(options, selected, Message::ActiveProviderSelected)
-                .text_size(12)
-                .padding(4)
-                .into()
-        };
+        iced::widget::pick_list(options, selected, Message::ActiveProviderSelected)
+            .placeholder("Select provider")
+            .text_size(12)
+            .padding([5, 8])
+            .style(theme::picker)
+            .into()
+    }
 
-        let usage_text = self
-            .last_usage
+    fn render_context(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
+        use iced::widget::checkbox;
+        let preview = self
+            .context_attachment
             .as_ref()
-            .map(|usage| format!("{} tokens", usage.total_tokens))
-            .map(|label| text(label).size(11).color(c.text_muted));
-
-        let context_toggle = button(
+            .filter(|_| self.show_context_preview)
+            .map(|attachment| attachment.preview.as_str());
+        column![
             row![
-                if self.auto_context {
-                    lucide::check().size(12).color(c.success)
-                } else {
-                    lucide::square().size(12).color(c.text_muted)
-                },
+                checkbox(self.auto_context)
+                    .label("Attach HTTP context")
+                    .text_size(12)
+                    .on_toggle(Message::AutoContextToggled),
+                button(
+                    text(if self.show_context_preview {
+                        "Hide preview"
+                    } else {
+                        "Preview context"
+                    })
+                    .size(12)
+                )
+                .style(theme::secondary_button)
+                .on_press_maybe(self.auto_context.then_some(Message::ToggleContextPreview)),
                 text(if self.auto_context {
-                    "Context on"
+                    "The captured data is sent with your message"
                 } else {
-                    "Context off"
+                    "Workspace context is off"
                 })
                 .size(11)
-                .color(if self.auto_context {
-                    c.text_primary
-                } else {
-                    c.text_muted
-                }),
+                .color(c.text_secondary),
             ]
-            .spacing(4),
-        )
-        .style(ghost_button_style())
-        .on_press(Message::AutoContextToggled(!self.auto_context));
-
-        let clear_btn = button(row![lucide::trash().size(12)].spacing(4))
-            .style(ghost_button_style())
-            .on_press(Message::ClearChat);
-
-        let mut bar = row![provider_picker]
             .spacing(8)
             .align_y(Alignment::Center)
-            .padding(iced::Padding::from([6, 12]));
-
-        if let Some(usage_text) = usage_text {
-            bar = bar.push(usage_text);
-        }
-
-        bar.push(iced::widget::Space::new().width(Length::Fill))
-            .push(context_toggle)
-            .push(clear_btn)
-            .into()
+            .wrap(),
+            self.auto_context.then(|| row![
+                checkbox(self.context_include_url)
+                    .label("URL")
+                    .text_size(12)
+                    .on_toggle(Message::ContextUrlToggled),
+                checkbox(self.context_include_headers)
+                    .label("Headers")
+                    .text_size(12)
+                    .on_toggle(Message::ContextHeadersToggled),
+                checkbox(self.context_include_bodies)
+                    .label("Text bodies")
+                    .text_size(12)
+                    .on_toggle(Message::ContextBodiesToggled),
+                checkbox(self.context_include_environment)
+                    .label("Environment")
+                    .text_size(12)
+                    .on_toggle(Message::ContextEnvironmentToggled),
+                button(text("Refresh from active tab").size(12))
+                    .style(theme::secondary_button)
+                    .on_press(Message::RefreshContext),
+            ]
+            .spacing(12)
+            .wrap()),
+            preview.map(|preview| container(
+                scrollable(text(preview).size(11).font(iced::Font::MONOSPACE)).height(100)
+            )
+            .padding(8)
+            .width(Length::Fill)
+            .style(theme::card)),
+        ]
+        .spacing(5)
+        .padding([6, 12])
+        .width(Length::Fill)
+        .into()
     }
 
     fn render_messages(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
@@ -443,55 +552,48 @@ impl AiChatView {
         }
 
         scrollable(messages_col.padding(12))
+            .id(MESSAGES_ID)
+            .on_scroll(|viewport| Message::ChatScrolled(viewport.relative_offset().y >= 0.98))
             .height(Length::Fill)
             .into()
     }
 
     fn render_empty_state(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
-        let icon = lucide::sparkles().size(48);
-        let title = text("AI Assistant").size(20).color(c.text_primary);
-        let subtitle = text("Ask me anything about APIs, generate requests, or create mock data")
-            .size(13)
-            .color(c.text_secondary);
-
-        let tips = column![
-            tip_row(
-                lucide::send::<Theme, Renderer>().size(12).into(),
-                "Generate HTTP requests from descriptions",
-                c,
-            ),
-            tip_row(
-                lucide::info::<Theme, Renderer>().size(12).into(),
-                "Explain API responses",
-                c,
-            ),
-            tip_row(
-                lucide::code::<Theme, Renderer>().size(12).into(),
-                "Create pre/post-request scripts",
-                c,
-            ),
-            tip_row(
-                lucide::database::<Theme, Renderer>().size(12).into(),
-                "Generate mock data for testing",
-                c,
-            ),
-            tip_row(
-                lucide::bug::<Theme, Renderer>().size(12).into(),
-                "Debug API errors",
-                c,
-            ),
-        ]
-        .spacing(6)
-        .padding(iced::Padding::from([16, 0]));
-
-        container(
-            column![icon, title, subtitle, tips]
-                .spacing(12)
+        let needs_provider = self.providers.is_empty();
+        let detail = if needs_provider {
+            "Configure a provider to generate requests, explain responses and create mock data."
+        } else {
+            "Ask about an API or choose a quick action below."
+        };
+        let mut content = column![
+            lucide::sparkles().size(28).color(c.purple),
+            text(if needs_provider {
+                "Connect an AI provider"
+            } else {
+                "Start a conversation"
+            })
+            .size(19)
+            .font(theme::heading_font()),
+            text(detail)
+                .size(13)
+                .color(c.text_secondary)
                 .align_x(Alignment::Center),
-        )
-        .center_x(Length::Fill)
-        .center_y(Length::Fill)
-        .into()
+        ]
+        .spacing(10)
+        .align_x(Alignment::Center);
+
+        if needs_provider {
+            content = content.push(
+                button(text("Configure provider").size(13))
+                    .padding([8, 12])
+                    .style(theme::action_button)
+                    .on_press(Message::ToggleSettings),
+            );
+        }
+
+        container(container(content).max_width(400).padding(18))
+            .center(Length::Fill)
+            .into()
     }
 
     fn render_bubble<'s>(
@@ -515,9 +617,15 @@ impl AiChatView {
 
         let timestamp = text(&msg.timestamp).size(10).color(c.text_dim);
 
-        let header = row![role_icon, role_label, timestamp]
-            .spacing(6)
-            .align_y(Alignment::Center);
+        let header = row![
+            role_icon,
+            role_label,
+            timestamp,
+            msg.interrupted
+                .then(|| text("Interrupted").size(10).color(c.text_secondary))
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         let content_text: Element<'_, Message, Theme, Renderer> =
             if msg.content.is_empty() && msg.is_streaming {
@@ -539,11 +647,19 @@ impl AiChatView {
                     .style(ghost_button_style())
                     .on_press(Message::CopyMessage(idx)),
             );
-            if self.has_applyable_request(&msg.content) {
+            if !msg.interrupted
+                && crate::ui::handlers::ai::parse_http_request_from_ai(&msg.content).is_some()
+            {
                 actions = actions.push(
-                    button(row![lucide::arrow_right().size(11), text("Apply").size(10)].spacing(4))
-                        .style(accent_button_style())
-                        .on_press(Message::ApplyToRequest(msg.content.clone())),
+                    button(
+                        row![
+                            lucide::arrow_right().size(11),
+                            text("Open request").size(11)
+                        ]
+                        .spacing(4),
+                    )
+                    .style(accent_button_style())
+                    .on_press(Message::ApplyToRequest(idx)),
                 );
             }
         }
@@ -573,24 +689,12 @@ impl AiChatView {
         .into()
     }
 
-    fn has_applyable_request(&self, content: &str) -> bool {
-        let upper = content.to_uppercase();
-        (upper.contains("GET ")
-            || upper.contains("POST ")
-            || upper.contains("PUT ")
-            || upper.contains("PATCH ")
-            || upper.contains("DELETE "))
-            && (upper.contains("HTTP/")
-                || upper.contains("HTTPS://")
-                || upper.contains("CONTENT-TYPE"))
-    }
-
-    fn render_quick_actions(&self, _c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
+    fn render_quick_actions(&self) -> Element<'_, Message, Theme, Renderer> {
         if self.is_streaming {
             return row![].into();
         }
 
-        let actions = vec![
+        let actions = [
             QuickAction::GenerateRequest,
             QuickAction::ExplainResponse,
             QuickAction::GenerateScript,
@@ -614,55 +718,131 @@ impl AiChatView {
             action_row = action_row.push(btn);
         }
 
-        action_row.into()
+        action_row.width(Length::Fill).wrap().into()
     }
 
-    fn render_input(&self, _c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
-        let placeholder = if self.is_streaming {
-            "AI is thinking..."
-        } else {
-            "Ask AI anything about APIs..."
-        };
-
-        let input = text_input(placeholder, &self.input)
-            .on_input(Message::InputChanged)
-            .on_submit(Message::SendMessage)
+    fn render_input(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
+        let input = text_editor(&self.input)
+            .id(COMPOSER_ID)
+            .placeholder("Ask about an API…")
+            .on_action(Message::EditPrompt)
+            .key_binding(|event| {
+                if matches!(event.status, text_editor::Status::Focused { .. })
+                    && event.modifiers.command()
+                    && event.key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter)
+                {
+                    Some(text_editor::Binding::Custom(Message::SendMessage))
+                } else {
+                    text_editor::Binding::from_key_press(event)
+                }
+            })
+            .height(74)
+            .style(theme::editor)
             .size(13)
             .padding(iced::Padding::from([10, 12]));
 
         let send_btn = if self.is_streaming {
-            button(row![lucide::square().size(14)].spacing(4))
+            button(row![lucide::square().size(13), text("Stop").size(12)].spacing(5))
                 .style(danger_button_style())
                 .on_press(Message::StopStreaming)
-        } else if self.input.trim().is_empty() {
-            button(row![lucide::send().size(14)].spacing(4)).style(disabled_button_style())
         } else {
-            button(row![lucide::send().size(14)].spacing(4))
-                .style(accent_button_style())
-                .on_press(Message::SendMessage)
+            button(row![lucide::send().size(13), text("Send").size(12)].spacing(5))
+                .style(theme::action_button)
+                .on_press_maybe((!self.input.is_empty()).then_some(Message::SendMessage))
         };
 
-        row![input, send_btn]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .padding(iced::Padding::from([8, 12]))
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘↵"
+        } else {
+            "Ctrl+Enter"
+        };
+        column![
+            input,
+            row![
+                text(format!("{shortcut} to send"))
+                    .size(11)
+                    .color(c.text_secondary),
+                iced::widget::Space::new().width(Length::Fill),
+                send_btn
+            ]
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6)
+        .padding([8, 12])
+        .into()
+    }
+
+    fn render_api_key(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
+        let input = text_input("Paste or type your API key", &self.editing_api_key)
+            .id(API_KEY_INPUT_ID)
+            .on_input(|value| Message::ApiKeyChanged(ApiKeyInput(value)))
+            .on_paste(|value| Message::ApiKeyChanged(ApiKeyInput(value.trim().to_owned())))
+            .style(theme::field)
+            .size(13)
+            .padding(8)
+            .secure(true);
+        let paste_menu = ContextMenu::new(input, || {
+            container(
+                button(text("Paste").size(13))
+                    .padding([6, 12])
+                    .style(theme::secondary_button)
+                    .on_press(Message::PasteApiKey),
+            )
+            .padding(4)
+            .style(theme::card)
             .into()
+        })
+        .style(|_, _| iced_aw::style::context_menu::Style {
+            background: Color::TRANSPARENT.into(),
+        });
+        let shortcut = if cfg!(target_os = "macos") {
+            "⌘V"
+        } else {
+            "Ctrl+V"
+        };
+        let status = if !self.editing_api_key.trim().is_empty() {
+            "Key entered. Save the provider to store it in the system keychain."
+        } else if self.api_key_saved {
+            "Key saved in the system keychain. Leave blank to keep it."
+        } else if self.selected_provider_type.requires_api_key() {
+            "Required for this provider."
+        } else {
+            "Optional for this provider."
+        };
+
+        column![
+            text("API key").size(12).color(c.text_secondary),
+            row![
+                paste_menu,
+                iced::widget::tooltip(
+                    button(text("Paste").size(13))
+                        .padding([8, 12])
+                        .style(theme::secondary_button)
+                        .on_press(Message::PasteApiKey),
+                    text(format!("Paste from clipboard ({shortcut})")).size(12),
+                    iced::widget::tooltip::Position::Top,
+                )
+                .style(theme::card),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            text(status).size(11).color(c.text_secondary),
+        ]
+        .spacing(5)
+        .into()
     }
 
     fn render_settings(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
-        let back_btn = button(row![lucide::arrow_left().size(14), text("Back to Chat")].spacing(4))
-            .style(ghost_button_style())
-            .on_press(Message::ToggleSettings);
-
-        let title = text("AI Provider Settings").size(16);
-
         let system_prompt_section = column![
-            text("System prompt").size(12).color(c.text_secondary),
+            text("Chat instructions")
+                .size(13)
+                .font(theme::heading_font()),
             text_input(
                 "Extra instructions for the assistant...",
                 &self.system_prompt
             )
             .on_input(Message::SystemPromptChanged)
+            .style(theme::field)
             .size(13)
             .padding(8),
         ]
@@ -677,6 +857,33 @@ impl AiChatView {
                 text("").size(10)
             };
 
+            let confirming_delete = config.id.is_some() && self.deleting_provider_id == config.id;
+            let actions = if confirming_delete {
+                row![
+                    button(text("Cancel").size(11))
+                        .style(theme::secondary_button)
+                        .on_press(Message::CancelDeleteProvider),
+                    button(text("Remove provider and key").size(11))
+                        .style(danger_button_style())
+                        .on_press_maybe(config.id.map(Message::DeleteProvider)),
+                ]
+            } else {
+                row![
+                    button(text("Edit").size(11))
+                        .style(theme::secondary_button)
+                        .on_press(Message::EditProvider(idx)),
+                    button(text("Set default").size(11))
+                        .style(theme::secondary_button)
+                        .on_press_maybe(
+                            (!config.is_default).then_some(Message::SetDefaultProvider(idx))
+                        ),
+                    button(text("Remove").size(11))
+                        .style(danger_button_style())
+                        .on_press_maybe(config.id.map(Message::AskDeleteProvider)),
+                ]
+            }
+            .spacing(5);
+
             let provider_row = row![
                 column![
                     row![text(&config.name).size(13), default_badge]
@@ -687,20 +894,12 @@ impl AiChatView {
                         .color(c.text_secondary),
                 ]
                 .spacing(2),
-                iced::widget::Space::new().width(Length::Fill),
-                button(text("Edit").size(11))
-                    .style(ghost_button_style())
-                    .on_press(Message::EditProvider(idx)),
-                button(text("Set Default").size(11))
-                    .style(ghost_button_style())
-                    .on_press(Message::SetDefaultProvider(idx)),
-                button(text("Delete").size(11))
-                    .style(danger_button_style())
-                    .on_press(Message::DeleteProvider(idx)),
+                actions,
             ]
-            .spacing(8)
+            .spacing(12)
             .align_y(Alignment::Center)
-            .padding(10);
+            .padding(10)
+            .wrap();
 
             providers_list = providers_list.push(
                 container(provider_row)
@@ -714,84 +913,133 @@ impl AiChatView {
         }
 
         let is_editing = self.editing_provider_id.is_some();
+        let has_key = self.api_key_saved || !self.editing_api_key.trim().is_empty();
+        let has_endpoint = !self.editing_base_url.trim().is_empty();
+        let can_use_endpoint =
+            has_endpoint && (has_key || !self.selected_provider_type.requires_api_key());
+        let mut model_row = row![text_input("Model ID", &self.editing_model)
+            .on_input(Message::ModelChanged)
+            .style(theme::field)
+            .size(13)
+            .padding(8)]
+        .spacing(8)
+        .align_y(Alignment::Center);
+        if !self.available_models.is_empty() {
+            model_row = model_row.push(
+                iced::widget::pick_list(
+                    &self.available_models[..],
+                    None::<String>,
+                    Message::ModelChanged,
+                )
+                .placeholder("Choose model")
+                .text_size(13)
+                .padding(8)
+                .style(theme::picker),
+            );
+        }
+
         let add_section = column![
             text(if is_editing {
                 "Edit Provider"
             } else {
                 "Add New Provider"
             })
-            .size(14)
-            .color(c.text_primary),
+            .size(16)
+            .font(theme::heading_font()),
             text("Provider").size(12).color(c.text_secondary),
             iced::widget::pick_list(
                 AiProvider::all().to_vec(),
                 Some(self.selected_provider_type.clone()),
                 Message::ProviderSelected,
-            ),
+            )
+            .text_size(13)
+            .padding(8)
+            .style(theme::picker),
             text("Name").size(12).color(c.text_secondary),
-            text_input("My OpenAI", &self.editing_provider_name)
+            text_input("Provider name", &self.editing_provider_name)
                 .on_input(Message::ProviderNameChanged)
+                .style(theme::field)
                 .size(13)
                 .padding(8),
-            text("API Key").size(12).color(c.text_secondary),
-            text_input("sk-...", &self.editing_api_key)
-                .on_input(Message::ApiKeyChanged)
-                .size(13)
-                .padding(8)
-                .secure(true),
+            self.render_api_key(c),
             text("Base URL").size(12).color(c.text_secondary),
-            text_input("https://api.openai.com/v1", &self.editing_base_url)
+            text_input("API endpoint", &self.editing_base_url)
                 .on_input(Message::BaseUrlChanged)
+                .style(theme::field)
                 .size(13)
                 .padding(8),
             text("Model").size(12).color(c.text_secondary),
-            {
-                let model_input: Element<'_, Message, Theme, Renderer> =
-                    if self.available_models.is_empty() {
-                        text_input("gpt-4o", &self.editing_model)
-                            .on_input(Message::ModelChanged)
-                            .size(13)
-                            .padding(8)
-                            .into()
-                    } else {
-                        iced::widget::pick_list(
-                            self.available_models.clone(),
-                            Some(self.editing_model.clone()),
-                            Message::ModelChanged,
-                        )
-                        .into()
-                    };
-                model_input
-            },
+            model_row,
+            text("Fetch the models available to your account or enter a model ID.")
+                .size(11)
+                .color(c.text_secondary),
             row![
                 {
                     let fetch_label = if self.is_fetching_models {
-                        "Fetching..."
+                        "Cancel model fetch"
                     } else {
                         "Fetch models"
                     };
                     let fetch_button =
-                        button(row![lucide::refresh_cw().size(13), text(fetch_label)].spacing(4))
-                            .style(ghost_button_style());
+                        button(text(fetch_label).size(12)).style(theme::secondary_button);
                     if self.is_fetching_models {
-                        fetch_button
+                        fetch_button.on_press(Message::CancelFetchModels)
                     } else {
-                        fetch_button.on_press(Message::FetchModels)
+                        fetch_button.on_press_maybe(
+                            (can_use_endpoint && !self.is_testing_provider)
+                                .then_some(Message::FetchModels),
+                        )
                     }
                 },
-                iced::widget::Space::new().width(Length::Fill),
+                button(
+                    text(if self.is_testing_provider {
+                        "Testing…"
+                    } else {
+                        "Test connection"
+                    })
+                    .size(12)
+                )
+                .style(theme::secondary_button)
+                .on_press_maybe(
+                    (can_use_endpoint
+                        && !self.editing_model.trim().is_empty()
+                        && !self.is_testing_provider
+                        && !self.is_fetching_models)
+                        .then_some(Message::TestProviderConnection)
+                ),
             ]
-            .align_y(Alignment::Center),
-            text("Max tokens").size(12).color(c.text_secondary),
-            text_input("8192", &self.editing_max_tokens)
-                .on_input(Message::MaxTokensChanged)
-                .size(13)
-                .padding(8),
-            text("Temperature").size(12).color(c.text_secondary),
-            text_input("0.7", &self.editing_temperature)
-                .on_input(Message::TemperatureChanged)
-                .size(13)
-                .padding(8),
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+            self.provider_test_status
+                .as_ref()
+                .map(|result| match result {
+                    Ok(()) => text("The selected model accepted the test request")
+                        .size(12)
+                        .color(c.success),
+                    Err(error) => text(error).size(12).color(c.error),
+                }),
+            row![
+                column![
+                    text("Max tokens").size(12).color(c.text_secondary),
+                    text_input("8192", &self.editing_max_tokens)
+                        .on_input(Message::MaxTokensChanged)
+                        .style(theme::field)
+                        .size(13)
+                        .padding(8),
+                ]
+                .spacing(5),
+                column![
+                    text("Temperature").size(12).color(c.text_secondary),
+                    text_input("0.7", &self.editing_temperature)
+                        .on_input(Message::TemperatureChanged)
+                        .style(theme::field)
+                        .size(13)
+                        .padding(8),
+                ]
+                .spacing(5),
+            ]
+            .spacing(8),
             row![
                 button(
                     row![
@@ -804,105 +1052,134 @@ impl AiChatView {
                     ]
                     .spacing(4)
                 )
-                .style(accent_button_style())
+                .padding([7, 12])
+                .style(theme::action_button)
                 .on_press(Message::SaveProviderConfig),
                 if is_editing {
-                    button(text("Cancel").size(12))
-                        .style(ghost_button_style())
-                        .on_press(Message::CancelEditProvider)
+                    Element::from(
+                        button(text("Cancel").size(12))
+                            .style(ghost_button_style())
+                            .on_press(Message::CancelEditProvider),
+                    )
                 } else {
-                    button(text("Cancel").size(12)).style(ghost_button_style())
+                    iced::widget::Space::new().into()
                 },
             ]
             .spacing(8),
         ]
-        .spacing(6)
-        .padding(12);
+        .spacing(9);
 
-        scrollable(
-            column![
-                back_btn,
-                title,
-                system_prompt_section,
-                rule::horizontal(1),
-                providers_list,
-                rule::horizontal(1),
-                add_section,
-            ]
-            .spacing(12)
-            .padding(16),
-        )
-        .height(Length::Fill)
-        .into()
+        let mut settings = column![].spacing(16).padding(16);
+        if !is_editing && !self.providers.is_empty() {
+            settings = settings.push(
+                column![
+                    text("Saved providers").size(13).font(theme::heading_font()),
+                    providers_list,
+                ]
+                .spacing(8),
+            );
+        }
+        settings = settings
+            .push(
+                container(add_section)
+                    .padding(14)
+                    .width(Length::Fill)
+                    .style(theme::card),
+            )
+            .push(system_prompt_section);
+        scrollable(container(container(settings).max_width(720)).center_x(Length::Fill))
+            .height(Length::Fill)
+            .into()
     }
 
     fn render_mock_data(&self, c: ThemePalette) -> Element<'_, Message, Theme, Renderer> {
-        let description_input = text_input(
-            "Describe the data shape... (e.g. 'user profiles with name, email, avatar, created_at')",
-            &self.mock_data.description,
+        let mock = &self.mock_data;
+        let generate = button(
+            text(if mock.is_generating {
+                "Generating…"
+            } else {
+                "Generate"
+            })
+            .size(13),
         )
-        .on_input(Message::MockDescriptionChanged)
-        .size(13)
-        .padding(10)
-        .width(Length::Fill);
-
-        let count_input = text_input("Count", &self.mock_data.count)
-            .on_input(Message::MockCountChanged)
-            .size(13)
-            .padding(8)
-            .width(Length::Fixed(80.0));
-
-        let format_picker = iced::widget::pick_list(
-            MockFormat::all().to_vec(),
-            Some(self.mock_data.format),
-            Message::MockFormatChanged,
+        .style(theme::action_button)
+        .on_press_maybe(
+            (!mock.is_generating && !mock.description.trim().is_empty())
+                .then_some(Message::GenerateMockData),
         );
 
-        let generate_btn = if self.mock_data.is_generating || self.mock_data.description.is_empty()
-        {
-            button(row![lucide::loader().size(14), text("Generate")].spacing(4))
-                .style(disabled_button_style())
-        } else {
-            button(row![lucide::sparkles().size(14), text("Generate Mock Data")].spacing(4))
-                .style(accent_button_style())
-                .on_press(Message::GenerateMockData)
-        };
-
-        let config_row = row![count_input, format_picker, generate_btn]
-            .spacing(8)
-            .align_y(Alignment::Center);
-
-        let output: Element<'_, Message, Theme, Renderer> = if self.mock_data.output.is_empty() {
+        let output: Element<'_, Message, Theme, Renderer> = if mock.output.is_empty() {
             container(
-                column![
-                    lucide::database::<Theme, Renderer>().size(32),
-                    text("Generated mock data will appear here").size(13),
-                ]
-                .spacing(8)
-                .align_x(Alignment::Center),
+                text("Generated data will appear here.")
+                    .size(13)
+                    .color(c.text_secondary),
             )
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
+            .center(Length::Fill)
             .into()
         } else {
-            scrollable(
-                column![text(&self.mock_data.output).size(12).color(c.text_primary)].padding(12),
-            )
+            column![
+                row![
+                    text(mock.output_format.to_string())
+                        .size(12)
+                        .color(c.text_secondary),
+                    button(text("Copy").size(12))
+                        .style(theme::secondary_button)
+                        .on_press(Message::CopyMockData),
+                    button(text("Open as request body").size(12))
+                        .style(theme::secondary_button)
+                        .on_press(Message::OpenMockAsRequest),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .wrap(),
+                container(
+                    scrollable(text(&mock.output).size(12).font(iced::Font::MONOSPACE))
+                        .height(Length::Fill)
+                )
+                .padding(10)
+                .width(Length::Fill)
+                .style(theme::card),
+            ]
+            .spacing(8)
             .height(Length::Fill)
             .into()
         };
 
         column![
-            column![
-                text("Mock Data Generator").size(14),
-                text("Describe your data and AI will generate realistic mock data for testing")
-                    .size(12)
-                    .color(c.text_secondary),
+            text("Mock Data").size(16).font(theme::heading_font()),
+            self.render_provider_picker(),
+            text_input(
+                "Describe the fields and an example record",
+                &mock.description
+            )
+            .on_input(Message::MockDescriptionChanged)
+            .style(theme::field)
+            .size(13)
+            .padding(8),
+            row![
+                text("Records").size(12),
+                text_input("1–100", &mock.count)
+                    .on_input(Message::MockCountChanged)
+                    .style(theme::field)
+                    .width(64)
+                    .size(13)
+                    .padding(8),
+                iced::widget::pick_list(
+                    MockFormat::all(),
+                    Some(mock.format),
+                    Message::MockFormatChanged
+                )
+                .style(theme::picker)
+                .text_size(13)
+                .padding(8),
+                generate,
             ]
-            .spacing(4),
-            description_input,
-            config_row,
-            rule::horizontal(1),
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+            mock.error
+                .as_ref()
+                .map(|error| text(error).size(12).color(c.error)),
             output,
         ]
         .spacing(10)
@@ -910,41 +1187,6 @@ impl AiChatView {
         .height(Length::Fill)
         .into()
     }
-}
-
-fn tip_row<'a>(
-    icon: Element<'a, Message, Theme, Renderer>,
-    label: &'a str,
-    c: ThemePalette,
-) -> Element<'a, Message, Theme, Renderer> {
-    row![icon, text(label).size(12).color(c.text_secondary)]
-        .spacing(8)
-        .align_y(Alignment::Center)
-        .into()
-}
-
-fn primary_button_style<'a>() -> button::StyleFn<'a, Theme> {
-    Box::new(|theme: &Theme, _status: button::Status| {
-        let c = theme::palette(theme);
-        button::Style {
-            background: Some(iced::Background::Color(c.accent)),
-            text_color: Color::WHITE,
-            border: iced::Border::default().rounded(6),
-            ..Default::default()
-        }
-    })
-}
-
-fn secondary_button_style<'a>() -> button::StyleFn<'a, Theme> {
-    Box::new(|theme: &Theme, _status: button::Status| {
-        let c = theme::palette(theme);
-        button::Style {
-            background: Some(iced::Background::Color(c.bg_light)),
-            text_color: c.text_secondary,
-            border: iced::Border::default().rounded(6),
-            ..Default::default()
-        }
-    })
 }
 
 fn ghost_button_style<'a>() -> button::StyleFn<'a, Theme> {
@@ -983,26 +1225,12 @@ fn small_button_style<'a>() -> button::StyleFn<'a, Theme> {
     })
 }
 
-fn disabled_button_style<'a>() -> button::StyleFn<'a, Theme> {
-    Box::new(|theme: &Theme, _status: button::Status| {
-        let c = theme::palette(theme);
-        button::Style {
-            background: Some(iced::Background::Color(c.bg_medium)),
-            text_color: c.text_dim,
-            border: iced::Border::default().rounded(6),
-            ..Default::default()
-        }
-    })
-}
-
 fn danger_button_style<'a>() -> button::StyleFn<'a, Theme> {
-    Box::new(|theme: &Theme, _status: button::Status| {
-        let c = theme::palette(theme);
-        button::Style {
-            background: Some(iced::Background::Color(c.error_dim)),
-            text_color: c.error,
-            border: iced::Border::default().rounded(6),
-            ..Default::default()
+    Box::new(|theme: &Theme, status: button::Status| {
+        let mut style = theme::secondary_button(theme, status);
+        if status != button::Status::Disabled {
+            style.text_color = theme::palette(theme).error;
         }
+        style
     })
 }

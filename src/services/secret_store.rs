@@ -314,7 +314,15 @@ impl SecretStore {
         ];
         let auth_fields: Vec<String> = AUTH_FIELDS.iter().map(|f| f.to_string()).collect();
         self.delete_named_secrets("auth", identifier, &auth_fields);
-        self.delete_named_secrets("proxy", identifier, &["pass".to_string()]);
+        self.delete_named_secrets(
+            "proxy",
+            identifier,
+            &[
+                "pass".to_string(),
+                "url".to_string(),
+                "proxy_url".to_string(),
+            ],
+        );
     }
 
     /// Stores the secret values of an `Auth` under `category:identifier:*`.
@@ -330,29 +338,30 @@ impl SecretStore {
         auth: &crate::data::auth::Auth,
     ) -> Result<(), AppError> {
         use crate::data::auth::Auth;
+        let literal = |s: &str| {
+            !s.is_empty()
+                && crate::persistence::redact::variable_reference(s).is_none()
+                && !crate::persistence::redact::is_redacted(s)
+        };
         match auth {
             Auth::None => Ok(()),
-            Auth::BearerToken(token) if !token.is_empty() => {
+            Auth::BearerToken(token) if literal(token) => {
                 self.store_secret(category, identifier, "token", token)
             }
             Auth::BearerToken(_) => Ok(()),
-            Auth::Basic { pass, .. } if !pass.is_empty() => {
+            Auth::Basic { pass, .. } | Auth::Digest { pass, .. } if literal(pass) => {
                 self.store_secret(category, identifier, "pass", pass)
             }
-            Auth::Basic { .. } => Ok(()),
-            Auth::Digest { pass, .. } if !pass.is_empty() => {
-                self.store_secret(category, identifier, "pass", pass)
-            }
-            Auth::Digest { .. } => Ok(()),
-            Auth::ApiKey { value, .. } if !value.is_empty() => {
+            Auth::Basic { .. } | Auth::Digest { .. } => Ok(()),
+            Auth::ApiKey { value, .. } if literal(value) => {
                 self.store_secret(category, identifier, "value", value)
             }
             Auth::ApiKey { .. } => Ok(()),
             Auth::OAuth2(config) => {
-                if !config.access_token.is_empty() {
+                if literal(&config.access_token) {
                     self.store_secret(category, identifier, "access_token", &config.access_token)?;
                 }
-                if !config.refresh_token.is_empty() {
+                if literal(&config.refresh_token) {
                     self.store_secret(
                         category,
                         identifier,
@@ -360,7 +369,7 @@ impl SecretStore {
                         &config.refresh_token,
                     )?;
                 }
-                if !config.client_secret.is_empty() {
+                if literal(&config.client_secret) {
                     self.store_secret(
                         category,
                         identifier,
@@ -445,194 +454,99 @@ pub struct OAuth2Secrets {
     pub client_secret: String,
 }
 
-pub fn migrate_plaintext_tokens_to_keyring(
-    store: &SecretStore,
-    conn: &rusqlite::Connection,
-) -> Result<u32, AppError> {
-    let already_migrated = crate::persistence::database::get_app_setting(conn, "keyring_migrated")
-        .is_some_and(|v| v == "true");
-
-    if already_migrated {
-        log::debug!("Keyring migration already completed, skipping");
-        return Ok(0);
-    }
-
-    let mut migrated = 0u32;
-
-    match conn.prepare(
-        "SELECT id, collection_id, name, auth_type, auth_data FROM collection_requests WHERE auth_type = 'oauth2' AND auth_data IS NOT NULL"
-    ) {
-        Ok(mut stmt) => {
-            let rows: Vec<(i32, i32, String, String, String)> = stmt
-                .query_map([], |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                })
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .filter_map(std::result::Result::ok)
-                .collect();
-
-            for (id, collection_id, _name, _auth_type, auth_data) in rows {
-                if let Ok(crate::data::auth::Auth::OAuth2(config)) = serde_json::from_str::<crate::data::auth::Auth>(&auth_data) {
-                    let identifier = format!("col_{collection_id}_{id}");
-
-                    if !config.access_token.is_empty()
-                        && store.store_secret("oauth2", &identifier, "access_token", &config.access_token).is_ok() {
-                        migrated += 1;
-                    }
-                    if !config.refresh_token.is_empty() {
-                        let _ = store.store_secret("oauth2", &identifier, "refresh_token", &config.refresh_token);
-                    }
-                    if !config.client_secret.is_empty() {
-                        let _ = store.store_secret("oauth2", &identifier, "client_secret", &config.client_secret);
-                    }
-                }
-
-                // Sanitize auth_data in DB after migrating to keyring
-                if let Ok(safe_auth) = serde_json::from_str::<crate::data::auth::Auth>(&auth_data)
-                    .and_then(|a| a.to_safe_json())
-                {
-                    if let Err(e) = conn.execute(
-                        "UPDATE collection_requests SET auth_data = ?1 WHERE id = ?2",
-                        params![safe_auth, id],
-                    ) {
-                        log::warn!("Failed to sanitize auth_data for request {id}: {e}");
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            log::warn!("Failed to query collection_requests for migration: {e}");
-        }
-    }
-
-    match conn.prepare(
-        "SELECT id, method, url, request_data FROM request_history WHERE request_data IS NOT NULL",
-    ) {
-        Ok(mut stmt) => {
-            let rows: Vec<(i32, String, String, String)> = stmt
-                .query_map([], |row| {
-                    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-                })
-                .map_err(|e| AppError::Database(e.to_string()))?
-                .filter_map(std::result::Result::ok)
-                .collect();
-
-            for (id, _method, _url, request_data) in rows {
-                if let Ok(mut request) =
-                    serde_json::from_str::<crate::http_client::request::HttpRequest>(&request_data)
-                {
-                    if let Some(crate::data::auth::Auth::OAuth2(config)) = &request.auth {
-                        let identifier = format!("hist_{id}");
-
-                        if !config.access_token.is_empty()
-                            && store
-                                .store_secret(
-                                    "oauth2",
-                                    &identifier,
-                                    "access_token",
-                                    &config.access_token,
-                                )
-                                .is_ok()
-                        {
-                            migrated += 1;
-                        }
-                        if !config.refresh_token.is_empty() {
-                            let _ = store.store_secret(
-                                "oauth2",
-                                &identifier,
-                                "refresh_token",
-                                &config.refresh_token,
-                            );
-                        }
-                    }
-
-                    // Sanitize auth in request_data after migration
-                    if request.auth.is_some() {
-                        request.auth = None;
-                        if let Ok(sanitized) = serde_json::to_string(&request) {
-                            if let Err(e) = conn.execute(
-                                "UPDATE request_history SET request_data = ?1 WHERE id = ?2",
-                                params![sanitized, id],
-                            ) {
-                                log::warn!("Failed to sanitize request_data for history {id}: {e}");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Err(e) => {
-            log::warn!("Failed to query request_history for migration: {e}");
-        }
-    }
-
-    log::info!("Keyring migration complete: {migrated} tokens migrated");
-
-    let _ = crate::persistence::database::set_app_setting(conn, "keyring_migrated", "true");
-
-    Ok(migrated)
-}
-
-/// One-time move of collection-request auth secrets (Bearer, Basic, ApiKey,
-/// Digest and OAuth2) from SQLite into the keyring, followed by sanitizing
-/// `auth_data` via [`crate::data::auth::Auth::to_safe_json`].
-///
-/// Rows are only sanitized after their secrets were stored successfully, so a
-/// keyring failure can never destroy credentials. Idempotent via the
-/// `auth_secrets_keyring_v1` app setting.
+/// Move saved request credentials only after writing and reading back the keyring values.
 pub fn migrate_collection_auth_to_keyring(
     store: &SecretStore,
     conn: &rusqlite::Connection,
 ) -> Result<u32, AppError> {
-    let already = crate::persistence::database::get_app_setting(conn, "auth_secrets_keyring_v1")
-        .is_some_and(|v| v == "true");
-    if already {
+    use crate::data::auth::Auth;
+    use crate::persistence::database::CollectionAuthType;
+
+    const FLAG: &str = "auth_secrets_keyring_v2";
+    if crate::persistence::database::get_app_setting(conn, FLAG).as_deref() == Some("true") {
         return Ok(0);
     }
 
-    let mut migrated = 0u32;
-    let rows: Vec<(i32, String)> = {
-        let mut stmt = conn
-            .prepare("SELECT id, auth_data FROM collection_requests WHERE auth_data IS NOT NULL")?;
-        let mapped = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        mapped
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| AppError::Database(e.to_string()))?
+    let rows = {
+        let mut stmt = conn.prepare("SELECT id, collection_id, auth_type, auth_data, config_json FROM collection_requests WHERE auth_data IS NOT NULL")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((
+                row.get::<_, i32>(0)?,
+                row.get::<_, i32>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
     };
 
-    for (id, auth_data) in rows {
-        let Ok(auth) = serde_json::from_str::<crate::data::auth::Auth>(&auth_data) else {
-            continue; // legacy non-JSON payloads are handled by to_safe_json below
-        };
-
-        let identifier = format!("req_{id}");
-        match store.store_auth_secrets("auth", &identifier, &auth) {
-            Ok(()) => migrated += 1,
-            Err(e) => {
-                // Never sanitize a row whose secrets could not be stored.
-                log::warn!("Skipping auth migration for request {id}: {e}");
-                continue;
-            }
+    let mut migrated = 0;
+    let mut pending = 0;
+    for (id, collection_id, kind, data, config) in rows {
+        if config
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<RequestConfig>(raw).ok())
+            .is_some_and(|config| config.keyring_revision.is_some())
+        {
+            continue;
         }
-
-        if let Ok(safe) = auth.to_safe_json() {
-            if let Err(e) = conn.execute(
-                "UPDATE collection_requests SET auth_data = ?1 WHERE id = ?2",
-                params![safe, id],
-            ) {
-                log::warn!("Failed to sanitize auth_data for request {id}: {e}");
+        let migration = (|| -> Result<bool, AppError> {
+            let kind = kind.parse::<CollectionAuthType>().unwrap_or_default();
+            let Some(mut auth) =
+                crate::services::request_restoration::collection_auth(&kind, Some(&data))
+            else {
+                return Err(AppError::Validation(
+                    "Unrecognized saved authentication".to_string(),
+                ));
+            };
+            let identifier = format!("req_{id}");
+            if let Auth::OAuth2(config) = &mut auth {
+                let mut current = Auth::OAuth2(config.clone());
+                store.restore_auth_secrets("auth", &identifier, &mut current)?;
+                store.restore_auth_secrets(
+                    "oauth2",
+                    &format!("col_{collection_id}_{id}"),
+                    &mut current,
+                )?;
+                auth = current;
+            }
+            let safe = auth
+                .to_safe_json()
+                .map_err(|error| AppError::Parse(error.to_string()))?;
+            let mut recovered: Auth =
+                serde_json::from_str(&safe).map_err(|error| AppError::Parse(error.to_string()))?;
+            if recovered.secret_values() != auth.secret_values() {
+                store.store_auth_secrets("auth", &identifier, &auth)?;
+                store.restore_auth_secrets("auth", &identifier, &mut recovered)?;
+                if recovered.secret_values() != auth.secret_values() {
+                    return Err(AppError::Io(
+                        "Could not verify the saved credentials in the keyring".to_string(),
+                    ));
+                }
+            }
+            if safe == data {
+                return Ok(false);
+            }
+            conn.execute(
+                "UPDATE collection_requests SET auth_data = ?1 WHERE id = ?2 AND auth_data = ?3",
+                params![safe, id, data],
+            )?;
+            Ok(true)
+        })();
+        match migration {
+            Ok(true) => migrated += 1,
+            Ok(false) => {}
+            Err(error) => {
+                pending += 1;
+                log::warn!("Auth migration for request {id} will be retried: {error}");
             }
         }
     }
-
-    log::info!("Collection auth migration complete: {migrated} rows migrated");
-    let _ = crate::persistence::database::set_app_setting(conn, "auth_secrets_keyring_v1", "true");
+    if pending > 0 {
+        return Err(AppError::Io(format!("Credential migration pending for {pending} request(s). Unlock the system keyring and restart.")));
+    }
+    crate::persistence::database::set_app_setting(conn, FLAG, "true")?;
     Ok(migrated)
 }
 
@@ -682,6 +596,7 @@ pub fn migrate_environment_secrets_to_keyring(
 
         let stripped = crate::services::environment_service::stripped_for_storage(&env);
         if let Err(e) = crate::persistence::database::update_environment(conn, &stripped) {
+            all_ok = false;
             log::warn!(
                 "Failed to strip secret variables for environment {}: {e}",
                 env.id
@@ -792,12 +707,16 @@ pub fn migrate_collection_proxy_passwords_to_keyring(
                     "UPDATE collection_requests SET config_json = ?1 WHERE id = ?2",
                     params![clean, id],
                 ) {
+                    all_ok = false;
                     log::warn!("Failed to strip proxy credentials for request {id}: {e}");
                 } else {
                     migrated += 1;
                 }
             }
-            Err(e) => log::warn!("Failed to serialize config for request {id}: {e}"),
+            Err(e) => {
+                all_ok = false;
+                log::warn!("Failed to serialize config for request {id}: {e}");
+            }
         }
     }
 

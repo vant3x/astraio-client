@@ -152,6 +152,10 @@ pub fn handle_message(app: &mut AstraioApp, message: websocket_view::Message) ->
             app.websocket_view.hex_input = hex;
             Task::none()
         }
+        websocket_view::Message::ComposerModeSelected(mode) => {
+            app.websocket_view.composer_mode = mode;
+            Task::none()
+        }
         websocket_view::Message::MessageTypeSelected(filter) => {
             app.websocket_view.message_type_filter = filter;
             Task::none()
@@ -452,6 +456,11 @@ pub fn handle_ws_event(
     event: crate::protocols::websocket::WsEvent,
 ) -> Task<Message> {
     match event {
+        crate::protocols::websocket::WsEvent::Dropped(count) => {
+            app.websocket_view.dropped_events =
+                app.websocket_view.dropped_events.saturating_add(count);
+            Task::none()
+        }
         crate::protocols::websocket::WsEvent::Message(msg) => {
             if msg.direction == "<" {
                 app.websocket_view.stats.messages_received += 1;
@@ -469,9 +478,7 @@ pub fn handle_ws_event(
 pub fn handle_ws_connected(
     app: &mut AstraioApp,
     sender: crate::protocols::websocket::WsSender,
-    receiver: Arc<
-        Mutex<Option<tokio::sync::mpsc::UnboundedReceiver<crate::protocols::websocket::WsEvent>>>,
-    >,
+    receiver: Arc<Mutex<Option<tokio::sync::mpsc::Receiver<crate::protocols::websocket::WsEvent>>>>,
     shutdown_tx: Option<tokio::sync::mpsc::UnboundedSender<()>>,
     write_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     read_handle: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,

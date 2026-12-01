@@ -78,8 +78,6 @@ impl AstraioApp {
                         }
                         _ => None,
                     }
-                } else if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter) {
-                    Some(Message::WsSendFromKeyboard)
                 } else if key == iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape) {
                     Some(Message::EscapePressed)
                 } else {
@@ -91,6 +89,12 @@ impl AstraioApp {
         });
 
         let device_poll_subscription = self.device_poll_subscription();
+        let mock_log_subscription = if self.mock.handles.is_empty() {
+            Subscription::none()
+        } else {
+            iced::time::every(std::time::Duration::from_secs(1))
+                .map(|_| Message::PollMockServerLogs)
+        };
 
         let menu_subscription = from_recipe(MenuEventRecipe);
 
@@ -123,6 +127,7 @@ impl AstraioApp {
             device_poll_subscription,
             menu_subscription,
             window_opened,
+            mock_log_subscription,
             ai_stream_subscription,
         ];
         subs.extend(http_stream_subscriptions);
@@ -132,7 +137,7 @@ impl AstraioApp {
     fn device_poll_subscription(&self) -> Subscription<Message> {
         let mut subscriptions = Vec::new();
 
-        for (index, tab) in self.request_tabs.iter().enumerate() {
+        for tab in &self.request_tabs {
             if let crate::data::auth::Auth::OAuth2(config) = &tab.auth {
                 if config.auto_polling
                     && !config.device_code.is_empty()
@@ -140,7 +145,7 @@ impl AstraioApp {
                 {
                     let interval = config.device_code_interval.unwrap_or(5);
                     subscriptions.push(from_recipe(DevicePollRecipe {
-                        tab_index: index,
+                        tab_id: tab.tab_id,
                         device_code: config.device_code.clone(),
                         client_id: config.client_id.clone(),
                         client_secret: config.client_secret.clone(),

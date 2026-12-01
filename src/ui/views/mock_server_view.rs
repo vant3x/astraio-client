@@ -1,5 +1,6 @@
 use crate::protocols::mock_server::{MockServerConfig, MockServerLog, MockServerStatus};
 use crate::ui::components::key_value_editor::{self, KeyValueEditor};
+use crate::ui::theme;
 use iced::widget::rule;
 use iced::widget::text_editor;
 
@@ -36,8 +37,7 @@ pub enum Message {
     // AI mock generation
     AiMockDescriptionChanged(String),
     AiMockGenerate(String),
-    AiMockResult(String),
-    AiMockError(String),
+    AiMockResult(u64, Result<String, String>),
 }
 
 #[derive(Debug, Clone)]
@@ -58,6 +58,7 @@ pub struct MockServerView {
     pub selected_server_id: Option<i32>,
     pub statuses: std::collections::HashMap<i32, MockServerStatus>,
     pub logs: Vec<MockServerLog>,
+    pub dropped_logs: u64,
     pub new_server_name: String,
     pub endpoint_edit: Option<EndpointEditState>,
     pub endpoint_search: String,
@@ -77,9 +78,12 @@ impl MockServerView {
         let content = self.render_server_content();
 
         row![
-            container(sidebar).width(Length::Fixed(260.0)),
-            rule::vertical(1),
-            container(content).width(Length::Fill),
+            container(sidebar)
+                .width(Length::FillPortion(1))
+                .max_width(252)
+                .style(theme::chrome),
+            rule::vertical(1).style(theme::divider),
+            container(content).width(Length::FillPortion(3)),
         ]
         .spacing(0)
         .into()
@@ -87,8 +91,11 @@ impl MockServerView {
 
     fn render_server_sidebar(&self) -> Element<'_, Message, Theme, Renderer> {
         let header = row![
-            text("Mock Servers").size(16),
-            button(lucide::plus().size(14)).on_press(Message::ToggleAddServer),
+            text("Mock Servers").size(15).font(theme::heading_font()),
+            iced::widget::Space::new().width(Length::Fill),
+            button(lucide::plus().size(14))
+                .style(theme::secondary_button)
+                .on_press(Message::ToggleAddServer),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
@@ -113,27 +120,34 @@ impl MockServerView {
                 MockServerStatus::Stopped => Color::from_rgb(0.5, 0.5, 0.5),
             };
 
+            let count = server.endpoints.len();
+            let endpoints = if count == 1 { "endpoint" } else { "endpoints" };
             let server_label = row![
                 status_icon.color(status_color),
-                text(format!("{}:{}", server.name, server.port)).size(13),
-                text(format!("{} ep", server.endpoints.len()))
-                    .size(11)
-                    .color(Color::from_rgb(0.5, 0.5, 0.5)),
+                column![
+                    text(&server.name).size(13).font(theme::heading_font()),
+                    text(format!(":{} · {count} {endpoints}", server.port))
+                        .size(11)
+                        .style(|theme| iced::widget::text::Style {
+                            color: Some(theme::palette(theme).text_secondary)
+                        }),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
 
-            let server_btn = if is_selected {
-                button(server_label)
-                    .style(iced::widget::button::primary)
-                    .width(Length::Fill)
-            } else {
-                button(server_label).width(Length::Fill)
-            }
-            .on_press(Message::SelectServer(Some(server.id)));
+            let server_btn = button(server_label)
+                .padding([7, 8])
+                .style(theme::selectable_button(is_selected))
+                .width(Length::Fill)
+                .on_press(Message::SelectServer(Some(server.id)));
 
-            let delete_btn =
-                button(lucide::trash().size(11)).on_press(Message::DeleteServer(server.id));
+            let delete_btn = button(lucide::trash().size(12))
+                .padding(7)
+                .style(theme::selectable_button(false))
+                .on_press(Message::DeleteServer(server.id));
 
             server_list = server_list.push(
                 row![server_btn, delete_btn]
@@ -144,7 +158,7 @@ impl MockServerView {
 
         let add_section = if self.show_add_server {
             column![
-                rule::horizontal(1),
+                rule::horizontal(1).style(theme::divider),
                 text_input("Server name", &self.new_server_name)
                     .on_input(Message::NewServerNameChanged)
                     .padding(6),
@@ -161,10 +175,11 @@ impl MockServerView {
         };
 
         column![
-            header.padding(10),
+            header,
             scrollable(server_list).height(Length::Fill),
-            add_section.padding(10),
+            add_section,
         ]
+        .padding(10)
         .spacing(8)
         .into()
     }
@@ -204,14 +219,19 @@ impl MockServerView {
         let start_stop_btn = match &status {
             MockServerStatus::Running { .. } => {
                 button(row![lucide::square().size(14), text(" Stop")].spacing(4))
+                    .style(button::danger)
                     .on_press(Message::StopServer(server.id))
             }
             _ => button(row![lucide::play().size(14), text(" Start")].spacing(4))
-                .on_press(Message::StartServer(server.id)),
+                .style(theme::action_button)
+                .on_press_maybe(
+                    (!matches!(status, MockServerStatus::Starting))
+                        .then_some(Message::StartServer(server.id)),
+                ),
         };
 
         let header = row![
-            text(&server.name).size(16),
+            text(&server.name).size(16).font(theme::heading_font()),
             text(format!(":{}", server.port))
                 .size(14)
                 .color(Color::from_rgb(0.5, 0.5, 0.5)),
@@ -226,9 +246,9 @@ impl MockServerView {
 
         column![
             header.padding(10),
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::divider),
             endpoints_section,
-            rule::horizontal(1),
+            rule::horizontal(1).style(theme::divider),
             logs_section,
         ]
         .spacing(0)
@@ -245,6 +265,7 @@ impl MockServerView {
             .padding(6);
 
         let add_btn = button(row![lucide::plus().size(12), text(" Add Endpoint")].spacing(4))
+            .style(theme::secondary_button)
             .on_press(Message::AddEndpoint(server.id));
 
         let header_row = row![search.width(Length::Fill), add_btn]
@@ -266,22 +287,6 @@ impl MockServerView {
             }
             has_endpoints = true;
 
-            let method_color = match ep.method.as_str() {
-                "GET" => Color::from_rgb(0.2, 0.7, 0.3),
-                "POST" => Color::from_rgb(0.2, 0.5, 0.8),
-                "PUT" | "PATCH" => Color::from_rgb(0.8, 0.7, 0.1),
-                "DELETE" => Color::from_rgb(0.8, 0.2, 0.2),
-                _ => Color::from_rgb(0.5, 0.5, 0.5),
-            };
-
-            let status_color = if ep.status >= 200 && ep.status < 300 {
-                Color::from_rgb(0.2, 0.7, 0.3)
-            } else if ep.status >= 400 {
-                Color::from_rgb(0.8, 0.2, 0.2)
-            } else {
-                Color::from_rgb(0.8, 0.7, 0.1)
-            };
-
             let body_preview = ep
                 .body
                 .as_deref()
@@ -290,40 +295,64 @@ impl MockServerView {
                 .take(30)
                 .collect::<String>();
             let method = ep.method.clone();
+            let method_label = text(method.clone())
+                .size(12)
+                .font(theme::heading_font())
+                .style(move |theme| iced::widget::text::Style {
+                    color: Some(theme::palette(theme).method_color(&method)),
+                })
+                .width(56);
             let path = ep.path.clone();
             let ep_id = ep.id;
             let status = ep.status;
 
             let ep_row = row![
-                text(method)
-                    .size(12)
-                    .color(method_color)
-                    .width(Length::Fixed(60.0)),
-                text(path).size(12).width(Length::Fill),
+                method_label,
+                column![
+                    text(path).size(13).font(iced::Font::MONOSPACE),
+                    text(body_preview)
+                        .size(11)
+                        .style(|theme| iced::widget::text::Style {
+                            color: Some(theme::palette(theme).text_secondary)
+                        }),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
                 text(status.to_string())
                     .size(12)
-                    .color(status_color)
-                    .width(Length::Fixed(40.0)),
-                text(body_preview)
-                    .size(11)
-                    .color(Color::from_rgb(0.4, 0.4, 0.4))
-                    .width(Length::FillPortion(2)),
-                button(lucide::pencil().size(11)).on_press(Message::EditEndpoint(ep_id)),
-                button(lucide::trash().size(11))
+                    .style(move |theme| iced::widget::text::Style {
+                        color: Some(theme::palette(theme).status_color(status))
+                    }),
+                button(lucide::pencil().size(12))
+                    .padding(7)
+                    .style(theme::secondary_button)
+                    .on_press(Message::EditEndpoint(ep_id)),
+                button(lucide::trash().size(12))
+                    .padding(7)
+                    .style(theme::selectable_button(false))
                     .on_press(Message::DeleteEndpoint(ep_id, server.id)),
             ]
             .spacing(8)
             .align_y(Alignment::Center);
 
-            endpoints_list = endpoints_list.push(ep_row);
+            endpoints_list = endpoints_list.push(
+                container(ep_row)
+                    .padding([6, 8])
+                    .width(Length::Fill)
+                    .style(theme::card),
+            );
         }
 
         if !has_endpoints {
             endpoints_list = endpoints_list.push(
                 container(
-                    text("No endpoints configured")
-                        .size(13)
-                        .color(Color::from_rgb(0.5, 0.5, 0.5)),
+                    text(if search_lower.is_empty() {
+                        "No endpoints configured"
+                    } else {
+                        "No matching endpoints"
+                    })
+                    .size(13)
+                    .color(Color::from_rgb(0.5, 0.5, 0.5)),
                 )
                 .center_x(Length::Fill)
                 .padding(20),
@@ -383,14 +412,19 @@ impl MockServerView {
 
         let body_editor = text_editor(&edit.body)
             .on_action(Message::EndpointBodyAction)
+            .font(iced::Font::MONOSPACE)
+            .size(13)
+            .style(theme::editor)
             .padding(10)
             .height(Length::Fixed(120.0));
 
         let save_btn = button(row![lucide::check().size(14), text(" Save").size(13)].spacing(4))
+            .style(theme::action_button)
             .on_press(Message::SaveEndpoint)
             .padding(iced::Padding::from([8, 16]));
 
         let cancel_btn = button(row![lucide::x().size(14), text(" Cancel").size(13)].spacing(4))
+            .style(theme::secondary_button)
             .on_press(Message::CancelEndpointEdit)
             .padding(iced::Padding::from([8, 16]));
 
@@ -514,8 +548,16 @@ impl MockServerView {
             text(format!("({})", filtered_logs.len()))
                 .size(12)
                 .color(Color::from_rgb(0.5, 0.5, 0.5)),
+            if self.dropped_logs > 0 {
+                text(format!("{} logs dropped", self.dropped_logs))
+                    .size(11)
+                    .color(Color::from_rgb(0.95, 0.65, 0.15))
+            } else {
+                text("")
+            },
             button(row![lucide::trash().size(11), text(" Clear").size(11)].spacing(4))
-                .on_press(Message::ClearLogs),
+                .style(theme::secondary_button)
+                .on_press_maybe((!filtered_logs.is_empty()).then_some(Message::ClearLogs)),
         ]
         .spacing(8)
         .align_y(Alignment::Center);

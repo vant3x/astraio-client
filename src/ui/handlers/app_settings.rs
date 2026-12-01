@@ -146,10 +146,13 @@ pub fn handle_message(app: &mut AstraioApp, msg: app_settings_view::Message) -> 
             let config = app.app_settings_view.build_config();
             app.global_config = config.clone();
 
-            // Propagate to all request tabs
+            // Apply network defaults without removing a tab's explicit retry opt-in.
             for tab in &mut app.request_tabs {
+                let allow_non_idempotent = tab.request_config.retry.allow_non_idempotent;
                 tab.request_config = config.request_config.clone();
+                tab.request_config.retry.allow_non_idempotent = allow_non_idempotent;
             }
+            app.graphql_view.request_config = config.request_config.clone();
 
             // Proxy credentials (auth password and user:pass@ URLs) go to the
             // OS keyring; SQLite only gets the stripped config.
@@ -202,6 +205,7 @@ pub fn handle_message(app: &mut AstraioApp, msg: app_settings_view::Message) -> 
             for tab in &mut app.request_tabs {
                 tab.request_config = default_config.request_config.clone();
             }
+            app.graphql_view.request_config = default_config.request_config.clone();
 
             // The previous proxy credentials no longer apply.
             let mut persisted = default_config.clone();

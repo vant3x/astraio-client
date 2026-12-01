@@ -5,12 +5,11 @@ use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
 
 type HttpStreamReceiver =
-    Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::http_client::response::HttpStreamEvent>>>>;
+    Arc<Mutex<Option<mpsc::Receiver<crate::http_client::response::HttpStreamEvent>>>>;
 
 pub struct WsState {
     pub sender: Option<WsSender>,
-    pub receiver:
-        Option<Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::protocols::websocket::WsEvent>>>>>,
+    pub receiver: Option<Arc<Mutex<Option<mpsc::Receiver<crate::protocols::websocket::WsEvent>>>>>,
     pub shutdown: Option<mpsc::UnboundedSender<()>>,
     pub write_handle: Option<Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>>,
     pub read_handle: Option<Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>>,
@@ -111,6 +110,7 @@ impl Default for HttpStreamState {
 
 pub struct MockState {
     pub handles: HashMap<i32, crate::protocols::mock_server::MockServerHandle>,
+    pub generation: Option<u64>,
     pub view: MockServerView,
 }
 
@@ -118,12 +118,14 @@ impl MockState {
     pub fn new(view: MockServerView) -> Self {
         Self {
             handles: HashMap::new(),
+            generation: None,
             view,
         }
     }
 }
 
 pub struct AiStreamState {
+    pub connection_task: Option<iced::task::Handle>,
     pub receiver: Option<
         Arc<
             tokio::sync::Mutex<
@@ -137,6 +139,7 @@ pub struct AiStreamState {
 impl AiStreamState {
     pub fn new() -> Self {
         Self {
+            connection_task: None,
             receiver: None,
             stream_id: 0,
         }
@@ -160,11 +163,15 @@ impl AiStreamState {
         if self.stream_id != stream_id {
             return false;
         }
+        self.connection_task = None;
         self.receiver = Some(rx);
         true
     }
 
     pub fn clear(&mut self) {
+        if let Some(task) = self.connection_task.take() {
+            task.abort();
+        }
         self.stream_id += 1;
         self.receiver = None;
     }
@@ -181,7 +188,7 @@ mod tests {
     use super::*;
 
     fn receiver() -> HttpStreamReceiver {
-        let (_tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_tx, rx) = tokio::sync::mpsc::channel(1);
         Arc::new(Mutex::new(Some(rx)))
     }
 

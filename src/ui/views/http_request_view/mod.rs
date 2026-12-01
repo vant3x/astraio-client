@@ -1,14 +1,18 @@
 mod auth_tab;
 mod body_tab;
-mod builders;
+pub(crate) mod builders;
 mod cookies_tab;
 mod helpers;
+mod json_highlighter;
 mod response_area;
+mod response_preview;
 mod scripts_tab;
 mod settings_tab;
 mod snippets_panel;
 mod tests;
 mod views;
+
+pub use response_preview::ResponsePreview;
 
 use crate::data::auth::{Auth, AuthType};
 use crate::data::auth_input::AuthInput;
@@ -18,45 +22,13 @@ use crate::http_client::snippets::SnippetFormat;
 use crate::protocols::scripts::RequestScripts;
 use crate::ui::components::key_value_editor::{self, KeyValueEditor};
 use crate::ui::request_status::RequestStatus;
-use iced::highlighter;
+use crate::ui::theme::CodeTheme;
 use iced::widget::image::Handle as ImageHandle;
 use iced::widget::text_editor;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
 pub(crate) const LOGO_BG_BYTES: &[u8] = include_bytes!("../../../../assets/astra-bg.png");
-
-/// Streaming responses retain at most this much body for the final response.
-const MAX_STREAM_BODY_SIZE: usize = 10 * 1024 * 1024;
-/// Live preview only needs the tail; keep it small so large downloads stay cheap.
-const MAX_STREAM_PREVIEW_SIZE: usize = 500_000;
-
-fn append_capped(target: &mut String, text: &str, max: usize) {
-    if target.len() >= max {
-        return;
-    }
-    let remaining = max - target.len();
-    if text.len() <= remaining {
-        target.push_str(text);
-    } else {
-        target.push_str(crate::utils::truncate_str(text, remaining));
-    }
-}
-
-fn append_tail(target: &mut String, text: &str, max: usize) {
-    target.push_str(text);
-    // Allow up to 50% slack so a fast stream does not memmove the whole tail
-    // on every chunk.
-    let hard_limit = max.saturating_add(max / 2);
-    if target.len() < hard_limit {
-        return;
-    }
-    let mut cut = target.len() - max;
-    while cut < target.len() && !target.is_char_boundary(cut) {
-        cut += 1;
-    }
-    target.drain(..cut);
-}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -138,6 +110,7 @@ pub struct MultipartEntry {
     pub name: String,
     pub value: String,
     pub is_file: bool,
+    pub filename: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -173,11 +146,21 @@ pub enum Message {
     BodyInputChanged(text_editor::Action),
     RequestContentTypeSelected(ContentType),
     SendRequest,
+    PreRequestScriptCompleted(Box<PreparedPreRequest>),
     SetLoading,
     ResponseReceived(Result<HttpResponse, crate::error::AppError>, Vec<String>),
+    ResponsePrepared(
+        Result<Box<PreparedResponse>, crate::error::AppError>,
+        Vec<String>,
+    ),
+    PopulateResponseEditor {
+        tab_id: usize,
+        revision: u64,
+    },
     CopyResponse,
     CopyHeaders,
     CopyBody,
+    ExplainWithAi,
     CopyError(String),
     ResponseContentChanged(text_editor::Action),
     CopySelection,
@@ -198,6 +181,7 @@ pub enum Message {
     RemoveFormEntry(usize),
     RetryCountChanged(String),
     RetryBackoffChanged(String),
+    RetryNonIdempotentToggled(bool),
     ProxyUrlChanged(String),
     ProxyAuthUsernameChanged(String),
     ProxyAuthPasswordChanged(String),
@@ -206,7 +190,7 @@ pub enum Message {
     CaCertPathChanged(String),
     ClientCertPathChanged(String),
     ClientKeyPathChanged(String),
-    ThemeSelected(highlighter::Theme),
+    ThemeSelected(CodeTheme),
     ShowSnippets,
     HideSnippets,
     SnippetFormatSelected(SnippetFormat),
@@ -244,7 +228,7 @@ pub enum Message {
     ResponseFileSaved(Result<String, String>),
     ToggleImagePreview,
     CancelRequest,
-    StreamEvent(usize, crate::http_client::response::HttpStreamEvent),
+    StreamEvent(crate::http_client::response::HttpStreamEvent),
     ToggleBearerTokenVisible,
     ToggleApiKeyValueVisible,
     SetIdle,
@@ -317,7 +301,24 @@ pub struct TestResult {
     pub message: Option<String>,
 }
 
-pub use crate::ui::theme::method_color;
+#[derive(Debug, Clone)]
+pub struct PreparedPreRequest {
+    pub request: crate::http_client::request::HttpRequest,
+    pub variables: crate::services::request_execution::RunVariables,
+    pub scripts: RequestScripts,
+    pub output: ScriptOutput,
+    pub delay_ms: u64,
+    pub secrets: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedResponse {
+    pub response: HttpResponse,
+    pub preview: ResponsePreview,
+    pub history_url: String,
+    pub request_data: Option<String>,
+    pub response_data: String,
+}
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -328,7 +329,6 @@ pub struct ResponseState {
     pub content_type: Option<String>,
     pub response_duration: Option<Duration>,
     pub response_size: Option<u64>,
-    pub streaming_body: String,
     pub streaming_chunks_count: u32,
     pub show_image_preview: bool,
     pub image_preview_handle: Option<ImageHandle>,
@@ -343,7 +343,6 @@ impl Default for ResponseState {
             content_type: None,
             response_duration: None,
             response_size: None,
-            streaming_body: String::new(),
             streaming_chunks_count: 0,
             show_image_preview: false,
             image_preview_handle: None,
@@ -428,23 +427,26 @@ pub struct HttpRequestView {
     pub(crate) multipart_next_id: usize,
     pub form_entries: Vec<MultipartEntry>,
     pub(crate) form_next_id: usize,
-    pub highlighter_theme: highlighter::Theme,
+    pub highlighter_theme: CodeTheme,
     pub show_snippets: bool,
     pub show_import_curl: bool,
     pub import_curl_input: String,
     pub snippet_format: SnippetFormat,
     pub snippet_content: text_editor::Content,
     pub word_wrap: bool,
+    pub collection_request_id: Option<i32>,
+    pub tab_id: usize,
+    pub operation_id: Option<u64>,
+    pub pending_cookies: bool,
     pub pending_request_data: Option<String>,
     pub pending_secret_values: Vec<String>,
     pub(crate) logo_handle: ImageHandle,
-    pub streaming_body: String,
-    /// Bounded tail used for the live preview of a streaming response.
-    pub streaming_preview_tail: String,
-    pub streaming_chunks_count: u32,
-    /// Throttles editor rebuilds while a response streams in: rebuilding the
-    /// 500KB editor content on every chunk would stall the UI on fast links.
-    pub stream_editor_last_update: Option<std::time::Instant>,
+    pub(crate) streaming_received_bytes: usize,
+    pub(crate) preparing_response: bool,
+    pub(crate) preview_limited: bool,
+    pub(crate) preview_highlight: response_preview::ResponseHighlight,
+    pub(crate) pending_response_preview: Option<String>,
+    pub(crate) response_preview_revision: u64,
     pub show_response_search: bool,
     pub response_search_query: String,
     pub response_search_matches: Vec<(usize, usize)>,
@@ -458,12 +460,12 @@ pub struct HttpRequestView {
     /// can stop it instead of letting it run until the socket dies.
     pub stream_abort_handle: Option<tokio::task::AbortHandle>,
     pub scripts: RequestScripts,
+    pub(crate) prepared_pre_request: Option<PreparedPreRequest>,
     pub pre_request_script_editor: text_editor::Content,
     pub post_response_script_editor: text_editor::Content,
     pub active_script_tab: ScriptTab,
     pub script_output: ScriptOutput,
     pub cookie_count: usize,
-    pub highlight_content: Option<text_editor::Content>,
     pub cookie_domain_count: usize,
     pub cookie_manager: crate::ui::views::cookie_manager::CookieManagerView,
     pub cookie_domains: Vec<(String, usize)>,
@@ -490,9 +492,7 @@ impl Clone for HttpRequestView {
             active_response_tab: self.active_response_tab.clone(),
             request_status: self.request_status.clone(),
             last_response: self.last_response.clone(),
-            response_body_editor: text_editor::Content::with_text(
-                &self.response_body_editor.text(),
-            ),
+            response_body_editor: text_editor::Content::new(),
             status_code: self.status_code,
             content_type: self.content_type.clone(),
             response_duration: self.response_duration,
@@ -511,13 +511,21 @@ impl Clone for HttpRequestView {
             snippet_format: self.snippet_format,
             snippet_content: text_editor::Content::with_text(&self.snippet_content.text()),
             word_wrap: self.word_wrap,
+            collection_request_id: self.collection_request_id,
+            tab_id: rand::random(),
+            operation_id: None,
+            pending_cookies: false,
             pending_request_data: self.pending_request_data.clone(),
             pending_secret_values: self.pending_secret_values.clone(),
             logo_handle: self.logo_handle.clone(),
-            streaming_body: String::new(),
-            streaming_preview_tail: String::new(),
-            streaming_chunks_count: 0,
-            stream_editor_last_update: None,
+            streaming_received_bytes: 0,
+            preparing_response: false,
+            preview_limited: self.preview_limited,
+            preview_highlight: self.preview_highlight.clone(),
+            pending_response_preview: self.pending_response_preview.clone().or_else(|| {
+                (!self.response_body_editor.is_empty()).then(|| self.response_body_editor.text())
+            }),
+            response_preview_revision: 0,
             show_response_search: self.show_response_search,
             response_search_query: self.response_search_query.clone(),
             response_search_matches: self.response_search_matches.clone(),
@@ -529,6 +537,7 @@ impl Clone for HttpRequestView {
             abort_handle: None,
             stream_abort_handle: None,
             scripts: self.scripts.clone(),
+            prepared_pre_request: self.prepared_pre_request.clone(),
             pre_request_script_editor: text_editor::Content::with_text(
                 &self.pre_request_script_editor.text(),
             ),
@@ -538,10 +547,6 @@ impl Clone for HttpRequestView {
             active_script_tab: self.active_script_tab.clone(),
             script_output: self.script_output.clone(),
             cookie_count: self.cookie_count,
-            highlight_content: self
-                .highlight_content
-                .as_ref()
-                .map(|c| text_editor::Content::with_text(&c.text())),
             cookie_domain_count: self.cookie_domain_count,
             cookie_manager: self.cookie_manager.clone(),
             cookie_domains: self.cookie_domains.clone(),
@@ -554,14 +559,6 @@ impl Clone for HttpRequestView {
             rename_value: self.rename_value.clone(),
             last_search_instant: None,
         }
-    }
-}
-
-impl HttpRequestView {
-    /// Create a lightweight snapshot of only the fields needed for building/sending a request.
-    /// This avoids cloning 50+ fields (response state, UI state, etc.) on every send.
-    pub fn clone_for_send(&self) -> crate::ui::views::http_request_view::builders::RequestSnapshot {
-        crate::ui::views::http_request_view::builders::RequestSnapshot::from_view(self)
     }
 }
 
@@ -591,6 +588,7 @@ impl Default for HttpRequestView {
                 name: String::new(),
                 value: String::new(),
                 is_file: false,
+                filename: None,
             }],
             multipart_next_id: 1,
             form_entries: vec![MultipartEntry {
@@ -598,22 +596,29 @@ impl Default for HttpRequestView {
                 name: String::new(),
                 value: String::new(),
                 is_file: false,
+                filename: None,
             }],
             form_next_id: 1,
-            highlighter_theme: highlighter::Theme::SolarizedDark,
+            highlighter_theme: CodeTheme::default(),
             show_snippets: false,
             show_import_curl: false,
             import_curl_input: String::new(),
             snippet_format: SnippetFormat::Curl,
             snippet_content: text_editor::Content::new(),
-            word_wrap: false,
+            word_wrap: true,
+            collection_request_id: None,
+            tab_id: rand::random(),
+            operation_id: None,
+            pending_cookies: false,
             pending_request_data: None,
             pending_secret_values: Vec::new(),
             logo_handle: ImageHandle::from_bytes(bytes::Bytes::from_static(LOGO_BG_BYTES)),
-            streaming_body: String::new(),
-            streaming_preview_tail: String::new(),
-            streaming_chunks_count: 0,
-            stream_editor_last_update: None,
+            streaming_received_bytes: 0,
+            preparing_response: false,
+            preview_limited: false,
+            preview_highlight: Default::default(),
+            pending_response_preview: None,
+            response_preview_revision: 0,
             show_response_search: false,
             response_search_query: String::new(),
             response_search_matches: Vec::new(),
@@ -625,12 +630,12 @@ impl Default for HttpRequestView {
             abort_handle: None,
             stream_abort_handle: None,
             scripts: RequestScripts::default(),
+            prepared_pre_request: None,
             pre_request_script_editor: text_editor::Content::new(),
             post_response_script_editor: text_editor::Content::new(),
             active_script_tab: ScriptTab::default(),
             script_output: ScriptOutput::default(),
             cookie_count: 0,
-            highlight_content: None,
             cookie_domain_count: 0,
             cookie_manager: crate::ui::views::cookie_manager::CookieManagerView::default(),
             cookie_domains: Vec::new(),
@@ -647,37 +652,42 @@ impl Default for HttpRequestView {
 }
 
 impl HttpRequestView {
-    /// Whether the streaming editor should be rebuilt after another body chunk.
-    ///
-    /// Updates on the first chunk, then at most every 250ms (checked on
-    /// 50-chunk boundaries) so a fast stream doesn't rebuild a 500KB editor
-    /// content dozens of times per second.
-    fn should_update_stream_editor(&mut self) -> bool {
-        const MIN_EDITOR_INTERVAL: std::time::Duration = std::time::Duration::from_millis(250);
-        let now = std::time::Instant::now();
-        if self
-            .stream_editor_last_update
-            .is_none_or(|last| now.duration_since(last) >= MIN_EDITOR_INTERVAL)
-        {
-            self.stream_editor_last_update = Some(now);
-            true
-        } else {
-            false
+    pub(crate) fn prepare_response(&mut self) {
+        self.preparing_response = true;
+    }
+
+    pub(crate) fn show_response(&mut self, response: HttpResponse, preview: ResponsePreview) {
+        self.preparing_response = false;
+        self.status_code = Some(response.status);
+        self.response_duration = Some(response.duration);
+        self.response_size = Some(response.size);
+        self.content_type = Some(preview.media_type);
+        self.pending_response_preview = Some(preview.body);
+        self.preview_limited = preview.limited;
+        self.preview_highlight = preview.highlight;
+        self.show_image_preview = preview.image.is_some();
+        self.image_preview_handle = preview.image;
+        self.last_response = Some(response);
+        self.request_status = RequestStatus::Success;
+        if self.show_response_search {
+            self.update_search_matches();
         }
     }
 
-    fn append_stream_text(&mut self, text: &str) {
-        append_capped(&mut self.streaming_body, text, MAX_STREAM_BODY_SIZE);
-        append_tail(
-            &mut self.streaming_preview_tail,
-            text,
-            MAX_STREAM_PREVIEW_SIZE,
-        );
+    pub(crate) fn show_response_error(&mut self, error: &crate::error::AppError) {
+        self.update(Message::SetLoading);
+        self.request_status = RequestStatus::Error(format!("Error: {error}"));
     }
 
-    pub fn is_body_empty(text: &str) -> bool {
-        let trimmed = text.trim();
-        trimmed.is_empty() || trimmed == "\n"
+    fn copyable_response_body(&self) -> String {
+        if let Some(response) = &self.last_response {
+            if self.preview_limited || self.image_preview_handle.is_some() {
+                return response.body.clone();
+            }
+        }
+        self.pending_response_preview
+            .clone()
+            .unwrap_or_else(|| self.response_body_editor.text())
     }
 
     /// Applies a parsed cURL command to this tab.
@@ -685,6 +695,8 @@ impl HttpRequestView {
     /// `result` must come from a parse where local file reads were already
     /// confirmed by the user (see `crate::import::curl`).
     fn apply_curl_result(&mut self, result: crate::import::curl::CurlParseResult) {
+        self.params_editor
+            .set_pairs(builders::query_pairs(&result.url));
         self.url_input = result.url;
         self.method = result.method;
         if let Some(body) = result.body {
@@ -724,6 +736,7 @@ impl HttpRequestView {
                     name,
                     value: file_value,
                     is_file,
+                    filename: None,
                 });
             }
             self.multipart_next_id = self.multipart_entries.len();
@@ -735,6 +748,7 @@ impl HttpRequestView {
 
     pub fn update(&mut self, message: Message) {
         match message {
+            Message::PreRequestScriptCompleted(_) | Message::ExplainWithAi => {}
             Message::UrlInputChanged(url) => {
                 if url.trim_start().starts_with("curl ") {
                     match crate::import::curl::parse_curl(&url) {
@@ -750,26 +764,17 @@ impl HttpRequestView {
                         Err(_) => self.url_input = url,
                     }
                 } else {
-                    // Parse query params from URL and sync to params editor
-                    if let Ok(parsed_url) = reqwest::Url::parse(&url) {
-                        let params: Vec<(String, String)> = parsed_url
-                            .query_pairs()
-                            .map(|(k, v)| (k.to_string(), v.to_string()))
-                            .collect();
-                        if !params.is_empty() {
-                            self.params_editor.entries = params
-                                .into_iter()
-                                .enumerate()
-                                .map(|(i, (k, v))| {
-                                    crate::ui::components::key_value_editor::KeyValueEntry {
-                                        id: i,
-                                        key: k,
-                                        value: v,
-                                        secret: false,
-                                    }
-                                })
-                                .collect();
-                        }
+                    let marked: Vec<_> = self
+                        .params_editor
+                        .entries
+                        .iter()
+                        .filter(|entry| entry.secret)
+                        .map(|entry| entry.key.clone())
+                        .collect();
+                    self.params_editor.set_pairs(builders::query_pairs(&url));
+                    for entry in &mut self.params_editor.entries {
+                        entry.secret |= marked.contains(&entry.key)
+                            || crate::persistence::redact::is_sensitive_query_name(&entry.key);
                     }
                     self.url_input = url;
                 }
@@ -801,7 +806,26 @@ impl HttpRequestView {
                 self.auth.apply_input(input);
             }
             Message::HeadersEditor(msg) => self.headers_editor.update(msg),
-            Message::ParamsEditor(msg) => self.params_editor.update(msg),
+            Message::ParamsEditor(msg) => {
+                self.params_editor.update(msg);
+                let (current, fragment) = self
+                    .url_input
+                    .split_once('#')
+                    .unwrap_or((&self.url_input, ""));
+                if let Some((base, _)) = current.split_once('?') {
+                    let mut url = base.to_owned();
+                    for param in &self.params_editor.entries {
+                        if !param.key.is_empty() {
+                            builders::append_query(&mut url, &param.key, &param.value);
+                        }
+                    }
+                    if self.url_input.contains('#') {
+                        url.push('#');
+                        url.push_str(fragment);
+                    }
+                    self.url_input = url;
+                }
+            }
             Message::BodyInputChanged(action) => self.body_input.perform(action),
             Message::RequestContentTypeSelected(content_type) => {
                 self.request_content_type = content_type;
@@ -813,11 +837,14 @@ impl HttpRequestView {
                 };
                 self.last_response = None;
                 self.response_body_editor = text_editor::Content::new();
-                self.highlight_content = None;
-                self.streaming_body.clear();
-                self.streaming_preview_tail.clear();
-                self.streaming_chunks_count = 0;
-                self.stream_editor_last_update = None;
+                self.streaming_received_bytes = 0;
+                self.preparing_response = false;
+                self.preview_limited = false;
+                self.preview_highlight = Default::default();
+                self.pending_response_preview = None;
+                self.response_preview_revision = self.response_preview_revision.wrapping_add(1);
+                self.response_search_matches.clear();
+                self.response_search_index = 0;
                 self.status_code = None;
                 self.content_type = None;
                 self.response_duration = None;
@@ -828,196 +855,33 @@ impl HttpRequestView {
             Message::SetIdle => {
                 self.request_status = RequestStatus::Idle;
             }
-            Message::StreamEvent(_tab_index, event) => {
+            Message::StreamEvent(event) => {
                 use crate::http_client::response::HttpStreamEvent;
                 match event {
-                    HttpStreamEvent::HeadersReceived {
-                        status,
-                        headers,
-                        url,
-                        method: _,
-                    } => {
+                    HttpStreamEvent::HeadersReceived { status, headers } => {
                         self.status_code = Some(status);
-                        let content_type = headers
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                            .map_or_else(|| "unknown".to_string(), |(_, v)| v.clone());
-                        self.content_type = Some(content_type);
-                        self.streaming_body.clear();
-                        self.streaming_preview_tail.clear();
-                        self.streaming_chunks_count = 0;
-                        self.stream_editor_last_update = None;
-                        self.last_response = Some(crate::http_client::response::HttpResponse {
-                            url,
-                            method: self
-                                .method
-                                .parse()
-                                .unwrap_or(crate::http_client::request::HttpMethod::Get),
-                            status,
-                            headers,
-                            body: String::new(),
-                            body_encoding: crate::http_client::response::BodyEncoding::Text,
-                            duration: std::time::Duration::ZERO,
-                            size: 0,
-                            redirect_chain: Vec::new(),
-                        });
-                        // Don't reset started_at here - preserve the original request start time
+                        self.content_type = headers
+                            .into_iter()
+                            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+                            .map(|(_, value)| value);
                     }
                     HttpStreamEvent::BodyChunk(chunk) => {
-                        if let Ok(text) = String::from_utf8(chunk) {
-                            self.append_stream_text(&text);
-                            self.streaming_chunks_count += 1;
-                            if self.should_update_stream_editor() {
-                                self.response_body_editor =
-                                    text_editor::Content::with_text(&self.streaming_preview_tail);
-                            }
-                            // Don't set Success here - wait for StreamComplete
-                        }
+                        self.streaming_received_bytes += chunk.len();
                     }
-                    HttpStreamEvent::BodyChunkBinary(chunk) => {
-                        use base64::Engine;
-                        let encoded = base64::engine::general_purpose::STANDARD.encode(&chunk);
-                        self.append_stream_text(&encoded);
-                        self.streaming_chunks_count += 1;
-                        if self.should_update_stream_editor() {
-                            self.response_body_editor =
-                                text_editor::Content::with_text(&self.streaming_preview_tail);
-                        }
-                        // Don't set Success here - wait for StreamComplete
-                    }
-                    HttpStreamEvent::StreamComplete { total_size } => {
-                        let duration =
-                            if let RequestStatus::Loading { started_at } = self.request_status {
-                                started_at.elapsed()
-                            } else {
-                                std::time::Duration::ZERO
-                            };
-                        let final_body = std::mem::take(&mut self.streaming_body);
-                        let preview_tail = std::mem::take(&mut self.streaming_preview_tail);
-                        self.response_size = Some(total_size);
-                        self.response_duration = Some(duration);
-
-                        let body_truncated = total_size > MAX_STREAM_BODY_SIZE as u64;
-                        let display = if total_size > MAX_STREAM_PREVIEW_SIZE as u64 {
-                            let excerpt = if preview_tail.is_empty() {
-                                crate::utils::tail_str(&final_body, MAX_STREAM_PREVIEW_SIZE)
-                                    .to_string()
-                            } else {
-                                crate::utils::tail_str(&preview_tail, MAX_STREAM_PREVIEW_SIZE)
-                                    .to_string()
-                            };
-                            let note = if body_truncated {
-                                format!(
-                                    "... (response truncated: showing last 500KB of the first 10MB; {total_size} bytes total) ..."
-                                )
-                            } else {
-                                format!("... (showing last 500KB of {total_size} bytes) ...")
-                            };
-                            format!("{note}\n\n{excerpt}")
-                        } else {
-                            final_body.clone()
-                        };
-
-                        if let Some(ref mut resp) = self.last_response {
-                            resp.body = final_body;
-                            resp.size = total_size;
-                            resp.duration = duration;
-                        }
-                        self.response_body_editor = text_editor::Content::with_text(&display);
-                        let display_len = display.len();
-                        self.highlight_content = if display_len > MAX_STREAM_PREVIEW_SIZE {
-                            Some(text_editor::Content::with_text(crate::utils::truncate_str(
-                                &display,
-                                MAX_STREAM_PREVIEW_SIZE,
-                            )))
-                        } else {
-                            None
-                        };
-                        self.streaming_chunks_count = 0;
-                        self.stream_editor_last_update = None;
-                        self.request_status = RequestStatus::Success;
-                    }
-                    HttpStreamEvent::StreamError(e) => {
-                        self.request_status = RequestStatus::Error(format!("Error: {e}"));
-                        self.last_response = None;
-                        self.streaming_body.clear();
-                        self.streaming_preview_tail.clear();
-                        self.highlight_content = None;
-                        self.status_code = None;
-                        self.content_type = None;
+                    HttpStreamEvent::Finished(_) => {}
+                }
+            }
+            Message::ResponseReceived(..) | Message::ResponsePrepared(..) => {}
+            Message::PopulateResponseEditor { tab_id, revision } => {
+                if tab_id == self.tab_id && revision == self.response_preview_revision {
+                    if let Some(preview) = self.pending_response_preview.take() {
+                        response_preview::populate_editor(&mut self.response_body_editor, &preview);
                     }
                 }
             }
-            Message::ResponseReceived(result, _warnings) => match result {
-                Ok(response) => {
-                    self.status_code = Some(response.status);
-                    self.response_duration = Some(response.duration);
-                    self.response_size = Some(response.size);
-                    let content_type = response
-                        .headers
-                        .iter()
-                        .find(|(k, _)| k.eq_ignore_ascii_case("content-type"))
-                        .map_or_else(|| "unknown".to_string(), |(_, v)| v.clone());
-                    self.content_type = Some(content_type.clone());
-
-                    let is_image = content_type.contains("image/");
-                    let formatted_body = if content_type.contains("application/json")
-                        && response.body.len() < 100_000
-                    {
-                        serde_json::from_str::<serde_json::Value>(&response.body)
-                            .ok()
-                            .and_then(|json_value| serde_json::to_string_pretty(&json_value).ok())
-                            .unwrap_or_else(|| response.body.clone())
-                    } else if is_image
-                        && response.body_encoding
-                            == crate::http_client::response::BodyEncoding::Base64
-                    {
-                        // Decode base64 image and create preview handle
-                        if let Ok(bytes) = base64::Engine::decode(
-                            &base64::engine::general_purpose::STANDARD,
-                            &response.body,
-                        ) {
-                            self.image_preview_handle =
-                                Some(iced::widget::image::Handle::from_bytes(bytes));
-                            self.show_image_preview = true;
-                            format!(
-                                "[Image: {} bytes, base64 decoded for preview]",
-                                response.body.len()
-                            )
-                        } else {
-                            response.body.clone()
-                        }
-                    } else {
-                        response.body.clone()
-                    };
-
-                    self.response_body_editor = text_editor::Content::with_text(&formatted_body);
-                    let body_len = formatted_body.len();
-                    self.highlight_content = if body_len > 500_000 {
-                        Some(text_editor::Content::with_text(crate::utils::truncate_str(
-                            &formatted_body,
-                            500_000,
-                        )))
-                    } else {
-                        None
-                    };
-                    self.last_response = Some(response);
-                    self.request_status = RequestStatus::Success;
-                }
-                Err(e) => {
-                    self.request_status = RequestStatus::Error(format!("Error: {e}"));
-                    self.last_response = None;
-                    self.response_body_editor = text_editor::Content::new();
-                    self.highlight_content = None;
-                    self.status_code = None;
-                    self.content_type = None;
-                    self.response_duration = None;
-                    self.response_size = None;
-                }
-            },
             Message::CopyResponse => {
                 let text_to_copy = match &self.request_status {
-                    RequestStatus::Success => Some(self.response_body_editor.text()),
+                    RequestStatus::Success => Some(self.copyable_response_body()),
                     RequestStatus::Error(error_message) => Some(error_message.clone()),
                     _ => None,
                 };
@@ -1042,7 +906,7 @@ impl HttpRequestView {
                 }
             }
             Message::CopyBody => {
-                let text_to_copy = self.response_body_editor.text();
+                let text_to_copy = self.copyable_response_body();
                 if !text_to_copy.is_empty() {
                     if let Ok(mut clipboard) = arboard::Clipboard::new() {
                         let _ = clipboard.set_text(text_to_copy);
@@ -1055,7 +919,9 @@ impl HttpRequestView {
                 }
             }
             Message::ResponseContentChanged(action) => {
-                self.response_body_editor.perform(action);
+                if !action.is_edit() {
+                    self.response_body_editor.perform(action);
+                }
             }
             Message::CopySelection => {
                 if let Some(selection) = self.response_body_editor.selection() {
@@ -1092,6 +958,9 @@ impl HttpRequestView {
                 if let Ok(n) = ms.parse::<u64>() {
                     self.request_config.retry.backoff_ms = n;
                 }
+            }
+            Message::RetryNonIdempotentToggled(allowed) => {
+                self.request_config.retry.allow_non_idempotent = allowed;
             }
             Message::ProxyUrlChanged(url) => {
                 if url.is_empty() {
@@ -1174,6 +1043,7 @@ impl HttpRequestView {
             }
             Message::MultipartFieldTypeChanged(id, field_type) => {
                 if let Some(entry) = self.multipart_entries.iter_mut().find(|e| e.id == id) {
+                    entry.filename = None;
                     entry.is_file = matches!(field_type, MultipartFieldType::File);
                     if !entry.is_file {
                         entry.value.clear();
@@ -1186,6 +1056,7 @@ impl HttpRequestView {
                     name: String::new(),
                     value: String::new(),
                     is_file: false,
+                    filename: None,
                 });
                 self.multipart_next_id += 1;
             }
@@ -1208,6 +1079,7 @@ impl HttpRequestView {
                     name: String::new(),
                     value: String::new(),
                     is_file: false,
+                    filename: None,
                 });
                 self.form_next_id += 1;
             }
@@ -1295,6 +1167,7 @@ impl HttpRequestView {
                 if let Some(value) = path {
                     if let Some(entry) = self.multipart_entries.iter_mut().find(|e| e.id == id) {
                         entry.value = value;
+                        entry.filename = None;
                     }
                 }
             }
@@ -1561,7 +1434,10 @@ impl HttpRequestView {
         // lowercased offsets) keeps every index a valid char boundary even when
         // lowercasing changes byte lengths (e.g. 'İ' -> 2 chars), and using
         // `query.len()` to advance avoids slicing inside a multibyte char.
-        let body_lower = self.response_body_editor.text().to_lowercase();
+        let body_lower = match &self.pending_response_preview {
+            Some(preview) => preview.to_lowercase(),
+            None => self.response_body_editor.text().to_lowercase(),
+        };
         const MAX_MATCHES: usize = 1000;
         let mut start = 0;
         let mut scanned_to = 0;

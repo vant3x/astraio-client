@@ -92,7 +92,7 @@ impl Recipe for AiStreamRecipe {
 }
 
 pub(crate) struct WsRecipe {
-    pub receiver: Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::protocols::websocket::WsEvent>>>>,
+    pub receiver: Arc<Mutex<Option<mpsc::Receiver<crate::protocols::websocket::WsEvent>>>>,
     pub connection_id: u64,
 }
 
@@ -123,8 +123,7 @@ impl Recipe for WsRecipe {
 }
 
 pub(crate) struct HttpStreamRecipe {
-    pub receiver:
-        Arc<Mutex<Option<mpsc::UnboundedReceiver<crate::http_client::response::HttpStreamEvent>>>>,
+    pub receiver: Arc<Mutex<Option<mpsc::Receiver<crate::http_client::response::HttpStreamEvent>>>>,
     pub stream_id: u64,
 }
 
@@ -138,21 +137,24 @@ impl Recipe for HttpStreamRecipe {
     }
 
     fn stream(self: Box<Self>, _input: EventStream) -> BoxStream<'static, Message> {
-        let receiver_arc = self.receiver;
+        use crate::http_client::response::HttpStreamEvent;
+
+        let receiver = self.receiver.lock().ok().and_then(|mut slot| slot.take());
         // Emit the stream id rather than a tab index: iced keeps this recipe
         // alive across re-renders, so any captured index would go stale as soon
         // as a tab to its left is closed.
         let stream_id = self.stream_id;
-        futures::stream::unfold(receiver_arc, move |arc| async move {
-            let mut receiver = {
-                let mut guard = arc.lock().ok()?;
-                guard.take()?
-            };
-            let event = receiver.recv().await?;
-            if let Ok(mut guard) = arc.lock() {
-                *guard = Some(receiver);
-            }
-            Some((Message::HttpStreamChunk { stream_id, event }, arc))
+        futures::stream::unfold(receiver, move |receiver| async move {
+            let mut receiver = receiver?;
+            let event = receiver.recv().await.unwrap_or_else(|| {
+                HttpStreamEvent::Finished(Box::new(Err(crate::error::AppError::Http(
+                    "Response stream closed before completion".to_owned(),
+                ))))
+            });
+            // Closing the sender after Finished is normal. Stop polling before
+            // that EOF can be delivered as a second, conflicting result.
+            let receiver = (!matches!(&event, HttpStreamEvent::Finished(_))).then_some(receiver);
+            Some((Message::HttpStreamChunk { stream_id, event }, receiver))
         })
         .boxed()
     }
@@ -169,58 +171,23 @@ impl Recipe for MenuEventRecipe {
     }
 
     fn stream(self: Box<Self>, _input: EventStream) -> BoxStream<'static, Message> {
-        use std::time::Duration;
-
-        let menu_interval = Duration::from_millis(50);
-        let log_interval = Duration::from_secs(1);
-
-        futures::stream::unfold(
-            (
-                tokio::time::Instant::now() + menu_interval,
-                tokio::time::Instant::now() + log_interval,
-            ),
-            move |(mut next_menu_tick, next_log_tick)| async move {
-                // Menu events are polled, not pushed: when a tick produces
-                // nothing we simply go back to sleep instead of waking the
-                // whole app with a `NoOp` every 50ms.
-                loop {
-                    let now = tokio::time::Instant::now();
-
-                    let sleep_dur = std::cmp::min(
-                        next_menu_tick.saturating_duration_since(now),
-                        next_log_tick.saturating_duration_since(now),
-                    );
-                    if !sleep_dur.is_zero() {
-                        tokio::time::sleep(sleep_dur).await;
-                    }
-                    let now = tokio::time::Instant::now();
-
-                    if now >= next_menu_tick {
-                        next_menu_tick = now + menu_interval;
-                        if let Some(msg) = muda::MenuEvent::receiver()
-                            .try_recv()
-                            .ok()
-                            .and_then(|event| crate::ui::menu::handle_menu_event(&event))
-                        {
-                            return Some((msg, (next_menu_tick, next_log_tick)));
-                        }
-                    }
-
-                    if now >= next_log_tick {
-                        return Some((
-                            Message::PollMockServerLogs,
-                            (next_menu_tick, now + log_interval),
-                        ));
+        let interval = std::time::Duration::from_millis(50);
+        futures::stream::unfold((), move |()| async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                if let Ok(event) = muda::MenuEvent::receiver().try_recv() {
+                    if let Some(message) = crate::ui::menu::handle_menu_event(&event) {
+                        return Some((message, ()));
                     }
                 }
-            },
-        )
+            }
+        })
         .boxed()
     }
 }
 
 pub(crate) struct DevicePollRecipe {
-    pub tab_index: usize,
+    pub tab_id: usize,
     pub device_code: String,
     pub client_id: String,
     pub client_secret: String,
@@ -235,12 +202,12 @@ impl Recipe for DevicePollRecipe {
     fn hash(&self, state: &mut iced_futures::subscription::Hasher) {
         use std::hash::Hash;
         std::any::TypeId::of::<DevicePollRecipe>().hash(state);
-        self.tab_index.hash(state);
+        self.tab_id.hash(state);
         self.device_code.hash(state);
     }
 
     fn stream(self: Box<Self>, _input: EventStream) -> BoxStream<'static, Message> {
-        let tab_index = self.tab_index;
+        let tab_id = self.tab_id;
         let device_code = self.device_code;
         let client_id = self.client_id;
         let client_secret = self.client_secret;
@@ -264,9 +231,81 @@ impl Recipe for DevicePollRecipe {
                     &client_secret,
                 )
                 .await;
-                Some((Message::OAuth2DeviceTokenPoll(tab_index, result), ()))
+                Some((Message::OAuth2DeviceTokenPoll(tab_id, result), ()))
             }
         })
         .boxed()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::http_client::{
+        request::HttpMethod,
+        response::{BodyEncoding, HttpResponse, HttpStreamEvent},
+    };
+
+    #[tokio::test]
+    async fn completed_http_response_is_the_last_event_even_after_the_sender_closes() {
+        let (sender, receiver) = mpsc::channel(2);
+        let body = bytes::Bytes::from_static(br#"{"id":499}"#);
+        sender
+            .send(HttpStreamEvent::BodyChunk(body.clone()))
+            .await
+            .unwrap();
+        sender
+            .send(HttpStreamEvent::Finished(Box::new(Ok(HttpResponse {
+                url: "https://example.com/pokemon/499".into(),
+                method: HttpMethod::Get,
+                status: 200,
+                headers: Vec::new(),
+                body: String::from_utf8(body.to_vec()).unwrap(),
+                body_encoding: BodyEncoding::Text,
+                duration: std::time::Duration::ZERO,
+                size: body.len() as u64,
+                truncated: false,
+                redirect_chain: Vec::new(),
+            }))))
+            .await
+            .unwrap();
+        drop(sender);
+
+        let mut events = Box::new(HttpStreamRecipe {
+            receiver: Arc::new(Mutex::new(Some(receiver))),
+            stream_id: 7,
+        })
+        .stream(futures::stream::empty().boxed());
+
+        assert!(
+            matches!(events.next().await, Some(Message::HttpStreamChunk {
+            stream_id: 7, event: HttpStreamEvent::BodyChunk(chunk),
+        }) if chunk == body)
+        );
+        assert!(
+            matches!(events.next().await, Some(Message::HttpStreamChunk {
+            stream_id: 7, event: HttpStreamEvent::Finished(result),
+        }) if result.as_ref().as_ref().is_ok_and(|response| response.body.as_bytes() == body.as_ref()))
+        );
+        assert!(events.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn http_stream_without_a_terminal_event_reports_one_error() {
+        let (sender, receiver) = mpsc::channel(1);
+        drop(sender);
+        let mut events = Box::new(HttpStreamRecipe {
+            receiver: Arc::new(Mutex::new(Some(receiver))),
+            stream_id: 9,
+        })
+        .stream(futures::stream::empty().boxed());
+
+        assert!(
+            matches!(events.next().await, Some(Message::HttpStreamChunk {
+            stream_id: 9, event: HttpStreamEvent::Finished(result),
+        }) if matches!(result.as_ref(), Err(crate::error::AppError::Http(message))
+            if message == "Response stream closed before completion"))
+        );
+        assert!(events.next().await.is_none());
     }
 }

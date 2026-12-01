@@ -1,10 +1,11 @@
 #[cfg(test)]
 mod view_tests {
+    use super::super::response_preview::ResponseHighlight;
     use crate::data::auth::Auth;
     use crate::persistence::database::Environment;
     use crate::ui::components::key_value_editor::KeyValueEntry;
     use crate::ui::views::http_request_view::{
-        append_capped, append_tail, BodyType, ContentType, HttpRequestView, MultipartEntry,
+        BodyType, ContentType, HttpRequestView, Message, MultipartEntry, ResponsePreview,
     };
     use base64::Engine;
     use iced::widget::text_editor;
@@ -20,6 +21,41 @@ mod view_tests {
     fn build(view: &HttpRequestView) -> crate::http_client::request::HttpRequest {
         view.build_request()
             .expect("build_request should succeed in tests")
+    }
+
+    #[test]
+    fn response_editor_keeps_the_body_read_only() {
+        let mut view = make_view("https://example.com", "GET");
+        view.response_body_editor = text_editor::Content::with_text("original response");
+
+        view.update(Message::ResponseContentChanged(text_editor::Action::Edit(
+            text_editor::Edit::Insert('!'),
+        )));
+
+        assert_eq!(view.response_body_editor.text().trim(), "original response");
+    }
+
+    #[test]
+    fn query_from_url_is_not_duplicated_or_left_behind() {
+        let mut view = make_view("https://example.com", "GET");
+        view.update(
+            crate::ui::views::http_request_view::Message::UrlInputChanged(
+                "https://example.com/?tag=a&tag=a&empty=#note".to_owned(),
+            ),
+        );
+        assert_eq!(
+            view.build_request().unwrap().url,
+            "https://example.com/?tag=a&tag=a&empty=#note"
+        );
+        view.update(
+            crate::ui::views::http_request_view::Message::UrlInputChanged(
+                "https://example.com/#note".to_owned(),
+            ),
+        );
+        assert_eq!(
+            view.build_request().unwrap().url,
+            "https://example.com/#note"
+        );
     }
 
     #[test]
@@ -380,12 +416,14 @@ mod view_tests {
                 name: "username".to_string(),
                 value: "john".to_string(),
                 is_file: false,
+                filename: None,
             },
             MultipartEntry {
                 id: 1,
                 name: "bio".to_string(),
                 value: "Hello world".to_string(),
                 is_file: false,
+                filename: None,
             },
         ];
         let req = build(&view);
@@ -402,6 +440,7 @@ mod view_tests {
             name: "document".to_string(),
             value: "/tmp/test.pdf".to_string(),
             is_file: true,
+            filename: None,
         }];
         let req = build(&view);
         assert_eq!(req.multipart_fields.len(), 1);
@@ -423,12 +462,14 @@ mod view_tests {
                 name: String::new(),
                 value: "val".to_string(),
                 is_file: false,
+                filename: None,
             },
             MultipartEntry {
                 id: 1,
                 name: "good".to_string(),
                 value: "yes".to_string(),
                 is_file: false,
+                filename: None,
             },
         ];
         let req = build(&view);
@@ -445,6 +486,7 @@ mod view_tests {
             name: "field".to_string(),
             value: "val".to_string(),
             is_file: false,
+            filename: None,
         }];
         let req = build(&view);
         assert!(req.multipart_fields.is_empty());
@@ -592,12 +634,14 @@ mod view_tests {
                 name: "username".to_string(),
                 value: "john".to_string(),
                 is_file: false,
+                filename: None,
             },
             MultipartEntry {
                 id: 1,
                 name: "password".to_string(),
                 value: "secret".to_string(),
                 is_file: false,
+                filename: None,
             },
         ];
         let req = build(&view);
@@ -623,6 +667,7 @@ mod view_tests {
             name: "email".to_string(),
             value: "a@b.com".to_string(),
             is_file: false,
+            filename: None,
         }];
         let req = build(&view);
         let body = req.body.unwrap();
@@ -639,12 +684,14 @@ mod view_tests {
                 name: String::new(),
                 value: "val".to_string(),
                 is_file: false,
+                filename: None,
             },
             MultipartEntry {
                 id: 1,
                 name: "good".to_string(),
                 value: "yes".to_string(),
                 is_file: false,
+                filename: None,
             },
         ];
         let req = build(&view);
@@ -663,25 +710,88 @@ mod view_tests {
         assert!(!req.headers.iter().any(|(k, _)| k == "Content-Type"));
     }
 
-    #[test]
-    fn append_capped_keeps_head_and_respects_utf8() {
-        let mut target = "abc".to_string();
-        append_capped(&mut target, "def", 4);
-        assert_eq!(target, "abcd");
-
-        let mut target = "a".to_string();
-        append_capped(&mut target, "ñb", 2);
-        assert_eq!(target, "a");
+    fn preview_response(
+        body: String,
+        media_type: &str,
+    ) -> crate::http_client::response::HttpResponse {
+        use crate::http_client::{
+            request::HttpMethod,
+            response::{BodyEncoding, HttpResponse},
+        };
+        HttpResponse {
+            url: "https://example.com".into(),
+            method: HttpMethod::Get,
+            status: 200,
+            headers: vec![("content-type".into(), media_type.into())],
+            body_encoding: BodyEncoding::Text,
+            duration: std::time::Duration::from_millis(10),
+            size: body.len() as u64,
+            body,
+            truncated: false,
+            redirect_chain: vec![],
+        }
     }
 
     #[test]
-    fn append_tail_keeps_tail_and_respects_utf8() {
-        let mut target = "abc".to_string();
-        append_tail(&mut target, "def", 4);
-        assert_eq!(target, "cdef");
+    fn large_json_response_is_indented_and_highlighted_without_changing_the_received_body() {
+        let entries = vec![serde_json::json!({"name": "Emboar", "number": 499}); 3_500];
+        let body = serde_json::to_string(&entries).unwrap();
+        assert!(body.len() > 100_000);
+        let response = preview_response(body.clone(), "application/problem+json; charset=utf-8");
+        let preview = ResponsePreview::new(&response);
+        let mut view = make_view("https://example.com", "GET");
+        view.show_response(response, preview);
 
-        let mut target = "x".to_string();
-        append_tail(&mut target, "añ", 2);
-        assert_eq!(target, "ñ");
+        assert!(matches!(view.preview_highlight, ResponseHighlight::Json(_)));
+        let displayed = view.pending_response_preview.as_deref().unwrap();
+        assert!(displayed.contains("\n  {\n    "));
+        assert_eq!(
+            serde_json::from_str::<Vec<serde_json::Value>>(displayed).unwrap(),
+            entries
+        );
+        view.update(Message::PopulateResponseEditor {
+            tab_id: view.tab_id,
+            revision: view.response_preview_revision,
+        });
+        assert!(view.pending_response_preview.is_none());
+        assert_eq!(
+            serde_json::from_str::<Vec<serde_json::Value>>(&view.response_body_editor.text())
+                .unwrap(),
+            entries
+        );
+        assert_eq!(view.last_response.unwrap().body, body);
+    }
+
+    #[test]
+    fn large_single_line_keeps_full_body_available_for_copy() {
+        let body = "ñ".repeat(100_000);
+        let response = preview_response(body.clone(), "text/plain");
+        let preview = ResponsePreview::new(&response);
+        let mut view = make_view("https://example.com", "GET");
+        view.show_response(response, preview);
+
+        assert!(view.preview_limited);
+        assert!(matches!(
+            view.preview_highlight,
+            ResponseHighlight::PlainText
+        ));
+        let displayed = view.pending_response_preview.as_deref().unwrap();
+        assert!(displayed.contains('…'));
+        assert!(displayed.len() < body.len());
+        assert_eq!(view.copyable_response_body(), body);
+    }
+
+    #[test]
+    fn receiving_a_chunk_updates_progress_without_rebuilding_the_editor() {
+        use crate::http_client::response::HttpStreamEvent;
+
+        let mut view = make_view("https://example.com", "GET");
+        view.update(Message::SetLoading);
+        view.update(Message::StreamEvent(HttpStreamEvent::BodyChunk(
+            bytes::Bytes::from_static(b"downloaded data"),
+        )));
+
+        assert_eq!(view.streaming_received_bytes, 15);
+        assert!(view.response_body_editor.is_empty());
     }
 }

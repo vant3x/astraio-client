@@ -20,6 +20,32 @@ pub struct RequestConfig {
     pub user_agent: String,
     #[serde(default = "default_true")]
     pub cookie_store: bool,
+    #[serde(skip)]
+    pub sensitive_header_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keyring_revision: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_network_settings: bool,
+}
+
+impl RequestConfig {
+    /// Imported requests may need a keyring identity while still using current global settings.
+    pub fn effective(&self, defaults: &Self) -> Self {
+        if self.inherit_network_settings {
+            let mut config = defaults.clone();
+            config.keyring_revision.clone_from(&self.keyring_revision);
+            config
+        } else {
+            self.clone()
+        }
+    }
+
+    pub fn request_keyring_id(&self, request_id: i32) -> String {
+        match &self.keyring_revision {
+            Some(revision) => format!("req_{request_id}_{revision}"),
+            None => format!("req_{request_id}"),
+        }
+    }
 }
 
 fn default_user_agent() -> String {
@@ -42,6 +68,9 @@ impl Default for RequestConfig {
             tls: TlsConfig::default(),
             user_agent: default_user_agent(),
             cookie_store: true,
+            sensitive_header_names: Vec::new(),
+            keyring_revision: None,
+            inherit_network_settings: false,
         }
     }
 }
@@ -50,6 +79,8 @@ impl Default for RequestConfig {
 pub struct RetryConfig {
     pub max_retries: u32,
     pub backoff_ms: u64,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_non_idempotent: bool,
 }
 
 impl Default for RetryConfig {
@@ -57,6 +88,7 @@ impl Default for RetryConfig {
         Self {
             max_retries: 0,
             backoff_ms: 1000,
+            allow_non_idempotent: false,
         }
     }
 }
@@ -259,10 +291,23 @@ mod tests {
     }
 
     #[test]
+    fn a_saved_retry_count_does_not_opt_in_to_non_idempotent_retries() {
+        let legacy = r#"{"max_retries":2,"backoff_ms":50}"#;
+        let mut config: RetryConfig = serde_json::from_str(legacy).unwrap();
+        assert_eq!(config.max_retries, 2);
+        assert!(!config.allow_non_idempotent);
+
+        config.allow_non_idempotent = true;
+        let json = serde_json::to_string(&config).unwrap();
+        assert_eq!(serde_json::from_str::<RetryConfig>(&json).unwrap(), config);
+    }
+
+    #[test]
     fn retry_config_display() {
         let config = RetryConfig {
             max_retries: 3,
             backoff_ms: 500,
+            ..Default::default()
         };
         assert_eq!(config.to_string(), "3 retries, 500ms backoff");
     }

@@ -1,8 +1,12 @@
 use crate::http_client::config::RedirectPolicy;
+use crate::ui::theme;
 use iced::widget::container;
 use iced::{
-    widget::{button, column, row, rule, scrollable, text, text_input},
-    Alignment, Color, Element, Length, Theme,
+    widget::{
+        button, column, pick_list, responsive, row, rule, scrollable, text, text_input, toggler,
+        Column, Space, TextInput,
+    },
+    Alignment, Element, Length,
 };
 use iced_fonts::lucide;
 
@@ -11,7 +15,7 @@ pub enum Message {
     Close,
     // Appearance
     ToggleTheme,
-    ThemeSelected(iced::highlighter::Theme),
+    ThemeSelected(theme::CodeTheme),
     // Network
     TimeoutChanged(String),
     FollowRedirectsToggled(bool),
@@ -41,7 +45,7 @@ pub enum Message {
 #[derive(Debug, Clone)]
 pub struct AppSettingsView {
     pub dark_mode: bool,
-    pub highlighter_theme: iced::highlighter::Theme,
+    pub highlighter_theme: theme::CodeTheme,
     // Network
     pub timeout: String,
     pub follow_redirects: bool,
@@ -66,7 +70,7 @@ impl AppSettingsView {
     pub fn new() -> Self {
         Self {
             dark_mode: true,
-            highlighter_theme: iced::highlighter::Theme::SolarizedDark,
+            highlighter_theme: theme::CodeTheme::default(),
             timeout: "30".to_string(),
             follow_redirects: true,
             max_redirects: "10".to_string(),
@@ -154,7 +158,7 @@ impl AppSettingsView {
         let max_retries: u32 = self.retry_count.parse().unwrap_or(0);
         let backoff_ms: u64 = self.retry_backoff.parse().unwrap_or(1000);
         let max_body_mb: usize = self.max_body_size.parse().unwrap_or(10);
-        let max_body_size = max_body_mb * 1024 * 1024;
+        let max_body_size = max_body_mb.saturating_mul(1024 * 1024);
 
         let redirect_policy = if self.follow_redirects {
             if max_redirects == 0 {
@@ -190,8 +194,9 @@ impl AppSettingsView {
                 retry: crate::http_client::config::RetryConfig {
                     max_retries,
                     backoff_ms,
+                    ..Default::default()
                 },
-                proxy_url: if proxy.is_some() {
+                proxy_url: if proxy.is_some() || self.proxy_url.is_empty() {
                     None
                 } else {
                     Some(self.proxy_url.clone())
@@ -217,251 +222,331 @@ impl AppSettingsView {
                 },
                 user_agent: self.user_agent.clone(),
                 cookie_store: self.cookie_store,
+                sensitive_header_names: Vec::new(),
+                keyring_revision: None,
+                inherit_network_settings: false,
             },
             max_body_size,
         }
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let close_btn =
-            button(row![lucide::x().size(14), text(" Close")].spacing(4)).on_press(Message::Close);
-
-        let save_btn = button(row![lucide::save().size(14), text(" Save Settings")].spacing(4))
-            .on_press(Message::SaveSettings);
-
-        let reset_btn =
-            button(row![lucide::rotate_ccw().size(14), text(" Reset to Defaults")].spacing(4))
-                .on_press(Message::ResetToDefaults);
-
-        // ── Appearance ──────────────────────────────────────────
-        let theme_label = if self.dark_mode {
-            "Theme: Dark"
-        } else {
-            "Theme: Light"
-        };
-        let theme_toggle = button(text(theme_label)).on_press(Message::ToggleTheme);
-
-        let theme_selector = iced::widget::pick_list(
-            iced::highlighter::Theme::ALL,
-            Some(self.highlighter_theme),
-            Message::ThemeSelected,
-        );
-
-        let appearance_section = column![
-            text("Appearance").size(18),
-            row![theme_toggle].spacing(10),
-            row![text("Code Highlight:"), theme_selector]
-                .spacing(10)
-                .align_y(Alignment::Center),
-        ]
-        .spacing(12);
-
-        // ── AI Configuration ─────────────────────────────────────
-        let show_ai_toggle = button(if self.show_ai_button {
-            "Show AI Button: ON"
-        } else {
-            "Show AI Button: OFF"
-        })
-        .on_press(Message::ToggleShowAiButton(!self.show_ai_button));
-
-        let ai_settings_btn =
-            button(row![lucide::sparkles().size(14), text(" Configure AI Providers")].spacing(4))
-                .on_press(Message::OpenAiSettings);
-
-        let ai_section = column![
-            text("AI Configuration").size(18),
-            row![show_ai_toggle].spacing(10),
-            row![text("Manage AI providers, API keys, and models:")]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            row![ai_settings_btn].spacing(10),
-        ]
-        .spacing(12);
-
-        // ── Network Defaults ────────────────────────────────────
-        let timeout_input = text_input("Timeout (secs)", &self.timeout)
-            .on_input(Message::TimeoutChanged)
-            .padding(10)
-            .width(Length::Fixed(200.0));
-
-        let redirect_toggle = button(if self.follow_redirects {
-            "Follow Redirects: ON"
-        } else {
-            "Follow Redirects: OFF"
-        })
-        .on_press(Message::FollowRedirectsToggled(!self.follow_redirects));
-
-        let max_redirects_input = text_input("Max Redirects", &self.max_redirects)
-            .on_input(Message::MaxRedirectsChanged)
-            .padding(10)
-            .width(Length::Fixed(200.0));
-
-        let retry_count_input = text_input("Retries", &self.retry_count)
-            .on_input(Message::RetryCountChanged)
-            .padding(10)
-            .width(Length::Fixed(200.0));
-
-        let retry_backoff_input = text_input("Backoff (ms)", &self.retry_backoff)
-            .on_input(Message::RetryBackoffChanged)
-            .padding(10)
-            .width(Length::Fixed(200.0));
-
-        let user_agent_input = text_input("User-Agent", &self.user_agent)
-            .on_input(Message::UserAgentChanged)
-            .padding(10);
-
-        let max_body_input = text_input("Max Body Size (MB)", &self.max_body_size)
-            .on_input(Message::MaxBodySizeChanged)
-            .padding(10)
-            .width(Length::Fixed(200.0));
-
-        let network_section = column![
-            text("Network Defaults").size(18),
-            row![text("Timeout:"), timeout_input]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            row![redirect_toggle].spacing(10),
-            row![text("Max Redirects:"), max_redirects_input]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            rule::horizontal(10),
-            text("Retry").size(16),
-            row![text("Retries:"), retry_count_input]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            row![text("Backoff:"), retry_backoff_input, text("ms")]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            rule::horizontal(10),
-            text("Proxy").size(16),
-            text_input("Proxy URL (e.g. http://proxy:8080)", &self.proxy_url)
-                .on_input(Message::ProxyUrlChanged)
-                .padding(10),
+        let header = container(
             row![
-                text_input("Proxy Username", &self.proxy_username)
-                    .on_input(Message::ProxyAuthUsernameChanged)
-                    .padding(10),
-                text_input("Proxy Password", &self.proxy_password)
-                    .on_input(Message::ProxyAuthPasswordChanged)
-                    .secure(true)
-                    .padding(10),
-            ]
-            .spacing(10)
-            .width(Length::Fill),
-            rule::horizontal(10),
-            text("TLS / mTLS").size(16),
-            row![text("Verify SSL:"), {
-                let ssl_toggle = button(if self.verify_ssl {
-                    "ON"
-                } else {
-                    "OFF (insecure)"
-                })
-                .on_press(Message::VerifySslToggled(!self.verify_ssl));
-                ssl_toggle
-            }]
-            .spacing(10)
-            .align_y(Alignment::Center),
-            {
-                let ssl_warn: Element<'_, Message, Theme, iced::Renderer> = if !self.verify_ssl {
-                    container(
-                        row![
-                            lucide::triangle_alert().size(14),
-                            text(" SSL verification disabled. Requests may be intercepted.")
-                                .size(12)
-                        ]
+                button(
+                    row![lucide::arrow_left().size(14), text("Back").size(13)]
                         .spacing(6)
                         .align_y(Alignment::Center),
-                    )
-                    .padding(8)
-                    .style(move |_theme: &Theme| iced::widget::container::Style {
-                        background: Some(iced::Color::from_rgb(0.8, 0.2, 0.2).into()),
-                        text_color: Some(iced::Color::WHITE),
-                        ..Default::default()
-                    })
-                    .into()
-                } else {
-                    column![].into()
-                };
-                ssl_warn
-            },
-            text_input("CA Certificate Path (optional)", &self.ca_cert_path)
-                .on_input(Message::CaCertPathChanged)
-                .padding(10),
-            text_input("Client Certificate Path (mTLS)", &self.client_cert_path)
-                .on_input(Message::ClientCertPathChanged)
-                .padding(10),
-            text_input("Client Key Path (mTLS)", &self.client_key_path)
-                .on_input(Message::ClientKeyPathChanged)
-                .padding(10),
-            rule::horizontal(10),
-            text("Other").size(16),
-            user_agent_input,
-            row![text("Max Body Size:"), max_body_input, text("MB")]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            {
-                let cookie_toggle = button(if self.cookie_store {
-                    "Cookie Store: ON"
-                } else {
-                    "Cookie Store: OFF"
-                })
-                .on_press(Message::CookieStoreToggled(!self.cookie_store));
-                cookie_toggle
-            },
-        ]
-        .spacing(12);
-
-        // ── Security ────────────────────────────────────────────
-        let security_section =
-            column![
-            text("Security").size(18),
-            text("Stored secrets (OAuth2 tokens, passwords, API keys) are kept in the OS keychain.")
-                .size(12)
-                .color(Color::from_rgb(0.5, 0.5, 0.5)),
-            button(
-                row![
-                    lucide::trash().size(14),
-                    text(" Clear All Keychain Secrets").size(13),
-                ]
-                .spacing(4),
-            )
-            .on_press(Message::ClearKeychainSecrets),
-        ]
-            .spacing(12);
-
-        // ── About ───────────────────────────────────────────────
-        let about_section = column![
-            text("About").size(18),
-            row![text("Version:"), text(env!("CARGO_PKG_VERSION"))].spacing(10),
-            row![text("License:"), text("MIT / Commercial")].spacing(10),
-        ]
-        .spacing(8);
-
-        let content = column![
-            row![
-                text("App Settings").size(22),
-                row![save_btn, reset_btn, close_btn].spacing(10),
+                )
+                .padding([7, 10])
+                .style(theme::secondary_button)
+                .on_press(Message::Close),
+                text("Settings").size(20).font(theme::heading_font()),
+                Space::new().width(Length::Fill),
+                button(text("Reset defaults").size(13))
+                    .padding([7, 10])
+                    .style(theme::secondary_button)
+                    .on_press(Message::ResetToDefaults),
+                button(
+                    row![lucide::save().size(14), text("Save settings").size(13)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([7, 11])
+                .style(theme::action_button)
+                .on_press(Message::SaveSettings),
             ]
-            .spacing(10)
+            .spacing(9)
             .align_y(Alignment::Center),
-            rule::horizontal(1),
-            appearance_section,
-            rule::horizontal(10),
-            ai_section,
-            rule::horizontal(10),
-            network_section,
-            rule::horizontal(10),
-            security_section,
-            rule::horizontal(10),
-            about_section,
-        ]
-        .spacing(20)
-        .padding(20);
+        )
+        .padding([10, 16])
+        .width(Length::Fill)
+        .style(theme::chrome);
 
-        container(scrollable(content))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_theme| container::Style::default())
-            .into()
+        column![
+            header,
+            rule::horizontal(1).style(theme::divider),
+            responsive(|size| self.sections(size.width)),
+        ]
+        .height(Length::Fill)
+        .into()
     }
+
+    fn sections(&self, width: f32) -> Element<'_, Message> {
+        let appearance = section(
+            "Appearance",
+            column![
+                switch("Dark mode", self.dark_mode, |_| Message::ToggleTheme),
+                label("Code highlighting"),
+                pick_list(
+                    theme::CodeTheme::ALL,
+                    Some(self.highlighter_theme),
+                    Message::ThemeSelected,
+                )
+                .text_size(13)
+                .padding([7, 9])
+                .width(Length::Fill)
+                .style(theme::picker),
+            ]
+            .spacing(8),
+        );
+
+        let ai = section(
+            "AI",
+            column![
+                switch(
+                    "Show AI in the toolbar",
+                    self.show_ai_button,
+                    Message::ToggleShowAiButton
+                ),
+                button(
+                    row![
+                        lucide::sparkles().size(14),
+                        text("Configure AI providers").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 9])
+                .style(theme::secondary_button)
+                .on_press(Message::OpenAiSettings),
+            ]
+            .spacing(8),
+        );
+
+        let network = section(
+            "Network defaults",
+            column![
+                row![
+                    field("Timeout (s)", "30", &self.timeout, Message::TimeoutChanged).width(130),
+                    field(
+                        "Max redirects",
+                        "10",
+                        &self.max_redirects,
+                        Message::MaxRedirectsChanged
+                    )
+                    .width(130),
+                    field(
+                        "Max body size (MB)",
+                        "10",
+                        &self.max_body_size,
+                        Message::MaxBodySizeChanged
+                    )
+                    .width(130),
+                ]
+                .spacing(8)
+                .width(Length::Fill)
+                .wrap(),
+                switch(
+                    "Follow redirects",
+                    self.follow_redirects,
+                    Message::FollowRedirectsToggled
+                ),
+                switch(
+                    "Enable cookie store",
+                    self.cookie_store,
+                    Message::CookieStoreToggled
+                ),
+                field(
+                    "User-Agent",
+                    "User-Agent",
+                    &self.user_agent,
+                    Message::UserAgentChanged
+                ),
+                rule::horizontal(1).style(theme::divider),
+                text("Retries").size(13).font(theme::heading_font()),
+                row![
+                    field(
+                        "Retry count",
+                        "0",
+                        &self.retry_count,
+                        Message::RetryCountChanged
+                    )
+                    .width(130),
+                    field(
+                        "Backoff (ms)",
+                        "1000",
+                        &self.retry_backoff,
+                        Message::RetryBackoffChanged
+                    )
+                    .width(130),
+                ]
+                .spacing(8)
+                .width(Length::Fill)
+                .wrap(),
+                text("Enable retries for POST and PATCH in the request settings.")
+                    .size(12)
+                    .style(theme::muted_text),
+            ]
+            .spacing(10),
+        );
+
+        let proxy = section(
+            "Proxy",
+            column![
+                field(
+                    "URL",
+                    "http://proxy:8080",
+                    &self.proxy_url,
+                    Message::ProxyUrlChanged
+                ),
+                row![
+                    field(
+                        "Username",
+                        "Optional",
+                        &self.proxy_username,
+                        Message::ProxyAuthUsernameChanged
+                    ),
+                    column![
+                        label("Password"),
+                        input(
+                            "Optional",
+                            &self.proxy_password,
+                            Message::ProxyAuthPasswordChanged
+                        )
+                        .secure(true),
+                    ]
+                    .spacing(4),
+                ]
+                .spacing(8),
+            ]
+            .spacing(8),
+        );
+
+        let mut tls_fields = column![switch(
+            "Verify TLS certificates",
+            self.verify_ssl,
+            Message::VerifySslToggled
+        )]
+        .spacing(8);
+        if !self.verify_ssl {
+            tls_fields = tls_fields.push(theme::notice(
+                "Certificate verification is disabled. Connections may be intercepted.",
+            ));
+        }
+        let tls = section(
+            "TLS / mTLS",
+            tls_fields
+                .push(field(
+                    "CA certificate path",
+                    "Optional",
+                    &self.ca_cert_path,
+                    Message::CaCertPathChanged,
+                ))
+                .push(field(
+                    "Client certificate path",
+                    "Optional",
+                    &self.client_cert_path,
+                    Message::ClientCertPathChanged,
+                ))
+                .push(field(
+                    "Client key path",
+                    "Optional",
+                    &self.client_key_path,
+                    Message::ClientKeyPathChanged,
+                )),
+        );
+
+        let security = section(
+            "Security",
+            column![
+                text("OAuth tokens, passwords, and API keys are stored in the system keychain.")
+                    .size(12)
+                    .style(theme::muted_text),
+                button(
+                    row![
+                        lucide::trash().size(13),
+                        text("Clear keychain secrets").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([7, 9])
+                .style(theme::secondary_button)
+                .on_press(Message::ClearKeychainSecrets),
+            ]
+            .spacing(8),
+        );
+
+        let about = section(
+            "About",
+            column![
+                text(concat!("Astraio ", env!("CARGO_PKG_VERSION"))).size(13),
+                text("MIT").size(12).style(theme::muted_text),
+            ]
+            .spacing(5),
+        );
+
+        let form: Element<'_, Message> = if width >= 1060.0 {
+            row![
+                column![appearance, ai, security, about]
+                    .spacing(12)
+                    .width(304),
+                column![network, proxy, tls].spacing(12).width(Length::Fill),
+            ]
+            .spacing(12)
+            .into()
+        } else {
+            column![appearance, ai, network, proxy, tls, security, about]
+                .spacing(12)
+                .into()
+        };
+
+        scrollable(
+            container(
+                container(form)
+                    .width(Length::Fill)
+                    .max_width(if width >= 1060.0 { 1180 } else { 780 })
+                    .padding(16),
+            )
+            .center_x(Length::Fill),
+        )
+        .height(Length::Fill)
+        .into()
+    }
+}
+
+fn section<'a>(title: &'a str, content: Column<'a, Message>) -> Element<'a, Message> {
+    container(column![text(title).size(15).font(theme::heading_font()), content].spacing(10))
+        .width(Length::Fill)
+        .padding(14)
+        .style(theme::card)
+        .into()
+}
+
+fn label(text_label: &str) -> iced::widget::Text<'_> {
+    text(text_label).size(12).style(theme::muted_text)
+}
+
+fn input<'a>(
+    placeholder: &str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+) -> TextInput<'a, Message> {
+    text_input(placeholder, value)
+        .on_input(on_input)
+        .size(13)
+        .padding([7, 9])
+        .style(theme::field)
+}
+
+fn field<'a>(
+    name: &'a str,
+    placeholder: &str,
+    value: &'a str,
+    on_input: fn(String) -> Message,
+) -> Column<'a, Message> {
+    column![label(name), input(placeholder, value, on_input)].spacing(4)
+}
+
+fn switch(
+    name: &str,
+    enabled: bool,
+    on_toggle: fn(bool) -> Message,
+) -> iced::widget::Toggler<'_, Message> {
+    toggler(enabled)
+        .label(name)
+        .text_size(13)
+        .style(theme::toggle)
+        .on_toggle(on_toggle)
 }

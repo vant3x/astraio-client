@@ -1,7 +1,8 @@
 use crate::error::AppError;
 use crate::http_client::config::RequestConfig;
-use crate::http_client::request::{HttpMethod, HttpRequest};
+use crate::http_client::request::HttpRequest;
 use crate::persistence::database::{self, CollectionRequest, Environment};
+use crate::services::request_execution::{self, RequestDraft, RunVariables};
 use clap::{Parser, Subcommand};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -27,12 +28,16 @@ pub struct Cli {
     pub environment: Option<String>,
 
     /// Request timeout in seconds
-    #[arg(short, long, default_value = "30")]
-    pub timeout: u64,
+    #[arg(short, long)]
+    pub timeout: Option<u64>,
 
     /// Allow insecure TLS connections (skip certificate verification)
     #[arg(long)]
     pub insecure: bool,
+
+    /// Allow configured retries for non-idempotent methods such as POST and PATCH
+    #[arg(long)]
+    pub retry_non_idempotent: bool,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -66,7 +71,7 @@ pub enum Commands {
         body: Option<String>,
 
         /// Custom headers (key:value)
-        #[arg(short, long, value_delimiter = ',')]
+        #[arg(short = 'H', long, value_delimiter = ',')]
         headers: Option<Vec<String>>,
     },
 
@@ -103,7 +108,7 @@ pub enum Commands {
         body: Option<String>,
 
         /// Custom headers (key:value)
-        #[arg(short, long, value_delimiter = ',')]
+        #[arg(short = 'H', long, value_delimiter = ',')]
         headers: Option<Vec<String>>,
     },
 
@@ -118,7 +123,7 @@ pub enum Commands {
         collection: Option<i32>,
     },
 
-    /// Export collection to JSON
+    /// Export a portable AstraIO collection without credentials
     Export {
         /// Collection ID
         #[arg(short, long)]
@@ -129,7 +134,7 @@ pub enum Commands {
         output: Option<String>,
     },
 
-    /// Import collection from JSON
+    /// Import an AstraIO or Postman v2 collection from JSON
     Import {
         /// Input file path
         file: PathBuf,
@@ -163,6 +168,29 @@ pub struct ResponseInfo {
     pub headers: Vec<(String, String)>,
     pub body: String,
     pub size: usize,
+    pub truncated: bool,
+    pub body_encoding: crate::http_client::response::BodyEncoding,
+}
+
+#[derive(Clone, Copy)]
+struct NetworkOverrides {
+    timeout: Option<Duration>,
+    insecure: bool,
+    retry_non_idempotent: bool,
+}
+
+impl NetworkOverrides {
+    fn apply(self, config: &mut RequestConfig) {
+        if let Some(timeout) = self.timeout {
+            config.timeout = timeout;
+        }
+        if self.insecure {
+            config.tls.verify_ssl = false;
+        }
+        if self.retry_non_idempotent {
+            config.retry.allow_non_idempotent = true;
+        }
+    }
 }
 
 pub fn run(cli: Cli) -> Result<(), AppError> {
@@ -180,22 +208,32 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
             .to_string_lossy()
             .into_owned(),
     };
-    let conn = Connection::open(&db_path)
-        .map_err(|e| AppError::Database(format!("Failed to open database: {}", e)))?;
+    let conn = database::open_at(std::path::Path::new(&db_path))?;
     crate::persistence::database::init_schema(&conn)
         .map_err(|e| AppError::Database(format!("Failed to initialize schema: {}", e)))?;
     crate::persistence::database::restrict_db_file(std::path::Path::new(&db_path));
 
     let store = crate::services::secret_store::SecretStore::new();
-    let _ = crate::services::secret_store::migrate_plaintext_tokens_to_keyring(&store, &conn);
-    let _ = crate::services::secret_store::migrate_collection_auth_to_keyring(&store, &conn);
+    if let Err(error) =
+        crate::services::secret_store::migrate_collection_auth_to_keyring(&store, &conn)
+    {
+        eprintln!("{error}");
+    }
     let _ = crate::services::secret_store::migrate_environment_secrets_to_keyring(&store, &conn);
     let _ = crate::services::secret_store::migrate_global_proxy_password_to_keyring(&store, &conn);
     let _ =
         crate::services::secret_store::migrate_collection_proxy_passwords_to_keyring(&store, &conn);
 
-    let timeout = cli.timeout;
-    let insecure = cli.insecure;
+    let overrides = NetworkOverrides {
+        timeout: cli.timeout.map(Duration::from_secs),
+        insecure: cli.insecure,
+        retry_non_idempotent: cli.retry_non_idempotent,
+    };
+    let mut global_config = crate::http_client::config::GlobalConfig::load(&conn);
+    store.restore_proxy_secrets("global_config", &mut global_config.request_config);
+    overrides.apply(&mut global_config.request_config);
+    let max_body_size = global_config.max_body_size;
+    let request_config = global_config.request_config;
     let format = cli.format;
     let environment = cli.environment;
 
@@ -214,8 +252,9 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
                 method,
                 body,
                 headers,
-                timeout,
-                insecure,
+                &request_config,
+                overrides,
+                max_body_size,
                 &format,
                 environment.as_deref(),
                 &store,
@@ -234,10 +273,12 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
                 name,
                 stop_on_failure,
                 delay,
-                timeout,
-                insecure,
+                &request_config,
+                overrides,
+                max_body_size,
                 &format,
                 environment.as_deref(),
+                &store,
             )
             .await?;
         }
@@ -247,7 +288,16 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
             body,
             headers,
         } => {
-            run_quick_request(&url, &method, body, headers, timeout, insecure, &format).await?;
+            run_quick_request(
+                &url,
+                &method,
+                body,
+                headers,
+                &request_config,
+                max_body_size,
+                &format,
+            )
+            .await?;
         }
         Commands::List { r#type, collection } => {
             list_items(&conn, &r#type, collection)?;
@@ -256,7 +306,7 @@ async fn run_async(cli: Cli) -> Result<(), AppError> {
             export_collection(&conn, id, output, &store)?;
         }
         Commands::Import { file, name } => {
-            import_collection(&conn, file, name)?;
+            import_collection(&conn, &store, file, name)?;
         }
     }
 
@@ -290,8 +340,9 @@ async fn run_single_request(
     method: Option<String>,
     body: Option<String>,
     headers: Option<Vec<String>>,
-    timeout: u64,
-    insecure: bool,
+    request_config: &RequestConfig,
+    overrides: NetworkOverrides,
+    max_body_size: usize,
     format: &OutputFormat,
     environment: Option<&str>,
     store: &crate::services::secret_store::SecretStore,
@@ -299,41 +350,74 @@ async fn run_single_request(
     let entry = database::get_collection_request_by_id(conn, id)?
         .ok_or_else(|| AppError::Parse(format!("Request with ID {} not found", id)))?;
 
-    let mut request = build_request_from_entry(&entry)?;
-
-    // Apply overrides
-    if let Some(u) = url {
-        request.url = u;
+    let mut variables = collection_variables(conn, store, entry.collection_id, environment)?;
+    let draft = saved_draft(&entry, request_config, overrides, store)?;
+    let mut request = draft.prepare(&variables)?;
+    let scripts = draft.scripts;
+    if let Some(url) = url {
+        if !crate::http_client::client::same_origin(&request.url, &url)
+            && (request
+                .auth
+                .as_ref()
+                .is_some_and(|auth| !matches!(auth, crate::data::auth::Auth::None))
+                || request
+                    .headers
+                    .iter()
+                    .any(|(name, _)| crate::persistence::redact::is_sensitive_header_name(name))
+                || !request.config.sensitive_header_names.is_empty()
+                || !scripts.js_pre_request.is_empty()
+                || !scripts.pre_request.actions.is_empty())
+        {
+            return Err(AppError::Validation(
+                "Use quick for a different origin, with explicitly supplied credentials."
+                    .to_owned(),
+            ));
+        }
+        request.url = url;
+        if let Some(crate::data::auth::Auth::ApiKey {
+            key,
+            value,
+            location: crate::data::auth::ApiKeyLocation::Query,
+        }) = &request.auth
+        {
+            let mut parsed = reqwest::Url::parse(&request.url)
+                .map_err(|error| AppError::Parse(format!("Invalid URL override: {error}")))?;
+            parsed.query_pairs_mut().append_pair(key, value);
+            request.url = parsed.to_string();
+        }
     }
-    if let Some(m) = method {
-        request.method = m
+    if let Some(method) = method {
+        request.method = method
             .parse()
-            .map_err(|_| AppError::Parse(format!("Invalid HTTP method: {}", m)))?;
+            .map_err(|_| AppError::Parse(format!("Invalid HTTP method: {method}")))?;
     }
-    if let Some(b) = body {
-        request.body = Some(b);
+    if let Some(body) = body {
+        request.body = Some(body);
+        request.multipart_fields.clear();
     }
-    if let Some(h) = headers {
-        for header in h {
-            if let Some((key, value)) = parse_header(&header) {
-                request.headers.push((key, value));
-            } else {
-                eprintln!("Warning: skipping malformed header: {}", header);
-            }
+    if let Some(headers) = headers {
+        for header in headers {
+            let (key, value) = parse_header(&header)
+                .ok_or_else(|| AppError::Validation("Malformed request header".to_owned()))?;
+            request
+                .headers
+                .retain(|(existing, _)| !existing.eq_ignore_ascii_case(&key));
+            request.headers.push((key, value));
         }
     }
 
-    // Apply environment variables if specified
-    if let Some(env_name) = environment {
-        if let Some(env) = get_environment_by_name(conn, store, env_name) {
-            apply_environment_to_request(&mut request, &env);
-        }
-    }
-
-    let result = execute_request(&request, timeout, insecure).await?;
+    let result = request_execution::execute_saved(
+        request,
+        scripts,
+        &mut variables,
+        &mut Default::default(),
+        &Default::default(),
+        max_body_size,
+    )
+    .await?;
+    let result = saved_result(result);
     print_result(&result, format);
-
-    Ok(())
+    require_success(&result)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -343,10 +427,12 @@ async fn run_collection(
     name: Option<String>,
     stop_on_failure: bool,
     delay: u64,
-    timeout: u64,
-    insecure: bool,
+    request_config: &RequestConfig,
+    overrides: NetworkOverrides,
+    max_body_size: usize,
     format: &OutputFormat,
-    _environment: Option<&str>,
+    environment: Option<&str>,
+    store: &crate::services::secret_store::SecretStore,
 ) -> Result<(), AppError> {
     let collection_id = if let Some(id) = id {
         id
@@ -360,96 +446,110 @@ async fn run_collection(
         ));
     };
 
-    let requests = database::get_collection_requests(conn, collection_id, None)?;
+    let requests = database::get_collection_run_requests(conn, collection_id)?;
+    if requests.is_empty() {
+        return Err(AppError::Validation(
+            "Collection has no requests to run".to_owned(),
+        ));
+    }
+    let mut variables = collection_variables(conn, store, collection_id, environment)?;
+    let mut clients = Default::default();
+    let cookies = Default::default();
     let mut results = Vec::new();
-    let mut passed = 0;
-    let mut failed = 0;
-
-    println!(
-        "Running collection {} ({} requests)\n",
-        collection_id,
-        requests.len()
-    );
-
     for (i, entry) in requests.iter().enumerate() {
-        print!(
-            "[{}/{}] {} {} ... ",
+        eprintln!(
+            "[{}/{}] {} {}",
             i + 1,
             requests.len(),
             entry.method,
-            entry.name
+            crate::persistence::redact::redact_secret_values(&entry.name, variables.secrets())
         );
-
-        let request = build_request_from_entry(entry)?;
-        match execute_request(&request, timeout, insecure).await {
-            Ok(result) => {
-                if let Some(status) = result.response.as_ref().map(|r| r.status) {
-                    if result.success {
-                        println!("✓ {} ({}ms)", status, result.duration_ms);
-                        passed += 1;
-                    } else {
-                        println!("✗ {} ({}ms)", status, result.duration_ms);
-                        failed += 1;
-                        if stop_on_failure {
-                            break;
-                        }
-                    }
-                } else {
-                    eprintln!(
-                        "✗ ERROR: {}",
-                        result.error.as_deref().unwrap_or("unknown error")
-                    );
-                    failed += 1;
-                    if stop_on_failure {
-                        break;
-                    }
-                }
-                results.push(result);
+        let result = match saved_draft(entry, request_config, overrides, store).and_then(|draft| {
+            draft
+                .prepare(&variables)
+                .map(|request| (request, draft.scripts))
+        }) {
+            Ok((request, scripts)) => {
+                request_execution::execute_saved(
+                    request,
+                    scripts,
+                    &mut variables,
+                    &mut clients,
+                    &cookies,
+                    max_body_size,
+                )
+                .await
             }
-            Err(e) => {
-                eprintln!("✗ ERROR: {}", e);
-                failed += 1;
-                results.push(CliResult {
-                    success: false,
-                    request: RequestInfo {
-                        method: entry.method.clone(),
-                        url: entry.url.clone(),
-                        headers: entry.headers.clone(),
-                        body: entry.body.clone(),
-                    },
-                    response: None,
-                    error: Some(e.to_string()),
-                    duration_ms: 0,
-                });
-                if stop_on_failure {
-                    break;
-                }
-            }
+            Err(error) => Err(error),
         }
-
-        if delay > 0 && i < requests.len() - 1 {
-            std::thread::sleep(Duration::from_millis(delay));
-        }
-    }
-
-    println!("\n--- Summary ---");
-    println!(
-        "Total: {}, Passed: {}, Failed: {}",
-        requests.len(),
-        passed,
-        failed
-    );
-
-    if *format == OutputFormat::Json {
-        let summary = serde_json::json!({
-            "total": requests.len(),
-            "passed": passed,
-            "failed": failed,
-            "results": results,
+        .map(saved_result)
+        .unwrap_or_else(|error| CliResult {
+            success: false,
+            request: RequestInfo {
+                method: entry.method.clone(),
+                url: crate::persistence::redact::redact_url(&entry.url),
+                headers: Vec::new(),
+                body: None,
+            },
+            response: None,
+            error: Some(error.to_string()),
+            duration_ms: 0,
         });
-        println!("\n{}", serde_json::to_string_pretty(&summary)?);
-    }
 
+        let failed = !result.success;
+        if *format == OutputFormat::Text {
+            print_result(&result, format);
+        }
+        results.push(result);
+        if failed && stop_on_failure {
+            break;
+        }
+        if delay > 0 && i + 1 < requests.len() {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+    }
+    let passed = results.iter().filter(|result| result.success).count();
+    let failed = results.len() - passed;
+    let pending = requests.len() - results.len();
+    eprintln!("Passed: {passed}, failed: {failed}, pending: {pending}");
+
+    match format {
+        OutputFormat::Json => println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "total": requests.len(), "passed": passed, "failed": failed, "pending": pending, "results": results
+            }))?
+        ),
+        OutputFormat::Csv => {
+            let mut writer = csv::Writer::from_writer(std::io::stdout());
+            writer
+                .write_record(["method", "url", "status", "success", "duration_ms", "error"])
+                .map_err(|error| AppError::Io(error.to_string()))?;
+            for result in &results {
+                writer
+                    .write_record([
+                        result.request.method.as_str(),
+                        result.request.url.as_str(),
+                        &result
+                            .response
+                            .as_ref()
+                            .map(|response| response.status.to_string())
+                            .unwrap_or_default(),
+                        &result.success.to_string(),
+                        &result.duration_ms.to_string(),
+                        result.error.as_deref().unwrap_or_default(),
+                    ])
+                    .map_err(|error| AppError::Io(error.to_string()))?;
+            }
+            writer.flush()?;
+        }
+        OutputFormat::Text => {}
+    }
+    if failed > 0 {
+        return Err(AppError::Validation(format!(
+            "Collection run failed: {failed} request(s) failed"
+        )));
+    }
     Ok(())
 }
 
@@ -458,8 +558,8 @@ async fn run_quick_request(
     method: &str,
     body: Option<String>,
     headers: Option<Vec<String>>,
-    timeout: u64,
-    insecure: bool,
+    request_config: &RequestConfig,
+    max_body_size: usize,
     format: &OutputFormat,
 ) -> Result<(), AppError> {
     let mut request = HttpRequest {
@@ -469,7 +569,7 @@ async fn run_quick_request(
         url: url.to_string(),
         headers: Vec::new(),
         body,
-        config: RequestConfig::default(),
+        config: request_config.clone(),
         multipart_fields: Vec::new(),
         auth: None,
     };
@@ -479,15 +579,14 @@ async fn run_quick_request(
             if let Some((key, value)) = parse_header(&header) {
                 request.headers.push((key, value));
             } else {
-                eprintln!("Warning: skipping malformed header: {}", header);
+                return Err(AppError::Validation("Malformed request header".into()));
             }
         }
     }
 
-    let result = execute_request(&request, timeout, insecure).await?;
+    let result = execute_request(&request, max_body_size).await?;
     print_result(&result, format);
-
-    Ok(())
+    require_success(&result)
 }
 
 fn list_items(conn: &Connection, r#type: &str, collection_id: Option<i32>) -> Result<(), AppError> {
@@ -527,18 +626,7 @@ fn export_collection(
     output: Option<String>,
     store: &crate::services::secret_store::SecretStore,
 ) -> Result<(), AppError> {
-    let mut collection = database::get_collection_by_id(conn, id)?
-        .ok_or_else(|| AppError::Parse(format!("Collection {} not found", id)))?;
-    // Secret variable values live in the keyring; include them in the export
-    // like the desktop UI does.
-    crate::services::collection_service::restore_collection_secrets(store, &mut collection);
-    let requests = database::get_collection_requests(conn, id, None)?;
-
-    let export_data = serde_json::json!({
-        "collection": collection,
-        "requests": requests,
-    });
-
+    let export_data = crate::services::collection_transfer::export(conn, store, id)?;
     let json = serde_json::to_string_pretty(&export_data)?;
 
     if let Some(path) = output {
@@ -553,108 +641,75 @@ fn export_collection(
 
 fn import_collection(
     conn: &Connection,
+    store: &crate::services::secret_store::SecretStore,
     file: PathBuf,
     name: Option<String>,
 ) -> Result<(), AppError> {
     let content = std::fs::read_to_string(&file)
         .map_err(|e| AppError::Io(format!("Failed to read file {}: {}", file.display(), e)))?;
-    let data: serde_json::Value = serde_json::from_str(&content)?;
-
-    let collection_name = name.unwrap_or_else(|| {
-        data.get("collection")
-            .and_then(|c| c.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("Imported Collection")
-            .to_string()
-    });
-
-    let collection = database::create_collection(conn, &collection_name, None)?;
+    let report = crate::services::collection_transfer::import(conn, store, &content, name)?;
     println!(
-        "Created collection: [{}] {}",
-        collection.id, collection.name
+        "Imported {} requests into {}",
+        report.request_count, report.name
     );
-
-    if let Some(requests) = data.get("requests").and_then(|r| r.as_array()) {
-        for req in requests {
-            let name = req
-                .get("name")
-                .and_then(|n| n.as_str())
-                .unwrap_or("Unnamed");
-            let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("GET");
-            let url = req.get("url").and_then(|u| u.as_str()).unwrap_or("");
-
-            database::save_collection_request(
-                conn,
-                &database::SaveRequestParams::new(collection.id, name, method, url),
-            )?;
-            println!("  Imported: {} {} {}", method, name, url);
-        }
+    for warning in report.warnings {
+        eprintln!("Warning: {warning}");
     }
-
-    println!("\nImport complete!");
     Ok(())
 }
 
-fn build_request_from_entry(entry: &CollectionRequest) -> Result<HttpRequest, AppError> {
-    let mut headers = entry.headers.clone();
-
-    // Add content type for body
-    if entry.body.is_some()
-        && entry.body_type == crate::persistence::database::CollectionBodyType::Text
-    {
-        let content_type = if let Some(body) = &entry.body {
-            if body.trim_start().starts_with('{') || body.trim_start().starts_with('[') {
-                "application/json"
-            } else if body.trim_start().starts_with('<') {
-                "application/xml"
-            } else {
-                "text/plain"
-            }
-        } else {
-            "text/plain"
-        };
-        headers.push(("Content-Type".to_string(), content_type.to_string()));
+fn require_success(result: &CliResult) -> Result<(), AppError> {
+    if result.success {
+        Ok(())
+    } else {
+        let error = result.error.clone().unwrap_or_else(|| {
+            result
+                .response
+                .as_ref()
+                .map(|response| format!("HTTP {}", response.status))
+                .unwrap_or_else(|| "Request failed".to_owned())
+        });
+        Err(AppError::Validation(error))
     }
-
-    let method = entry.method.parse().map_err(|_| {
-        AppError::Parse(format!(
-            "Invalid HTTP method in collection: {}",
-            entry.method
-        ))
-    })?;
-
-    Ok(HttpRequest {
-        method,
-        url: entry.url.clone(),
-        headers,
-        body: entry.body.clone(),
-        config: RequestConfig::default(),
-        multipart_fields: Vec::new(),
-        auth: None,
-    })
 }
 
-fn apply_environment_to_request(request: &mut HttpRequest, env: &Environment) {
-    let vars = &env.variables;
-
-    // Replace in URL
-    for (key, value) in vars {
-        request.url = request.url.replace(&format!("{{{{{}}}}}", key), value);
+fn collection_variables(
+    conn: &Connection,
+    store: &crate::services::secret_store::SecretStore,
+    collection_id: i32,
+    environment: Option<&str>,
+) -> Result<RunVariables, AppError> {
+    let mut collection = database::get_collection_by_id(conn, collection_id)?;
+    if let Some(collection) = &mut collection {
+        crate::services::collection_service::restore_collection_secrets(store, collection);
     }
+    let environment = environment
+        .map(|name| {
+            get_environment_by_name(conn, store, name)
+                .ok_or_else(|| AppError::Validation(format!("Environment '{name}' not found")))
+        })
+        .transpose()?;
+    Ok(RunVariables::new(collection.as_ref(), environment.as_ref()))
+}
 
-    // Replace in headers
-    for (_, value) in &mut request.headers {
-        for (key, val) in vars {
-            *value = value.replace(&format!("{{{{{}}}}}", key), val);
-        }
-    }
+fn saved_draft(
+    entry: &CollectionRequest,
+    defaults: &RequestConfig,
+    overrides: NetworkOverrides,
+    store: &crate::services::secret_store::SecretStore,
+) -> Result<RequestDraft, AppError> {
+    let mut draft = RequestDraft::from_saved(entry, defaults, store)?;
+    overrides.apply(&mut draft.config);
+    Ok(draft)
+}
 
-    // Replace in body
-    if let Some(body) = &mut request.body {
-        for (key, value) in vars {
-            *body = body.replace(&format!("{{{{{}}}}}", key), value);
-        }
+fn saved_result(result: request_execution::RunResult) -> CliResult {
+    let mut report = cli_response(&result.request, result.response, result.secrets);
+    if let Some(error) = result.error {
+        report.success = false;
+        report.error = Some(error);
     }
+    report
 }
 
 fn get_environment_by_name(
@@ -672,65 +727,81 @@ fn get_environment_by_name(
 
 async fn execute_request(
     request: &HttpRequest,
-    timeout: u64,
-    insecure: bool,
+    max_body_size: usize,
 ) -> Result<CliResult, AppError> {
-    let start = std::time::Instant::now();
+    let client = crate::http_client::client::build_client(&request.config)?;
+    let secrets = request_execution::request_secrets(request, &RunVariables::default());
+    let cookies = std::sync::Mutex::default();
+    let response = crate::http_client::client::execute(
+        &client,
+        request.clone(),
+        max_body_size,
+        None,
+        Some(&cookies),
+    )
+    .await
+    .map_err(|error| request_execution::redact_error(error, &secrets))?;
+    Ok(cli_response(request, response, secrets))
+}
 
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(timeout))
-        .danger_accept_invalid_certs(insecure)
-        .build()?;
-
-    let method = match request.method {
-        HttpMethod::Get => reqwest::Method::GET,
-        HttpMethod::Post => reqwest::Method::POST,
-        HttpMethod::Put => reqwest::Method::PUT,
-        HttpMethod::Delete => reqwest::Method::DELETE,
-        HttpMethod::Patch => reqwest::Method::PATCH,
-        HttpMethod::Head => reqwest::Method::HEAD,
-        HttpMethod::Options => reqwest::Method::OPTIONS,
-        _ => reqwest::Method::GET,
+fn cli_response(
+    request: &HttpRequest,
+    response: crate::http_client::response::HttpResponse,
+    secrets: Vec<String>,
+) -> CliResult {
+    use crate::persistence::redact::{is_sensitive_header_name, redact_secret_values, redact_url};
+    let marked = |name: &str| {
+        request
+            .config
+            .sensitive_header_names
+            .iter()
+            .any(|secret| name.eq_ignore_ascii_case(secret))
     };
-
-    let mut req_builder = client.request(method, &request.url);
-
-    for (key, value) in &request.headers {
-        req_builder = req_builder.header(key, value);
-    }
-
-    if let Some(body) = &request.body {
-        req_builder = req_builder.body(body.clone());
-    }
-
-    let response = req_builder.send().await?;
-    let duration = start.elapsed();
-    let status = response.status().as_u16();
-    let headers: Vec<(String, String)> = response
-        .headers()
-        .iter()
-        .map(|(k, v)| (k.to_string(), v.to_str().unwrap_or("").to_string()))
-        .collect();
-    let body = response.text().await?;
-    let size = body.len();
-
-    Ok(CliResult {
-        success: (200..300).contains(&status),
+    let headers = |values: &[(String, String)]| {
+        values
+            .iter()
+            .map(|(name, value)| {
+                let sensitive = is_sensitive_header_name(name)
+                    || marked(name)
+                    || matches!(&request.auth,
+            Some(crate::data::auth::Auth::ApiKey { key, .. }) if key.eq_ignore_ascii_case(name));
+                (
+                    name.clone(),
+                    if sensitive {
+                        "__redacted__".to_owned()
+                    } else {
+                        redact_secret_values(value, &secrets)
+                    },
+                )
+            })
+            .collect()
+    };
+    CliResult {
+        success: (200..300).contains(&response.status),
         request: RequestInfo {
             method: request.method.to_string(),
-            url: request.url.clone(),
-            headers: request.headers.clone(),
-            body: request.body.clone(),
+            url: redact_secret_values(&redact_url(&request.url), &secrets),
+            headers: headers(&request.headers),
+            body: request
+                .body
+                .as_ref()
+                .map(|body| redact_secret_values(body, &secrets)),
         },
         response: Some(ResponseInfo {
-            status,
-            headers,
-            body,
-            size,
+            status: response.status,
+            headers: headers(&response.headers),
+            body: crate::persistence::redact::redact_response_body(
+                &response.body,
+                &response.body_encoding,
+                &secrets,
+            ),
+            size: usize::try_from(response.size).unwrap_or(usize::MAX),
+            truncated: response.truncated,
+            body_encoding: response.body_encoding,
         }),
         error: None,
-        duration_ms: duration.as_millis() as u64,
-    })
+        duration_ms: response.duration.as_millis() as u64,
+    }
 }
 
 fn print_result(result: &CliResult, format: &OutputFormat) {
@@ -759,11 +830,25 @@ fn print_result(result: &CliResult, format: &OutputFormat) {
                 for (k, v) in &resp.headers {
                     println!("  {}: {}", k, v);
                 }
+                if resp.truncated {
+                    println!("Response body truncated at the configured limit.");
+                }
                 println!("\nBody:");
                 println!("{}", resp.body);
             } else if let Some(err) = &result.error {
                 eprintln!("Error: {}", err);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Cli;
+    use clap::CommandFactory;
+
+    #[test]
+    fn all_commands_have_distinct_argument_names() {
+        Cli::command().debug_assert();
     }
 }

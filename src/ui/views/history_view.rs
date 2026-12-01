@@ -417,7 +417,9 @@ impl HistoryView {
 
         // ── Method filter buttons ──
         let methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
-        let mut filter_buttons = row![].spacing(4);
+        let mut filter_buttons = row![text("Filter").size(11).color(c.text_secondary)]
+            .spacing(4)
+            .align_y(Alignment::Center);
         for method in methods {
             let is_active = self.filter_method.eq_ignore_ascii_case(method);
             let method_col = c.method_color(method);
@@ -459,13 +461,7 @@ impl HistoryView {
             .size(10)
             .color(c.text_muted);
 
-        let filter_row = row![
-            text("Filter:").size(11).color(c.text_secondary),
-            filter_buttons,
-            count_text,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        let filter_row = filter_buttons.push(count_text).width(Length::Fill).wrap();
 
         // ── Empty state ──
         if self.entries.is_empty() {
@@ -520,15 +516,17 @@ impl HistoryView {
                 None => "N/A".to_string(),
             };
 
-            // URL display with smarter truncation
-            let url_display: String = entry.url.chars().take(50).collect();
-            let url_truncated = if entry.url.len() > 50 {
-                format!("{}...", url_display)
-            } else {
-                url_display
-            };
-
-            let timestamp_display = entry.timestamp.chars().take(16).collect::<String>();
+            let timestamp_display = entry
+                .timestamp
+                .parse::<i64>()
+                .ok()
+                .and_then(|seconds| chrono::DateTime::from_timestamp(seconds, 0))
+                .map(|date| {
+                    date.with_timezone(&chrono::Local)
+                        .format("%Y-%m-%d %H:%M")
+                        .to_string()
+                })
+                .unwrap_or_else(|| entry.timestamp.clone());
 
             // ── Method badge ──
             let method_badge = container(text(&entry.method).size(10).color(method_color).font(
@@ -569,10 +567,13 @@ impl HistoryView {
             let duration_label = text(duration_text.clone()).size(11).color(c.text_muted);
 
             // ── Timestamp ──
-            let timestamp_label = text(timestamp_display.clone()).size(10).color(c.text_dim);
+            let timestamp_label = text(timestamp_display).size(10).color(c.text_muted);
 
             // ── URL ──
-            let url_label = text(url_truncated.clone()).size(12).color(c.text_primary);
+            let url_label = text(&entry.url)
+                .size(12)
+                .color(c.text_primary)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph);
 
             // ── Indicators (computed by the summary query) ──
             let mut indicators = row![].spacing(3);
@@ -600,16 +601,19 @@ impl HistoryView {
             }
 
             // ── Entry content row ──
-            let entry_content = row![
-                method_badge,
+            let entry_content = column![
+                row![
+                    method_badge,
+                    status_badge,
+                    duration_label,
+                    indicators,
+                    timestamp_label
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
                 url_label.width(Length::Fill),
-                indicators,
-                status_badge,
-                duration_label,
-                timestamp_label,
             ]
-            .spacing(8)
-            .align_y(Alignment::Center);
+            .spacing(5);
 
             // ── Entry button (main clickable area) ──
             let entry_button = button(entry_content)

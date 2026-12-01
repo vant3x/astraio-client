@@ -84,7 +84,8 @@ pub struct MockServerLog {
 struct MockServerState {
     server_id: i32,
     endpoints: Vec<MockEndpoint>,
-    log_tx: tokio::sync::mpsc::UnboundedSender<MockServerLog>,
+    log_tx: tokio::sync::mpsc::Sender<MockServerLog>,
+    dropped_logs: Arc<std::sync::atomic::AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -179,7 +180,7 @@ async fn mock_handler(
     let mut response_headers = HeaderMap::new();
     for (name, value) in &resp_headers {
         if let (Ok(hn), Ok(hv)) = (HeaderName::from_str(name), HeaderValue::from_str(value)) {
-            response_headers.insert(hn, hv);
+            response_headers.append(hn, hv);
         }
     }
 
@@ -206,7 +207,11 @@ async fn mock_handler(
         matched: matched.is_some(),
         response_time_ms: elapsed,
     };
-    let _ = state.log_tx.send(log_entry);
+    if state.log_tx.try_send(log_entry).is_err() {
+        state
+            .dropped_logs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
 
     let status_code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     (status_code, response_headers, resp_body)
@@ -215,7 +220,8 @@ async fn mock_handler(
 pub struct MockServerHandle {
     pub shutdown_tx: Arc<tokio::sync::Mutex<Option<oneshot::Sender<()>>>>,
     pub join_handle: Arc<tokio::task::JoinHandle<()>>,
-    pub log_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<MockServerLog>>>,
+    pub log_rx: Arc<tokio::sync::Mutex<tokio::sync::mpsc::Receiver<MockServerLog>>>,
+    pub dropped_logs: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl Clone for MockServerHandle {
@@ -224,6 +230,7 @@ impl Clone for MockServerHandle {
             shutdown_tx: Arc::clone(&self.shutdown_tx),
             join_handle: Arc::clone(&self.join_handle),
             log_rx: Arc::clone(&self.log_rx),
+            dropped_logs: Arc::clone(&self.dropped_logs),
         }
     }
 }
@@ -239,13 +246,15 @@ impl std::fmt::Debug for MockServerHandle {
 pub async fn start_mock_server(
     config: &MockServerConfig,
 ) -> Result<(MockServerHandle, u16), String> {
-    let (log_tx, log_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (log_tx, log_rx) = tokio::sync::mpsc::channel(1024);
+    let dropped_logs = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     let endpoints = config.endpoints.clone();
     let state = MockServerState {
         server_id: config.id,
         endpoints,
         log_tx,
+        dropped_logs: dropped_logs.clone(),
     };
 
     let host = if config.host.is_empty() {
@@ -289,6 +298,7 @@ pub async fn start_mock_server(
             shutdown_tx: Arc::new(tokio::sync::Mutex::new(Some(shutdown_tx))),
             join_handle: Arc::new(join_handle),
             log_rx: Arc::new(tokio::sync::Mutex::new(log_rx)),
+            dropped_logs,
         },
         actual_port,
     ))

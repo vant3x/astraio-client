@@ -1,35 +1,31 @@
 # Changelog
 
-## v0.7.0 (2026-10-15)
+## v0.7.0 (upcoming)
+
+Astraio v0.7.0 introduces a redesigned desktop workspace, an optional AI assistant, and a shared HTTP workflow for the desktop and CLI.
 
 ### Added
-- **AI Assistant** — New AI chat panel with support for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, and any OpenAI-compatible custom endpoint. API keys are stored in the OS keyring, never in the database.
-- **AI live streaming** — Chat responses stream token-by-token in real time.
-- **AI quick actions** — Generate requests, explain responses, generate scripts, debug errors, transform formats, and generate mock data directly from the AI panel.
-- **AI auto-context** — Optionally share the current request (method/URL) and non-secret environment variables with the model; secret environment variables are never sent.
-- **Mock server AI generation** — Generate mock endpoint response bodies from a text description using the configured AI provider.
-- **CLI async runner** — `run`, `collection`, and `quick` subcommands now execute asynchronously.
+
+- **AI assistant** with streaming chat and quick actions for generating requests, explaining responses, drafting scripts, and generating mock data. Supports OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, and custom OpenAI-compatible endpoints.
+- **AI context controls** let you preview and choose whether to include URLs, headers, bodies, and non-secret environment variables. Generated requests open in new editable tabs.
+- **HTTP response previews** with JSON highlighting, preview limits for large bodies, and binary exports that preserve the captured bytes.
 
 ### Changed
-- **History credential redaction** — Requests/responses are redacted before being written to SQLite; a one-time startup scrub removes credentials stored by older versions. Restoring a redacted history entry shows a warning to re-enter auth.
-- **DB file permissions** — The SQLite database and its WAL/SHM sidecars are restricted to owner-only access (`0600`); the data directory is restricted to `0700`.
-- **cURL import security** — Pasted cURL commands referencing local files with `@path` no longer read them until the user explicitly confirms.
+
+- **Redesigned desktop workspace.** The toolbar, request tabs, response inspector, and settings share an updated visual style. The GraphQL, WebSocket, and AI views follow the same layout and controls.
+- **Shared HTTP execution.** Desktop and CLI saved requests use common request preparation and transport. Saved requests retain authentication, scripts, form fields, multipart entries, and request settings. Streaming shows progress and marks incomplete responses.
+- **Collection runs** include nested folders and show results as requests finish in the desktop runner. The CLI uses the desktop database by default, writes a single JSON result document per collection run, and returns a nonzero exit code when a request fails.
+- **Collection transfer.** CLI export produces portable Astraio JSON with nested folders, variables, request settings, and scripts. CLI import accepts Astraio JSON and Postman v2. Postman scripts are imported as commented drafts. Local file attachments can be reselected after import.
+- **Network settings.** The CLI inherits saved network defaults and accepts per-invocation overrides. Configured retries for non-idempotent methods require opt-in.
+- **Release packaging.** CI builds and checksums candidates for Linux, Windows, macOS Apple Silicon, and macOS Intel. A manual publish step verifies that a candidate matches the release commit.
 
 ### Fixed
-- **AI provider setup** — The provider "Name" field was writing into the chat input, making it impossible to save a new AI provider.
-- **AI provider persistence** — Providers saved as OpenAI, Gemini, or OpenRouter were reloaded as "Custom" after restart, which also broke API key lookup in the keyring (401 after restart). All six provider types now round-trip correctly, including rows written by older versions.
-- **AI Mock Data tab** — Description, count, and format inputs were non-functional placeholders and the Generate button never worked. The tab now generates mock data through the active provider and strips markdown fences from the output.
-- **UTF-8 truncation panics** — Saving a session with a multibyte name (accents, emoji) or failing a body assertion against a multibyte response could abort the app (`panic = "abort"` in release). Truncation is now char-boundary safe via a shared `truncate_str` helper.
-- **OAuth2 CSRF protection** — The `state` parameter generated for the authorization URL is now validated against the callback response; a mismatch aborts the flow. PKCE is enabled by default for new OAuth2 configs (toggle still available in the UI).
-- **OAuth2 token exchange redirect_uri** — The token request now uses the loopback redirect URI the provider actually redirected to, instead of the static (often empty or stale) `config.redirect_uri`, which strict providers rejected.
-- **Auth secrets in SQLite** — Bearer tokens, Basic/Digest passwords, and API key values are no longer stored in plaintext in `collection_requests` and sessions. Secrets now live in the OS keyring and are restored automatically on load; a one-time startup migration sanitizes existing rows. DB usernames, header names, and OAuth2 client metadata are preserved.
-- **CLI database path** — The CLI defaulted to `~/.astraio/data.db` (a file the GUI never reads) and did not initialize the schema, so `run`/`collection`/`list`/`export`/`import` failed out of the box. The CLI now uses the GUI's database in the platform data directory by default and runs schema initialization and auth migrations.
-- **Gemini API key in URL** — The Gemini provider sent `?key=` in the query string, leaking the key into proxy/server logs and error messages. It now uses the `x-goog-api-key` header.
-- **WebSocket insecure-TLS warning** — Skipping certificate verification in the WebSocket settings now shows the same red warning banner as HTTP requests.
-- **Formatting and lints** — `cargo fmt` and `cargo clippy` cleanups across AI providers, UI handlers, and views.
 
-### Tests
-- 465 passing, 0 clippy warnings.
+- **Save and Save As.** Saving an existing request updates its original entry. Save As creates a copy in the chosen collection or folder.
+- **Credential handling.** History redacts credentials and warns when restoring entries that need authentication again. Saved authentication and proxy secrets use the OS keyring, and migrations retain values for retry when a keyring write fails.
+- **Request safety.** Host-only cookies keep their original scope, cURL imports ask before reading referenced local files, and WebSocket warns when TLS verification is disabled.
+- **OAuth 2.0 and AI providers.** OAuth validates callback state, enables PKCE by default for new configurations, and uses the actual loopback redirect URI for token exchange. AI provider settings survive restarts, and Gemini sends API keys in a header.
+- **Stability.** Fixed UTF-8 truncation, request completion handling, and AI mock-data generation. Updated networking and SQLite dependencies.
 
 ## v0.6.0 (2026-08-04)
 

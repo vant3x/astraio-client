@@ -25,6 +25,39 @@ pub fn save(
     Ok(())
 }
 
+pub fn http_response_data(response: &HttpResponse, secrets: &[String]) -> String {
+    let limit = database::MAX_HISTORY_RESPONSE_BYTES;
+    let safe_body = redact::redact_response_body(&response.body, &response.body_encoding, secrets);
+    let truncated = safe_body.len() > limit;
+    let body = if !truncated {
+        safe_body
+    } else if response.body_encoding == crate::http_client::response::BodyEncoding::Base64 {
+        safe_body[..limit / 4 * 4].to_owned()
+    } else {
+        format!(
+            "{}\n...[body truncated]",
+            crate::utils::truncate_str(&safe_body, limit)
+        )
+    };
+    let data = serde_json::json!({
+        "url": &response.url,
+        "method": &response.method,
+        "status": response.status,
+        "headers": &response.headers,
+        "body_encoding": &response.body_encoding,
+        "duration": response.duration.as_millis() as u64,
+        "size": response.size,
+        "redirect_chain": &response.redirect_chain,
+        "truncated": response.truncated || truncated,
+    });
+    let redacted = redact::redact_secret_values(&redact::redact_json(&data.to_string()), secrets);
+    // Redact metadata and the body independently so a match in base64 text
+    // cannot corrupt the encoded representation of a binary response.
+    let mut data: serde_json::Value = serde_json::from_str(&redacted).unwrap_or_default();
+    data["body"] = serde_json::Value::String(body);
+    data.to_string()
+}
+
 /// Writes one history row, redacting credentials from both payloads first.
 ///
 /// This is the single choke point for history writes (HTTP, GraphQL,
@@ -167,6 +200,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(100),
             size: 2,
+            truncated: false,
             redirect_chain: vec![],
         }
     }
@@ -288,5 +322,66 @@ mod tests {
         assert!(!stored.contains("zzz"), "{stored}");
         assert!(stored.contains("alice"));
         assert!(!entries[0].url.contains("abc123"));
+    }
+}
+
+#[cfg(test)]
+mod http_history_tests {
+    use super::*;
+    use crate::http_client::{request::HttpMethod, response::BodyEncoding};
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use std::time::Duration;
+
+    #[test]
+    fn binary_history_masks_echoed_credentials_without_corrupting_the_encoding() {
+        let secret = "HISTORY-CREDENTIAL-FIXTURE";
+        let response = HttpResponse {
+            url: "https://example.test".into(),
+            method: HttpMethod::Get,
+            status: 200,
+            headers: vec![("X-Echo".into(), secret.into())],
+            body: STANDARD.encode([b"\xff".as_slice(), secret.as_bytes(), b"\xfe"].concat()),
+            body_encoding: BodyEncoding::Base64,
+            duration: Duration::ZERO,
+            size: 26,
+            truncated: false,
+            redirect_chain: Vec::new(),
+        };
+        let json = http_response_data(&response, &[secret.into()]);
+        assert!(!json.contains(secret));
+        let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let body = STANDARD.decode(payload["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body, b"\xff__redacted__\xfe");
+    }
+
+    #[test]
+    fn history_redacts_before_truncating_at_a_utf8_boundary() {
+        let secret = "HISTORY-CREDENTIAL-FIXTURE";
+        let length = database::MAX_HISTORY_RESPONSE_BYTES;
+        let body = "a".repeat(length - 6) + secret + " 🚀";
+        let mut response = HttpResponse {
+            url: "https://example.test".into(),
+            method: HttpMethod::Get,
+            status: 200,
+            headers: Vec::new(),
+            size: body.len() as u64,
+            body,
+            body_encoding: BodyEncoding::Text,
+            duration: Duration::ZERO,
+            truncated: false,
+            redirect_chain: Vec::new(),
+        };
+        let json = http_response_data(&response, &[secret.into()]);
+        assert!(!json.contains("HISTOR"));
+        let payload: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(payload["truncated"], true);
+
+        response.body = "a".repeat(length - 2) + "🚀";
+        let payload: serde_json::Value =
+            serde_json::from_str(&http_response_data(&response, &[])).unwrap();
+        assert!(payload["body"]
+            .as_str()
+            .unwrap()
+            .ends_with("\n...[body truncated]"));
     }
 }

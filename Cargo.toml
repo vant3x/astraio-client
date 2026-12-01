@@ -2,12 +2,15 @@
 name = "astraio-client"
 version = "0.7.0"
 edition = "2021"
+license = "MIT"
+homepage = "https://astraio.vercel.app/"
+repository = "https://github.com/vant3x/astranova-client-rust"
 authors = ["vant3x"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-iced = { version = "0.14.0", features = ["tokio", "image", "svg", "canvas", "highlighter"] }
+iced = { version = "0.14.0", features = ["advanced", "tokio", "image", "svg", "canvas", "highlighter"] }
 iced_aw = { version = "0.13.1", features = ["tabs", "tab_bar", "context_menu", "spinner"] }
 
 
@@ -31,7 +34,7 @@ urlencoding = "2.1.3"
 image = "0.25.1"
 arboard = "3.2.0"
 base64 = "0.22.1"
-rusqlite = { version = "0.31.0", features = ["serde_json", "bundled"] }
+rusqlite = { version = "0.41.0", features = ["serde_json", "bundled"] }
 directories = "5.0.1"
 rfd = "0.15"
 tokio-tungstenite = { version = "0.24", features = ["native-tls"] }
@@ -40,6 +43,7 @@ futures-util = "0.3"
 futures = { version = "0.3", features = ["alloc"] }
 chrono = "0.4"
 csv = "1"
+roxmltree = "0.20"
 iced_futures = "0.14.0"
 sha2 = "0.10"
 hmac = "0.12"
@@ -82,7 +86,7 @@ icon = ["assets/icon.icns"]
 icon = ["assets/icon.ico"]
 
 osx_frameworks = []
-osx_minimum_system_version = "10.11"
+osx_minimum_system_version = "11.0"
 windows_console_mode = false  
 
 deb_depends = [
@@ -93,10 +97,6 @@ deb_depends = [
     "libxi6",
     "libxinerama1"
 ]
-
-license = "MIT" 
-homepage = "https://astraio.vercel.app/"
-repository = "https://github.com/vant3x/astraio-client" 
 
 [profile.release]
 opt-level = 3

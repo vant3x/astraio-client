@@ -80,13 +80,18 @@ impl EngineState {
         }
     }
 
-    fn apply_to_request(&self, request: &mut HttpRequest) {
+    fn apply_to_request(&self, request: &mut HttpRequest) -> Result<(), AppError> {
         request.url = self.request_url.clone();
-        if let Ok(method) = self.request_method.parse() {
-            request.method = method;
-        }
+        reqwest::Method::from_bytes(self.request_method.as_bytes()).map_err(|_| {
+            AppError::Validation(format!("Invalid HTTP method: {}", self.request_method))
+        })?;
+        request.method = self
+            .request_method
+            .parse()
+            .map_err(|e: String| AppError::Validation(format!("Invalid HTTP method: {e}")))?;
         request.body = self.request_body.clone();
         request.headers = self.request_headers.clone();
+        Ok(())
     }
 }
 
@@ -168,7 +173,7 @@ impl ScriptEngineV2 {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        final_state.apply_to_request(request);
+        final_state.apply_to_request(request)?;
         *variables = final_state.variables.clone();
 
         Ok(ScriptOutput {
@@ -334,7 +339,13 @@ fn setup_pm_api(
 
         let s = state.clone();
         let set_method = Function::new(ctx.clone(), move |method: String| {
-            lock_state(&s).request_method = method;
+            if reqwest::Method::from_bytes(method.as_bytes()).is_ok() {
+                lock_state(&s).request_method = method;
+            } else {
+                lock_state(&s)
+                    .errors
+                    .push(format!("Invalid HTTP method: {method}"));
+            }
         })
         .map_err(|e| AppError::Http(format!("set_method: {e}")))?;
 
@@ -514,19 +525,20 @@ fn setup_pm_api(
         .map_err(|e| AppError::Http(format!("Failed to set global pm: {e}")))?;
 
     // ---- pm.expect (defined via JS to avoid lifetime issues) ----
-    ctx.eval::<(), _>(r#"
+    ctx.eval::<(), _>(
+        r#"
             pm.expect = function(value) {
                 var valStr = String(value);
                 return {
                     toBe: function(expected) {
-                        if (valStr !== expected) {
+                        if (value !== expected) {
                             var msg = "Expected '" + valStr + "' to be '" + expected + "'";
                             pm.__collectError(msg);
                             throw new Error(msg);
                         }
                     },
                     toBeTruthy: function() {
-                        if (valStr === "" || valStr === "false" || valStr === "0" || valStr === "null") {
+                        if (!value) {
                             var msg = "Expected value to be truthy, got '" + valStr + "'";
                             pm.__collectError(msg);
                             throw new Error(msg);
@@ -540,16 +552,18 @@ fn setup_pm_api(
                         }
                     },
                     toBeGreaterThan: function(expected) {
-                        var num = parseFloat(valStr);
-                        if (!isNaN(num) && num <= expected) {
+                        var num = Number(value);
+                        var target = Number(expected);
+                        if (!Number.isFinite(num) || !Number.isFinite(target) || num <= target) {
                             var msg = "Expected " + valStr + " to be greater than " + expected;
                             pm.__collectError(msg);
                             throw new Error(msg);
                         }
                     },
                     toBeLessThan: function(expected) {
-                        var num = parseFloat(valStr);
-                        if (!isNaN(num) && num >= expected) {
+                        var num = Number(value);
+                        var target = Number(expected);
+                        if (!Number.isFinite(num) || !Number.isFinite(target) || num >= target) {
                             var msg = "Expected " + valStr + " to be less than " + expected;
                             pm.__collectError(msg);
                             throw new Error(msg);
@@ -564,7 +578,9 @@ fn setup_pm_api(
                     }
                 };
             };
-        "#).map_err(|e| AppError::Http(format!("Failed to define pm.expect: {e}")))?;
+        "#,
+    )
+    .map_err(|e| AppError::Http(format!("Failed to define pm.expect: {e}")))?;
 
     Ok(())
 }
@@ -598,6 +614,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(150),
             size: 80,
+            truncated: false,
             redirect_chain: vec![],
         }
     }

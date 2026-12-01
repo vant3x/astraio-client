@@ -15,23 +15,6 @@ pub fn timestamp_millis() -> u64 {
     duration.as_millis() as u64
 }
 
-/// Merge collection variables with environment variables.
-/// Collection variables take precedence over environment variables (like Postman).
-pub fn merge_variables(
-    collection_vars: &[(String, String)],
-    env_vars: &[(String, String)],
-) -> Vec<(String, String)> {
-    let mut merged: Vec<(String, String)> = env_vars.to_vec();
-    for (key, value) in collection_vars {
-        if let Some(existing) = merged.iter_mut().find(|(k, _)| k == key) {
-            *existing = (key.clone(), value.clone());
-        } else {
-            merged.push((key.clone(), value.clone()));
-        }
-    }
-    merged
-}
-
 /// Truncates `s` to at most `max_bytes` bytes without splitting a UTF-8
 /// character (a naive `&s[..max]` panics on multibyte text).
 pub fn truncate_str(s: &str, max_bytes: usize) -> &str {
@@ -40,19 +23,6 @@ pub fn truncate_str(s: &str, max_bytes: usize) -> &str {
         cut -= 1;
     }
     &s[..cut]
-}
-
-/// Returns the last `max_bytes` bytes of `s` without splitting a UTF-8
-/// character (a naive `&s[s.len() - max..]` panics on multibyte text).
-pub fn tail_str(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut start = s.len() - max_bytes;
-    while start < s.len() && !s.is_char_boundary(start) {
-        start += 1;
-    }
-    &s[start..]
 }
 
 #[cfg(test)]

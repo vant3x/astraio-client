@@ -1,4 +1,8 @@
+use iced::widget::{
+    button, container, pick_list, rule, scrollable, text, text_editor, text_input, toggler,
+};
 use iced::{Color, Theme};
+use iced_aw::style::{tab_bar, Status as TabStatus};
 
 // ── Modern Color Palette ─────────────────────────────────────────────
 
@@ -114,8 +118,8 @@ impl ThemePalette {
             bg_active: ThemeColors::BG_ACTIVE,
             text_primary: ThemeColors::TEXT_PRIMARY,
             text_secondary: ThemeColors::TEXT_SECONDARY,
-            text_muted: ThemeColors::TEXT_MUTED,
-            text_dim: ThemeColors::TEXT_DIM,
+            text_muted: Color::from_rgb(0.62, 0.62, 0.68),
+            text_dim: Color::from_rgb(0.54, 0.54, 0.61),
             border: ThemeColors::BORDER,
             border_light: ThemeColors::BORDER_LIGHT,
             border_focus: ThemeColors::BORDER_FOCUS,
@@ -183,7 +187,7 @@ impl ThemePalette {
     /// HTTP method color that keeps enough contrast on the active theme.
     pub fn method_color(&self, method: &str) -> Color {
         if self.dark {
-            return method_color(method);
+            return mix(method_color(method), Color::WHITE, 0.24);
         }
         match method {
             "GET" => Color::from_rgb(0.082, 0.502, 0.239),
@@ -200,15 +204,15 @@ impl ThemePalette {
     /// Dim background used behind a method badge.
     pub fn method_badge_bg(&self, method: &str) -> Color {
         if self.dark {
-            method_color_dim(method)
+            mix(self.bg_dark, self.method_color(method), 0.15)
         } else {
-            mix(self.method_color(method), Color::WHITE, 0.86)
+            mix(self.method_color(method), Color::WHITE, 0.90)
         }
     }
 
     pub fn status_color(&self, status: u16) -> Color {
         if self.dark {
-            return status_color(status);
+            return mix(status_color(status), Color::WHITE, 0.23);
         }
         match status {
             200..=299 => self.success,
@@ -222,9 +226,9 @@ impl ThemePalette {
     /// Dim background used behind a status badge.
     pub fn status_badge_bg(&self, status: u16) -> Color {
         if self.dark {
-            status_color_dim(status)
+            mix(self.bg_dark, self.status_color(status), 0.15)
         } else {
-            mix(self.status_color(status), Color::WHITE, 0.86)
+            mix(self.status_color(status), Color::WHITE, 0.90)
         }
     }
 }
@@ -337,6 +341,286 @@ pub fn method_badge_bg(method: &str) -> Color {
 #[allow(dead_code)]
 pub fn status_badge_bg(status: u16) -> Color {
     status_color_dim(status)
+}
+
+pub fn surface(theme: &Theme) -> container::Style {
+    container::Style::default().background(palette(theme).bg_medium)
+}
+
+pub fn chrome(theme: &Theme) -> container::Style {
+    container::Style::default().background(palette(theme).bg_dark)
+}
+
+pub fn card(theme: &Theme) -> container::Style {
+    surface(theme).border(
+        iced::Border::default()
+            .rounded(8)
+            .width(1)
+            .color(palette(theme).border),
+    )
+}
+
+pub fn divider(theme: &Theme) -> rule::Style {
+    rule::Style {
+        color: palette(theme).border,
+        ..rule::default(theme)
+    }
+}
+
+pub fn muted_text(theme: &Theme) -> text::Style {
+    text::Style {
+        color: Some(palette(theme).text_secondary),
+    }
+}
+
+pub fn notice<'a, Message: 'a>(message: &'a str) -> iced::Element<'a, Message> {
+    use iced::widget::{row, text};
+    container(
+        row![
+            iced_fonts::lucide::triangle_alert().size(14),
+            text(message).size(12).wrapping(text::Wrapping::WordOrGlyph),
+        ]
+        .spacing(7)
+        .align_y(iced::Alignment::Center),
+    )
+    .padding([6, 8])
+    .style(|theme| {
+        let c = palette(theme);
+        container::Style::default()
+            .background(c.warning_bg)
+            .color(c.status_color(400))
+            .border(iced::Border::default().rounded(6))
+    })
+    .into()
+}
+
+pub fn empty_state<'a, Message: 'a>(
+    icon: impl Into<iced::Element<'a, Message>>,
+    title: &'a str,
+    detail: &'a str,
+) -> iced::Element<'a, Message> {
+    use iced::widget::{column, text};
+    container(
+        column![
+            icon.into(),
+            text(title).size(14).font(heading_font()),
+            text(detail).size(12).align_x(iced::Alignment::Center),
+        ]
+        .spacing(6)
+        .align_x(iced::Alignment::Center),
+    )
+    .center(iced::Length::Fill)
+    .padding(8)
+    .style(|theme| container::Style::default().color(palette(theme).text_secondary))
+    .into()
+}
+
+pub fn panel_scrollbar() -> scrollable::Direction {
+    scrollable::Direction::Vertical(
+        scrollable::Scrollbar::new()
+            .width(5)
+            .scroller_width(5)
+            .spacing(5),
+    )
+}
+
+pub fn toggle(theme: &Theme, status: toggler::Status) -> toggler::Style {
+    let c = palette(theme);
+    let mut style = toggler::default(theme, status);
+    let (background, foreground) = match status {
+        toggler::Status::Hovered { is_toggled: true } => (c.accent_hover, Color::WHITE),
+        toggler::Status::Active { is_toggled: true } => (c.accent, Color::WHITE),
+        toggler::Status::Hovered { is_toggled: false } => (c.bg_active, c.text_primary),
+        toggler::Status::Active { is_toggled: false } => (c.bg_light, c.text_secondary),
+        toggler::Status::Disabled { .. } => return style,
+    };
+    style.background = background.into();
+    style.foreground = foreground.into();
+    style.background_border_width = 1.0;
+    style.background_border_color = c.border_light;
+    style
+}
+
+pub fn heading_font() -> iced::Font {
+    iced::Font {
+        weight: iced::font::Weight::Semibold,
+        ..iced::Font::DEFAULT
+    }
+}
+
+pub fn secondary_button(theme: &Theme, status: button::Status) -> button::Style {
+    let c = palette(theme);
+    let (background, text_color) = match status {
+        button::Status::Active => (c.bg_medium, c.text_primary),
+        button::Status::Hovered => (c.bg_hover, c.text_primary),
+        button::Status::Pressed => (c.bg_active, c.text_primary),
+        button::Status::Disabled => (c.bg_dark, c.text_dim),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color,
+        border: iced::Border::default().rounded(6).width(1).color(c.border),
+        ..Default::default()
+    }
+}
+
+pub fn action_button(theme: &Theme, status: button::Status) -> button::Style {
+    if status == button::Status::Disabled {
+        return secondary_button(theme, status);
+    }
+    let background = match status {
+        button::Status::Hovered => Color::from_rgb(0.45, 0.33, 0.84),
+        button::Status::Pressed => Color::from_rgb(0.30, 0.21, 0.67),
+        _ => Color::from_rgb(0.37, 0.27, 0.76),
+    };
+    button::Style {
+        background: Some(background.into()),
+        text_color: Color::WHITE,
+        border: iced::Border::default().rounded(6),
+        ..Default::default()
+    }
+}
+
+pub fn selectable_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let c = palette(theme);
+        let mut style = secondary_button(theme, status);
+        if selected {
+            style.text_color = if c.dark {
+                Color::from_rgb(0.85, 0.78, 1.0)
+            } else {
+                c.accent
+            };
+            style.background = Some(mix(c.bg_medium, c.accent, 0.16).into());
+            style.border.color = mix(c.border, c.accent, 0.5);
+        } else if status == button::Status::Active {
+            style.background = None;
+            style.border.width = 0.0;
+        }
+        style
+    }
+}
+
+pub fn tabs(theme: &Theme, status: TabStatus) -> tab_bar::Style {
+    let c = palette(theme);
+    let (background, foreground) = match status {
+        TabStatus::Active => (
+            mix(c.bg_medium, c.accent, 0.16),
+            if c.dark {
+                Color::from_rgb(0.85, 0.78, 1.0)
+            } else {
+                c.accent
+            },
+        ),
+        TabStatus::Hovered => (c.bg_hover, c.text_primary),
+        _ => (Color::TRANSPARENT, c.text_secondary),
+    };
+    tab_bar::Style {
+        tab_label_background: background.into(),
+        tab_label_border_width: 0.0,
+        tab_border_radius: 6.0.into(),
+        text_color: foreground,
+        icon_color: foreground,
+        ..Default::default()
+    }
+}
+
+pub fn field(theme: &Theme, status: text_input::Status) -> text_input::Style {
+    let c = palette(theme);
+    let mut style = text_input::default(theme, status);
+    style.background = c.bg_medium.into();
+    style.placeholder = c.text_muted;
+    style.value = c.text_primary;
+    style.border.radius = 6.0.into();
+    style.border.color = match status {
+        text_input::Status::Focused { .. } => c.border_focus,
+        text_input::Status::Hovered => c.border_light,
+        _ => c.border,
+    };
+    style
+}
+
+pub fn picker(theme: &Theme, status: pick_list::Status) -> pick_list::Style {
+    let c = palette(theme);
+    pick_list::Style {
+        text_color: c.text_primary,
+        placeholder_color: c.text_muted,
+        handle_color: c.text_secondary,
+        background: c.bg_medium.into(),
+        border: iced::Border::default()
+            .rounded(6)
+            .width(1)
+            .color(match status {
+                pick_list::Status::Active => c.border,
+                pick_list::Status::Hovered => c.border_light,
+                pick_list::Status::Opened { .. } => c.border_focus,
+            }),
+    }
+}
+
+pub fn editor(theme: &Theme, status: text_editor::Status) -> text_editor::Style {
+    let c = palette(theme);
+    let mut style = text_editor::default(theme, status);
+    style.background = c.bg_dark.into();
+    style.value = c.text_primary;
+    style.placeholder = c.text_muted;
+    style.border.radius = 6.0.into();
+    style.border.color = match status {
+        text_editor::Status::Focused { .. } => c.border_focus,
+        text_editor::Status::Hovered => c.border_light,
+        _ => c.border,
+    };
+    style
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CodeTheme {
+    #[default]
+    Automatic,
+    Custom(iced::highlighter::Theme),
+}
+
+impl CodeTheme {
+    pub const ALL: &'static [Self] = &[
+        Self::Automatic,
+        Self::Custom(iced::highlighter::Theme::SolarizedDark),
+        Self::Custom(iced::highlighter::Theme::Base16Mocha),
+        Self::Custom(iced::highlighter::Theme::Base16Ocean),
+        Self::Custom(iced::highlighter::Theme::Base16Eighties),
+        Self::Custom(iced::highlighter::Theme::InspiredGitHub),
+    ];
+
+    pub fn resolve(self, dark: bool) -> iced::highlighter::Theme {
+        match self {
+            Self::Automatic if dark => iced::highlighter::Theme::SolarizedDark,
+            Self::Automatic => iced::highlighter::Theme::InspiredGitHub,
+            Self::Custom(theme) => theme,
+        }
+    }
+}
+
+impl std::fmt::Display for CodeTheme {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Automatic => f.write_str("Match appearance"),
+            Self::Custom(theme) => theme.fmt(f),
+        }
+    }
+}
+
+pub fn code_editor(
+    highlight: iced::highlighter::Theme,
+) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
+        editor(
+            if highlight.is_dark() {
+                &Theme::Dark
+            } else {
+                &Theme::Light
+            },
+            status,
+        )
+    }
 }
 
 #[cfg(test)]

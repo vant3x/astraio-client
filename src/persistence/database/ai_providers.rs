@@ -70,6 +70,14 @@ pub fn delete_ai_provider(conn: &Connection, id: i32) -> Result<()> {
     Ok(())
 }
 
+pub fn set_default_ai_provider(conn: &Connection, id: i32) -> Result<()> {
+    conn.execute(
+        "UPDATE ai_provider_configs SET is_default = (id = ?1)",
+        [id],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

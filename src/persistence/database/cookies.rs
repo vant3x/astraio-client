@@ -11,8 +11,8 @@ pub fn save_cookie(
     let now = timestamp_seconds();
     conn.execute(
         "INSERT OR REPLACE INTO cookies
-            (domain, name, value, path, expires_at, secure, http_only, same_site, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            (domain, name, value, path, expires_at, secure, http_only, same_site, created_at, host_only)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         params![
             cookie.domain,
             cookie.name,
@@ -23,6 +23,7 @@ pub fn save_cookie(
             i32::from(cookie.http_only),
             cookie.same_site.to_string(),
             now,
+            i32::from(cookie.host_only),
         ],
     )
     .map_err(|e| AppError::Database(format!("Failed to save cookie: {e}")))?;
@@ -46,8 +47,8 @@ pub fn save_cookies(
         for cookie in jar.cookies_for_domain(domain) {
             tx.execute(
                 "INSERT OR REPLACE INTO cookies
-                    (domain, name, value, path, expires_at, secure, http_only, same_site, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    (domain, name, value, path, expires_at, secure, http_only, same_site, created_at, host_only)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     cookie.domain,
                     cookie.name,
@@ -58,6 +59,7 @@ pub fn save_cookies(
                     i32::from(cookie.http_only),
                     cookie.same_site.to_string(),
                     now,
+                    i32::from(cookie.host_only),
                 ],
             )
             .map_err(|e| AppError::Database(format!("Failed to save cookie: {e}")))?;
@@ -77,7 +79,7 @@ pub fn load_cookies(conn: &Connection) -> std::result::Result<crate::cookie::Coo
     let mut jar = CookieJar::new();
     let mut stmt = conn
         .prepare(
-            "SELECT domain, name, value, path, expires_at, secure, http_only, same_site
+            "SELECT domain, name, value, path, expires_at, secure, http_only, same_site, host_only
              FROM cookies",
         )
         .map_err(|e| AppError::Database(format!("Failed to prepare cookie query: {e}")))?;
@@ -99,6 +101,7 @@ pub fn load_cookies(conn: &Connection) -> std::result::Result<crate::cookie::Coo
                 secure: row.get::<_, i32>(5)? != 0,
                 http_only: row.get::<_, i32>(6)? != 0,
                 same_site,
+                host_only: row.get::<_, i32>(8)? != 0,
             })
         })
         .map_err(|e| AppError::Database(format!("Failed to query cookies: {e}")))?;

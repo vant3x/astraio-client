@@ -185,6 +185,29 @@ impl std::fmt::Display for OAuth2Status {
 }
 
 impl Auth {
+    pub fn secret_values(&self) -> Vec<String> {
+        match self {
+            Self::None => Vec::new(),
+            Self::BearerToken(value) | Self::ApiKey { value, .. } => vec![value.clone()],
+            Self::Digest { pass, .. } => vec![pass.clone()],
+            Self::Basic { user, pass }
+                if !pass.is_empty()
+                    && crate::persistence::redact::variable_reference(pass).is_none() =>
+            {
+                use base64::Engine;
+                let encoded =
+                    base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+                vec![pass.clone(), encoded]
+            }
+            Self::Basic { pass, .. } => vec![pass.clone()],
+            Self::OAuth2(config) => vec![
+                config.access_token.clone(),
+                config.refresh_token.clone(),
+                config.client_secret.clone(),
+            ],
+        }
+    }
+
     pub fn auth_type(&self) -> AuthType {
         match self {
             Auth::None => AuthType::NoAuth,
@@ -201,29 +224,47 @@ impl Auth {
     /// name, location) are kept so the UI can rehydrate secrets from the
     /// keyring on load.
     pub fn to_safe_json(&self) -> Result<String, serde_json::Error> {
+        let reference = |value: &str| {
+            crate::persistence::redact::variable_reference(value)
+                .map_or_else(String::new, |_| value.to_owned())
+        };
         match self {
             Auth::OAuth2(config) => {
                 let mut safe = (**config).clone();
-                safe.access_token = String::new();
-                safe.refresh_token = String::new();
-                safe.client_secret = String::new();
+                safe.access_token = reference(&safe.access_token);
+                safe.refresh_token = reference(&safe.refresh_token);
+                safe.client_secret = reference(&safe.client_secret);
                 safe.pkce_verifier = None;
                 safe.device_code = String::new();
                 safe.user_code = String::new();
+                for url in [
+                    &mut safe.auth_url,
+                    &mut safe.token_url,
+                    &mut safe.device_auth_url,
+                    &mut safe.redirect_uri,
+                ] {
+                    *url = crate::persistence::redact::redact_url_preserving_references(url);
+                }
+                safe.verification_uri.clear();
+                safe.status = OAuth2Status::Idle;
                 serde_json::to_string(&Auth::OAuth2(Box::new(safe)))
             }
-            Auth::BearerToken(_) => serde_json::to_string(&Auth::BearerToken(String::new())),
-            Auth::Basic { user, .. } => serde_json::to_string(&Auth::Basic {
+            Auth::BearerToken(value) => serde_json::to_string(&Auth::BearerToken(reference(value))),
+            Auth::Basic { user, pass } => serde_json::to_string(&Auth::Basic {
                 user: user.clone(),
-                pass: String::new(),
+                pass: reference(pass),
             }),
-            Auth::Digest { user, .. } => serde_json::to_string(&Auth::Digest {
+            Auth::Digest { user, pass } => serde_json::to_string(&Auth::Digest {
                 user: user.clone(),
-                pass: String::new(),
+                pass: reference(pass),
             }),
-            Auth::ApiKey { key, location, .. } => serde_json::to_string(&Auth::ApiKey {
+            Auth::ApiKey {
+                key,
+                location,
+                value,
+            } => serde_json::to_string(&Auth::ApiKey {
                 key: key.clone(),
-                value: String::new(),
+                value: reference(value),
                 location: *location,
             }),
             Auth::None => serde_json::to_string(&Auth::None),

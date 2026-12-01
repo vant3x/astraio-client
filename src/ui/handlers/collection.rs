@@ -128,7 +128,7 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
             return Task::perform(
                 async move {
                     let file = rfd::AsyncFileDialog::new()
-                        .add_filter("Postman Collection", &["json"])
+                        .add_filter("AstraIO or Postman Collection", &["json"])
                         .pick_file()
                         .await;
                     if let Some(file_handle) = file {
@@ -145,64 +145,23 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
             );
         }
         collection_view::Message::ImportCollectionData(Some(json)) => {
-            match crate::import::postman::parse_postman_collection(&json) {
-                Ok(imported) => {
-                    match crate::services::collection_service::create_and_refresh(
-                        &app.db_conn,
-                        &imported.name,
-                    ) {
-                        Ok(cols) => {
-                            if let Some(new_col) = cols.last() {
-                                for folder in &imported.folders {
-                                    match crate::services::collection_service::create_folder(
-                                        &app.db_conn,
-                                        new_col.id,
-                                        &folder.name,
-                                    ) {
-                                        Ok(created_folder) => {
-                                            for req in &folder.requests {
-                                                let _ = crate::services::collection_service::save_request(
-                                                    &app.db_conn,
-                                                    &crate::persistence::database::SaveRequestParams::imported(
-                                                        new_col.id,
-                                                        Some(created_folder.id),
-                                                        &req.name,
-                                                        &req.method,
-                                                        &req.url,
-                                                        &req.headers,
-                                                        req.body.as_deref(),
-                                                        &req.params,
-                                                        req.scripts.as_deref(),
-                                                    ),
-                                                );
-                                            }
-                                        }
-                                        Err(e) => log::error!("Error creating folder: {e}"),
-                                    }
-                                }
-                                for req in &imported.requests {
-                                    let _ = crate::services::collection_service::save_request(
-                                        &app.db_conn,
-                                        &crate::persistence::database::SaveRequestParams::imported(
-                                            new_col.id,
-                                            None,
-                                            &req.name,
-                                            &req.method,
-                                            &req.url,
-                                            &req.headers,
-                                            req.body.as_deref(),
-                                            &req.params,
-                                            req.scripts.as_deref(),
-                                        ),
-                                    );
-                                }
-                                refresh_all_data(app);
-                            }
-                        }
-                        Err(e) => log::error!("Error creating collection: {e}"),
+            match crate::services::collection_transfer::import(
+                &app.db_conn,
+                &app.secret_store,
+                &json,
+                None,
+            ) {
+                Ok(report) => {
+                    refresh_all_data(app);
+                    app.toast_manager.success(format!(
+                        "Imported {} requests into {}",
+                        report.request_count, report.name
+                    ));
+                    if !report.warnings.is_empty() {
+                        app.toast_manager.warning(report.warnings.join("\n"));
                     }
                 }
-                Err(e) => log::error!("Error parsing Postman collection: {e}"),
+                Err(error) => app.toast_manager.error(format!("Import failed: {error}")),
             }
         }
         collection_view::Message::ImportCollectionData(None) => {}
@@ -425,13 +384,19 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
         collection_view::Message::ImportOpenApiData(None) => {}
         collection_view::Message::ExportCollection(idx) => {
             if let Some(col) = app.collection_view.collections.get(idx) {
-                let folders =
-                    crate::services::collection_service::get_folders(&app.db_conn, col.id)
-                        .unwrap_or_default();
-                let requests =
-                    crate::services::collection_service::get_requests(&app.db_conn, col.id, None)
-                        .unwrap_or_default();
-                match crate::export::postman::export_collection(col, &folders, &requests) {
+                let export = crate::services::collection_transfer::export(
+                    &app.db_conn,
+                    &app.secret_store,
+                    col.id,
+                )
+                .and_then(|file| {
+                    crate::export::postman::export_collection(
+                        &file.collection,
+                        &file.folders,
+                        &file.requests,
+                    )
+                });
+                match export {
                     Ok(json) => {
                         let col_name = col.name.clone();
                         app.collection_view.update(msg);
@@ -586,11 +551,15 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
             }
         }
         collection_view::Message::ConfirmDeleteRequest(req_id) => {
-            if let Some(req) = app.collection_view.requests.iter().find(|r| r.id == req_id) {
+            if let Some(req) = app
+                .collection_view
+                .requests
+                .iter()
+                .find(|r| r.id == req_id)
+                .cloned()
+            {
                 let col_id = req.collection_id;
                 let folder_id = req.folder_id;
-                app.secret_store
-                    .delete_request_secrets(&format!("req_{req_id}"));
                 match crate::services::collection_service::delete_request_and_refresh(
                     &app.db_conn,
                     col_id,
@@ -598,6 +567,10 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
                     req_id,
                 ) {
                     Ok(_) => {
+                        crate::services::collection_service::clear_saved_request_secrets(
+                            &app.secret_store,
+                            &req,
+                        );
                         refresh_collection_data(app, col_id);
                     }
                     Err(e) => log::error!("Error deleting request: {e}"),
@@ -607,8 +580,8 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
         collection_view::Message::LoadRequest(req_id) => {
             load_collection_request(app, req_id);
         }
-        collection_view::Message::SaveCurrentRequest => {
-            save_current_to_collection(app);
+        collection_view::Message::SaveCurrentRequest | collection_view::Message::SaveRequestAs => {
+            save_current_to_collection(app, matches!(msg, collection_view::Message::SaveRequestAs));
         }
         collection_view::Message::SaveCollectionVariables(col_idx) => {
             app.collection_view.update(msg.clone());
@@ -684,9 +657,16 @@ pub fn handle_message(app: &mut AstraioApp, msg: collection_view::Message) -> Ta
             if let Some(col) = app.collection_view.collections.get(idx) {
                 let col_id = col.id;
                 let col_name = col.name.clone();
-                let requests =
-                    crate::services::collection_service::get_requests(&app.db_conn, col_id, None)
-                        .unwrap_or_default();
+                let requests = match crate::persistence::database::get_collection_run_requests(
+                    &app.db_conn,
+                    col_id,
+                ) {
+                    Ok(requests) => requests,
+                    Err(error) => {
+                        app.toast_manager.error(error.to_string());
+                        return Task::none();
+                    }
+                };
                 if requests.is_empty() {
                     app.toast_manager
                         .warning("Collection has no requests to run");
@@ -756,16 +736,32 @@ fn load_collection_request(app: &mut AstraioApp, req_id: i32) {
     let new_view = crate::services::request_restoration::build_view_from_collection_request(&req);
     // auth_data in SQLite is stripped; pull the secrets back from the keyring.
     let mut new_view = new_view;
-    if let Err(e) = app.secret_store.restore_auth_secrets(
-        "auth",
-        &format!("req_{}", req.id),
-        &mut new_view.auth,
-    ) {
+    let identifier = new_view.request_config.request_keyring_id(req.id);
+    if let Err(e) = app
+        .secret_store
+        .restore_auth_secrets("auth", &identifier, &mut new_view.auth)
+    {
         log::warn!("Failed to restore auth secrets for request {}: {e}", req.id);
     }
     // Proxy credentials are stripped from config_json too.
-    app.secret_store
-        .restore_proxy_secrets(&format!("req_{}", req.id), &mut new_view.request_config);
+    if req.config_json.is_some() && !new_view.request_config.inherit_network_settings {
+        app.secret_store
+            .restore_proxy_secrets(&identifier, &mut new_view.request_config);
+    }
+    if let Err(error) = crate::services::request_restoration::restore_collection_fields(
+        &mut new_view,
+        &app.secret_store,
+        req.id,
+    ) {
+        app.toast_manager.warning(error.to_string());
+    }
+    if req.config_json.is_none() {
+        new_view.request_config = app.global_config.request_config.clone();
+    } else {
+        new_view.request_config = new_view
+            .request_config
+            .effective(&app.global_config.request_config);
+    }
     app.request_tabs.push(new_view);
     app.active_request_tab_index = app.request_tabs.len() - 1;
 }
@@ -833,7 +829,36 @@ fn load_graphql_from_collection(
     app.active_protocol = crate::ui::message::Protocol::GraphQL;
 }
 
-fn save_current_to_collection(app: &mut AstraioApp) {
+fn save_current_to_collection(app: &mut AstraioApp, save_as: bool) {
+    use crate::persistence::database as db;
+    let saved = if save_as {
+        None
+    } else if let Some(id) = app
+        .request_tabs
+        .get(app.active_request_tab_index)
+        .and_then(|view| view.collection_request_id)
+    {
+        match db::get_collection_request_by_id(&app.db_conn, id) {
+            Ok(Some(existing)) => Some(existing),
+            Ok(None) => {
+                app.toast_manager.warning(
+                    "The original request was deleted. Select a destination and use Save As.",
+                );
+                return;
+            }
+            Err(error) => {
+                app.toast_manager.error(error.to_string());
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    if saved.is_none() && app.collection_view.selected_item.is_none() {
+        app.toast_manager
+            .warning("Select a collection or folder to save this request.");
+        return;
+    }
     let col_id = match &app.collection_view.selected_item {
         Some(collection_view::TreeItemId::Collection(idx)) => {
             app.collection_view.collections.get(*idx).map(|c| c.id)
@@ -853,7 +878,7 @@ fn save_current_to_collection(app: &mut AstraioApp) {
         None => app.collection_view.collections.first().map(|c| c.id),
     };
 
-    let col_id = match col_id {
+    let col_id = match saved.as_ref().map(|row| row.collection_id).or(col_id) {
         Some(id) => id,
         None => {
             match crate::services::collection_service::create_and_refresh(
@@ -893,7 +918,7 @@ fn save_current_to_collection(app: &mut AstraioApp) {
         None => return,
     };
 
-    let request = match view.build_request() {
+    let request = match view.clone_for_send().build_without_auth() {
         Ok(r) => r,
         Err(_) => return,
     };
@@ -920,13 +945,14 @@ fn save_current_to_collection(app: &mut AstraioApp) {
         auth => auth.to_safe_json().ok(),
     };
 
-    let params: Vec<(String, String)> = view
-        .params_editor
-        .entries
-        .iter()
-        .filter(|p| !p.key.is_empty())
-        .map(|p| (p.key.clone(), p.value.clone()))
-        .collect();
+    if reqwest::Url::parse(&request.url)
+        .is_ok_and(|url| !url.username().is_empty() || url.password().is_some())
+    {
+        app.toast_manager
+            .warning("Move credentials from the URL to the Auth tab before saving this request.");
+        return;
+    }
+    let mut params = crate::ui::views::http_request_view::builders::query_pairs(&request.url);
 
     let body_type = match view.body_type {
         crate::ui::views::http_request_view::BodyType::Multipart => {
@@ -935,18 +961,20 @@ fn save_current_to_collection(app: &mut AstraioApp) {
         crate::ui::views::http_request_view::BodyType::FormUrlencoded => {
             crate::persistence::database::CollectionBodyType::FormUrlencoded
         }
-        _ => crate::persistence::database::CollectionBodyType::Text,
+        crate::ui::views::http_request_view::BodyType::Text => match view.request_content_type {
+            crate::ui::views::http_request_view::ContentType::Json => db::CollectionBodyType::Json,
+            crate::ui::views::http_request_view::ContentType::Xml => db::CollectionBodyType::Xml,
+            crate::ui::views::http_request_view::ContentType::Html => db::CollectionBodyType::Html,
+            crate::ui::views::http_request_view::ContentType::Text => db::CollectionBodyType::Text,
+        },
     };
 
-    let name = if request.url.len() > 40 {
-        format!(
-            "{} {}",
-            request.method,
-            request.url.chars().take(40).collect::<String>()
-        )
-    } else {
-        format!("{} {}", request.method, request.url)
-    };
+    let redacted_url = crate::persistence::redact::redact_url(&view.url_input);
+    let name = format!(
+        "{} {}",
+        request.method,
+        redacted_url.chars().take(40).collect::<String>()
+    );
 
     let scripts_json = view
         .parse_scripts_from_editors()
@@ -956,68 +984,156 @@ fn save_current_to_collection(app: &mut AstraioApp) {
     // Proxy credentials (auth password and user:pass@ URLs) live in the OS
     // keyring; never let them reach SQLite. `redact_json` is a backstop.
     let mut proxy_secrets = view.request_config.clone();
-    let config_json = if view.request_config == crate::http_client::config::RequestConfig::default()
-    {
-        None
-    } else {
-        let mut sanitized = view.request_config.clone();
-        sanitized.strip_embedded_proxy_credentials();
-        sanitized.strip_proxy_password();
-        serde_json::to_string(&sanitized)
-            .ok()
-            .map(|json| crate::persistence::redact::redact_json(&json))
+    let mut stored_config = view.request_config.clone();
+    stored_config.inherit_network_settings = false;
+    stored_config.keyring_revision = Some(format!("{:032x}", rand::random::<u128>()));
+    stored_config.strip_embedded_proxy_credentials();
+    stored_config.strip_proxy_password();
+    let config_json = match serde_json::to_string(&stored_config) {
+        Ok(config) => Some(crate::persistence::redact::redact_json(&config)),
+        Err(error) => {
+            app.toast_manager
+                .error(format!("Request could not be saved: {error}"));
+            return;
+        }
     };
 
-    match crate::services::collection_service::save_request(
-        &app.db_conn,
-        &crate::persistence::database::SaveRequestParams {
-            collection_id: col_id,
-            folder_id,
-            name,
-            method: request.method.to_string(),
-            url: request.url,
-            // `build_request()` injects Authorization / X-Api-Key headers from
-            // the auth panel. The auth secret itself is persisted separately
-            // (keyring) and re-injected on load, so the derived header must not
-            // be stored in SQLite.
-            headers: request
-                .headers
-                .into_iter()
-                .filter(|(k, _)| !crate::persistence::redact::is_sensitive_header_name(k))
-                .collect(),
-            body: request.body,
-            body_type,
-            auth_type,
-            auth_data,
-            params,
-            config_json,
-            scripts: scripts_json,
-        },
-    ) {
-        Ok(saved) => {
-            // Keep the auth secrets in the keyring; auth_data in SQLite is stripped.
-            if let Err(e) = app.secret_store.store_auth_secrets(
-                "auth",
-                &format!("req_{}", saved.id),
-                &view.auth,
-            ) {
-                log::warn!("Failed to store auth secrets for request {}: {e}", saved.id);
+    let mut secret_fields = Vec::new();
+    let mut put_secret = |value: &str| {
+        let key = format!("{:032x}", rand::random::<u128>());
+        secret_fields.push((key.clone(), value.to_owned()));
+        format!(
+            "{}{key}",
+            crate::services::request_restoration::SECRET_FIELD_PREFIX
+        )
+    };
+    let mut editable_url = view.url_input.clone();
+    let sensitive_keys: Vec<_> = params
+        .iter()
+        .map(|(key, _)| key.as_str())
+        .filter(|key| {
+            crate::persistence::redact::is_sensitive_query_name(key)
+                || view
+                    .params_editor
+                    .entries
+                    .iter()
+                    .any(|entry| entry.secret && entry.key == *key)
+        })
+        .map(str::to_owned)
+        .collect();
+    if !sensitive_keys.is_empty() {
+        let (address, fragment) = editable_url.split_once('#').unwrap_or((&editable_url, ""));
+        if let Some((base, _)) = address.split_once('?') {
+            let mut value = base.to_string();
+            if editable_url.contains('#') {
+                value.push('#');
+                value.push_str(fragment);
             }
-            // Same for the per-request proxy credentials stripped from config_json.
-            let failures = app
-                .secret_store
-                .store_proxy_secrets(&format!("req_{}", saved.id), &mut proxy_secrets);
-            if failures > 0 {
-                log::warn!(
-                    "{failures} proxy credential(s) for request {} could not be stored in the keyring",
-                    saved.id
-                );
-            }
+            editable_url = value;
         }
-        Err(e) => {
-            log::error!("Failed to save request to collection: {e}");
+        for (key, value) in &mut params {
+            if sensitive_keys.contains(key) {
+                *value = put_secret(value);
+            }
         }
     }
+    let mut headers = request.headers;
+    for header in view
+        .headers_editor
+        .entries
+        .iter()
+        .filter(|header| header.secret && !header.key.is_empty())
+    {
+        if let Some((_, value)) = headers
+            .iter_mut()
+            .find(|(name, value)| name.eq_ignore_ascii_case(&header.key) && *value == header.value)
+        {
+            *value = put_secret(value);
+        }
+    }
+    let fields = db::SaveRequestParams {
+        collection_id: col_id,
+        folder_id,
+        name,
+        method: request.method.to_string(),
+        url: editable_url,
+        // `build_request()` injects Authorization / X-Api-Key headers from
+        // the auth panel. The auth secret itself is persisted separately
+        // (keyring) and re-injected on load, so the derived header must not
+        // be stored in SQLite.
+        headers,
+        body: if matches!(
+            body_type,
+            crate::persistence::database::CollectionBodyType::Multipart
+        ) {
+            serde_json::to_string(&request.multipart_fields).ok()
+        } else {
+            request.body
+        },
+        body_type,
+        auth_type,
+        auth_data,
+        params,
+        config_json,
+        scripts: scripts_json,
+    };
+    let result = (|| -> Result<i32, crate::error::AppError> {
+        let transaction = app.db_conn.unchecked_transaction()?;
+        let id = if let Some(previous) = &saved {
+            db::update_collection_request(&transaction, previous.id, &fields)?;
+            previous.id
+        } else {
+            db::save_collection_request(&transaction, &fields)?.id
+        };
+        let identifier = stored_config.request_keyring_id(id);
+        let write_secrets = (|| -> Result<(), crate::error::AppError> {
+            app.secret_store
+                .store_auth_secrets("auth", &identifier, &view.auth)?;
+            if (proxy_secrets.proxy_password().is_some()
+                || proxy_secrets.has_embedded_proxy_credentials())
+                && app
+                    .secret_store
+                    .store_proxy_secrets(&identifier, &mut proxy_secrets)
+                    != 0
+            {
+                return Err(crate::error::AppError::Io(
+                    "Could not save the proxy credentials to the system keyring.".to_owned(),
+                ));
+            }
+            for (key, value) in &secret_fields {
+                app.secret_store
+                    .store_secret("request_field", &identifier, key, value)?;
+            }
+            transaction.commit()?;
+            Ok(())
+        })();
+        if let Err(error) = write_secrets {
+            let keys: Vec<_> = secret_fields.into_iter().map(|(key, _)| key).collect();
+            app.secret_store
+                .delete_named_secrets("request_field", &identifier, &keys);
+            app.secret_store.delete_request_secrets(&identifier);
+            return Err(error);
+        }
+        Ok(id)
+    })();
 
-    refresh_collection_data(app, col_id);
+    match result {
+        Ok(id) => {
+            if let Some(previous) = &saved {
+                crate::services::collection_service::clear_saved_request_secrets(
+                    &app.secret_store,
+                    previous,
+                );
+            }
+            if let Some(view) = app.request_tabs.get_mut(app.active_request_tab_index) {
+                view.collection_request_id = Some(id);
+            }
+            app.toast_manager.success("Request saved");
+            refresh_collection_data(app, col_id);
+        }
+        Err(error) => {
+            app.toast_manager
+                .error(format!("Request could not be saved: {error}"));
+        }
+    }
 }

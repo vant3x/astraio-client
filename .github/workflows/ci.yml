@@ -5,8 +5,12 @@ on:
     branches: [ master, main, develop, release/*, staging ]
   pull_request:
     branches: [ master, main, develop, staging, release/* ]
-  release:
-    types: [published]
+  workflow_dispatch:
+    inputs:
+      publish_run_id:
+        description: "Verified candidate run ID. Leave blank to build packages."
+        type: string
+        required: false
 
 env:
   CARGO_TERM_COLOR: always
@@ -141,7 +145,7 @@ jobs:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             name: windows-x86_64
-          - os: macos-latest
+          - os: macos-15-intel
             target: x86_64-apple-darwin
             name: macos-x86_64
           - os: macos-latest
@@ -203,13 +207,13 @@ jobs:
           astraio-client-*-binary.zip
         if-no-files-found: error
 
-  # Build native packages (para ramas release/* y releases oficiales)
+  # Build candidate artifacts without creating a tag or release.
   build-packages:
     name: Build Native Packages
     runs-on: ${{ matrix.os }}
-    needs: [lint, test, version-check]
+    needs: [lint, test, version-check, audit]
     if: |
-      github.event_name == 'release' ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_run_id == '') ||
       (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/'))
     timeout-minutes: 120
     strategy:
@@ -220,8 +224,10 @@ jobs:
             name: linux
           - os: windows-latest
             name: windows
-          - os: macos-latest
-            name: macos
+          - os: macos-15
+            name: macos-arm64
+          - os: macos-15-intel
+            name: macos-x86_64
 
     steps:
     - uses: actions/checkout@v4
@@ -230,19 +236,22 @@ jobs:
       uses: dtolnay/rust-toolchain@stable
 
     - name: Install cargo-bundle
-      run: cargo install cargo-bundle
+      if: runner.os != 'Windows'
+      run: cargo install cargo-bundle --locked
 
     - name: Install cargo-wix
       if: matrix.os == 'windows-latest'
-      run: cargo install cargo-wix -v
+      run: cargo install cargo-wix --locked
 
     # --- FIX PARA WINDOWS ---
     - name: Install WiX Toolset and Add to PATH (Windows)
       if: matrix.os == 'windows-latest'
       run: |
-        choco install wixtoolset -y
-        # Añade la ruta por defecto de WiX al PATH del workflow
-        echo "C:\Program Files (x86)\WiX Toolset v3.11\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+        $wix = Join-Path ${env:ProgramFiles(x86)} "WiX Toolset v3.14\bin"
+        if (-not (Test-Path (Join-Path $wix "candle.exe"))) {
+          choco install wixtoolset --version=3.14.1 -y
+        }
+        $wix | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
       shell: pwsh # Usar powershell para este paso
 
     - name: Install Linux dependencies
@@ -258,92 +267,132 @@ jobs:
           ~/.cargo/registry
           ~/.cargo/git
           target
-        key: ${{ runner.os }}-bundle-cargo-${{ hashFiles('**/Cargo.lock') }}
+        key: ${{ matrix.name }}-bundle-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+    - name: Build locked release
+      run: cargo build --release --locked
 
     - name: Build native package (non-Windows)
-      if: matrix.os != 'windows-latest'
-      run: cargo bundle --release --locked
+      if: runner.os != 'Windows'
+      run: |
+        cargo bundle --release
+        git diff --exit-code -- Cargo.lock
 
     - name: Build native package (Windows)
-      if: matrix.os == 'windows-latest'
-      run: cargo wix -v
-
-    - name: Fix macOS quarantine attribute
-      if: matrix.os == 'macos-latest'
-      run: xattr -cr target/release/bundle/osx/Astraio.app
+      if: runner.os == 'Windows'
+      run: cargo wix -v --no-build
 
     - name: Package macOS bundle
-      if: matrix.os == 'macos-latest'
+      if: runner.os == 'macOS'
+      env:
+        PACKAGE_NAME: ${{ matrix.name }}
       run: |
         cd target/release/bundle/osx
-        tar -czf Astraio.app.tgz Astraio.app
+        tar -czf "Astraio-${PACKAGE_NAME}.app.tgz" Astraio.app
 
-    - name: Generate checksums
+    - name: Verify version and assemble candidate
       shell: bash
+      env:
+        PACKAGE_NAME: ${{ matrix.name }}
       run: |
-        mkdir -p checksums
-        for f in target/release/bundle/deb/*.deb target/release/bundle/rpm/*.rpm target/release/bundle/osx/*.app.tgz target/wix/*.msi; do
-          if [ -f "$f" ]; then
-            (cd "$(dirname "$f")" && shasum -a 256 "$(basename "$f")") >> checksums/sha256sums.txt
+        VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+        BIN=target/release/astraio-client
+        if [ "$RUNNER_OS" = Windows ]; then BIN="${BIN}.exe"; fi
+        test "$("$BIN" --version)" = "astraio-cli $VERSION"
+        "$BIN" --help
+        mkdir -p candidate
+        kind=deb
+        case "$RUNNER_OS" in
+          Windows) cp target/wix/*.msi candidate/; kind=msi ;;
+          macOS) cp target/release/bundle/osx/*.app.tgz candidate/; kind=tgz ;;
+          Linux) cp target/release/bundle/deb/*.deb candidate/ ;;
+        esac
+        printf '%s\n' "$GITHUB_SHA" > "candidate/${PACKAGE_NAME}.commit"
+        (
+          cd candidate
+          if command -v sha256sum >/dev/null; then
+            sha256sum *."$kind" > "${PACKAGE_NAME}.sha256"
+            sha256sum -c "${PACKAGE_NAME}.sha256"
+          else
+            shasum -a 256 *."$kind" > "${PACKAGE_NAME}.sha256"
+            shasum -a 256 -c "${PACKAGE_NAME}.sha256"
           fi
-        done
-        cat checksums/sha256sums.txt || true
+        )
 
-    - name: Upload package artifacts
+    - name: Upload candidate packages
       uses: actions/upload-artifact@v4
       with:
         name: packages-${{ matrix.name }}
-        path: |
-          target/release/bundle/deb/*.deb
-          target/release/bundle/rpm/*.rpm
-          target/release/bundle/osx/*.app.tgz
-          target/wix/*.msi
-          checksums/sha256sums.txt
+        path: candidate/
         if-no-files-found: error
 
-  # Upload a release solo cuando hay packages
-  upload-release:
-    name: Upload to Release
+
+  publish-candidate:
+    name: Publish verified candidate
     runs-on: ubuntu-latest
-    needs: [build-packages]
-    if: github.event_name == 'release'
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '' && github.ref == 'refs/heads/master'
     permissions:
+      actions: read
       contents: write
-    timeout-minutes: 15
     steps:
-    - name: Download all package artifacts
+    - uses: actions/checkout@v4
+
+    - name: Verify candidate run
+      env:
+        GH_TOKEN: ${{ github.token }}
+        RUN_ID: ${{ inputs.publish_run_id }}
+      run: |
+        set -euo pipefail
+        [[ "$RUN_ID" =~ ^[0-9]+$ ]]
+        gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID" |
+          jq -e --arg sha "$GITHUB_SHA" '
+            .head_sha == $sha and .conclusion == "success" and
+            .path == ".github/workflows/ci.yml" and
+            (.event == "workflow_dispatch" or .event == "push")
+          '
+
+    - name: Download candidate
       uses: actions/download-artifact@v4
       with:
-        path: artifacts
+        github-token: ${{ github.token }}
+        run-id: ${{ inputs.publish_run_id }}
+        pattern: packages-*
+        path: candidate
 
-    - name: Upload to release
-      uses: softprops/action-gh-release@v2
-      with:
-        files: artifacts/**/*
-
-  # Upload artifacts para ramas release/* (pre-release)
-  upload-prerelease:
-    name: Upload Pre-release Artifacts
-    runs-on: ubuntu-latest
-    needs: [build-packages]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/')
-    permissions:
-      contents: write
-    timeout-minutes: 15
-    steps:
-    - name: Download all package artifacts
-      uses: actions/download-artifact@v4
-      with:
-        path: artifacts
-
-    - name: Get branch name
-      id: get_branch
-      run: echo "name=${GITHUB_REF#refs/heads/}" >> $GITHUB_OUTPUT
-
-    - name: Create pre-release
-      uses: softprops/action-gh-release@v2
-      with:
-        tag_name: pre-${{ steps.get_branch.outputs.name }}-${{ github.sha }}
-        name: "Pre-release: ${{ steps.get_branch.outputs.name }}"
-        prerelease: true
-        files: artifacts/**/*
+    - name: Verify SHA and publish packages
+      env:
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set -euo pipefail
+        VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
+        test -n "$VERSION"
+        test -z "$(git ls-remote origin "refs/tags/v$VERSION")"
+        mkdir dist
+        for target in linux windows macos-arm64 macos-x86_64; do
+          (
+            cd "candidate/packages-$target"
+            test "$(cat "$target.commit")" = "$GITHUB_SHA"
+            sha256sum -c "$target.sha256"
+            for asset in *.deb *.msi *.app.tgz; do
+              if [ -f "$asset" ]; then
+                test ! -e "../../dist/$asset"
+                cp "$asset" ../../dist/
+              fi
+            done
+          )
+        done
+        (
+          cd dist
+          sha256sum *.deb *.msi *.app.tgz > SHA256SUMS
+        )
+        awk -v version="v$VERSION" '
+          /^## / {
+            if (found) exit
+            if ($2 == version) found = 1
+            next
+          }
+          found { print }
+          END { if (!found) exit 1 }
+        ' CHANGELOG.md > candidate-notes.md
+        gh release create "v$VERSION" --target "$GITHUB_SHA" \
+          --title "Astraio v$VERSION" --notes-file candidate-notes.md dist/*

@@ -1,9 +1,12 @@
 use crate::persistence::database::Environment;
 use crate::ui::components::key_value_editor::{self, KeyValueEditor};
-use iced::widget::container as iced_container;
+use crate::ui::theme;
 use iced::{
-    widget::{button, column, pick_list, row, text, text_input},
-    Element, Length,
+    widget::{
+        button, column, container, pick_list, responsive, row, rule, scrollable, text, text_input,
+        Space,
+    },
+    Alignment, Element, Length,
 };
 use iced_fonts::lucide;
 
@@ -48,20 +51,15 @@ impl EnvironmentManagerView {
     pub fn update(&mut self, message: Message) {
         match message {
             Message::SelectEnvironment(id) => {
-                self.selected_environment = self.environments.iter().find(|e| e.id == id).cloned();
-                if let Some(env) = &self.selected_environment {
-                    self.variables_editor.entries = env
-                        .variables
-                        .iter()
-                        .enumerate()
-                        .map(|(i, (k, v))| key_value_editor::KeyValueEntry {
-                            id: i,
-                            key: k.clone(),
-                            value: v.clone(),
-                            secret: env.secret_keys.contains(k),
+                self.selected_environment =
+                    self.environments.iter().find(|env| env.id == id).cloned();
+                self.pending_delete_environment = None;
+                self.variables_editor
+                    .replace_entries(self.selected_environment.iter().flat_map(|env| {
+                        env.variables.iter().map(|(key, value)| {
+                            (key.clone(), value.clone(), env.secret_keys.contains(key))
                         })
-                        .collect();
-                }
+                    }));
             }
             Message::EnvironmentNameChanged(name) => {
                 if let Some(env) = &mut self.selected_environment {
@@ -86,14 +84,7 @@ impl EnvironmentManagerView {
                     {
                         entry.value = value;
                     } else {
-                        self.variables_editor
-                            .entries
-                            .push(key_value_editor::KeyValueEntry {
-                                id: self.variables_editor.entries.len(),
-                                key,
-                                value,
-                                secret: false,
-                            });
+                        self.variables_editor.push_entry(key, value, false);
                     }
                 }
             }
@@ -121,9 +112,7 @@ impl EnvironmentManagerView {
             Message::RequestDeleteEnvironment(env_id) => {
                 self.pending_delete_environment = Some(env_id);
             }
-            Message::ConfirmDeleteEnvironment(_env_id) => {
-                self.pending_delete_environment = None;
-            }
+            Message::ConfirmDeleteEnvironment(_) => {}
             Message::CancelDeleteEnvironment => {
                 self.pending_delete_environment = None;
             }
@@ -138,84 +127,250 @@ impl EnvironmentManagerView {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let environments_list = pick_list(
+        let header = container(
+            row![
+                button(
+                    row![lucide::arrow_left().size(14), text("Back").size(13)]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
+                )
+                .padding([7, 10])
+                .style(theme::secondary_button)
+                .on_press(Message::Close),
+                text("Environments").size(20).font(theme::heading_font()),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding([10, 16])
+        .style(theme::chrome);
+
+        column![
+            header,
+            rule::horizontal(1).style(theme::divider),
+            responsive(|size| self.workspace(size.width)),
+        ]
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn workspace(&self, width: f32) -> Element<'_, Message> {
+        let environments = pick_list(
             &self.environments[..],
             self.selected_environment.as_ref(),
             |environment| Message::SelectEnvironment(environment.id),
         )
-        .placeholder("Select an environment");
+        .placeholder("Select an environment")
+        .text_size(13)
+        .width(Length::Fill)
+        .padding([8, 10])
+        .style(theme::picker);
 
-        let mut environment_details = column![].spacing(15);
-        if let Some(selected_env) = &self.selected_environment {
-            environment_details = environment_details
-                .push(
-                    text_input("Name", &selected_env.name)
-                        .on_input(Message::EnvironmentNameChanged),
-                )
-                .push(
-                    text_input(
-                        "Default Endpoint URL",
-                        selected_env.default_endpoint.as_deref().unwrap_or(""),
-                    )
-                    .on_input(Message::DefaultEndpointChanged),
-                )
-                .push(self.variables_editor.view().map(Message::VariablesEditor))
-                .push({
-                    let save_btn = button(row![lucide::save().size(14), text(" Save")].spacing(4))
-                        .on_press(Message::SaveEnvironment);
-                    let load_btn =
-                        button(row![lucide::upload().size(14), text(" Load .env")].spacing(4))
-                            .on_press(Message::LoadEnvFile);
-                    let export_btn =
-                        button(row![lucide::download().size(14), text(" Export .env")].spacing(4))
-                            .on_press(Message::ExportEnvFile);
+        let can_create = !self.new_environment_name.trim().is_empty();
+        let create = container(
+            column![
+                text("New environment").size(15).font(theme::heading_font()),
+                row![
+                    text_input("Environment name", &self.new_environment_name)
+                        .on_input(Message::NewEnvironmentNameChanged)
+                        .on_submit_maybe(can_create.then_some(Message::CreateEnvironment))
+                        .size(13)
+                        .padding([8, 10])
+                        .style(theme::field),
+                    button(text("Create").size(13))
+                        .on_press_maybe(can_create.then_some(Message::CreateEnvironment))
+                        .padding([8, 13])
+                        .style(theme::action_button),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            ]
+            .spacing(10),
+        )
+        .width(Length::Fill)
+        .padding(14)
+        .style(theme::card);
 
-                    let delete_section = if self.pending_delete_environment == Some(selected_env.id)
-                    {
-                        row![
-                            button(
-                                text("Delete?")
-                                    .size(14)
-                                    .color(iced::Color::from_rgb(0.8, 0.2, 0.2))
-                            )
-                            .on_press(Message::ConfirmDeleteEnvironment(selected_env.id)),
-                            button(lucide::x().size(14)).on_press(Message::CancelDeleteEnvironment),
-                        ]
-                        .spacing(4)
-                    } else {
-                        row![
-                            button(row![lucide::trash().size(14), text(" Delete")].spacing(4))
-                                .on_press(Message::RequestDeleteEnvironment(selected_env.id)),
-                        ]
-                    };
-
-                    row![save_btn, delete_section, load_btn, export_btn]
-                        .spacing(10)
-                        .padding(iced::Padding::from([5, 0]))
-                });
+        let selector = container(
+            column![
+                text("Saved environments")
+                    .size(15)
+                    .font(theme::heading_font()),
+                environments,
+            ]
+            .spacing(8),
+        )
+        .padding(14)
+        .width(Length::Fill)
+        .style(theme::card);
+        let mut sidebar = column![].spacing(12).width(Length::Fill);
+        if !self.environments.is_empty() {
+            sidebar = sidebar.push(selector);
         }
+        sidebar = sidebar.push(create);
 
-        let create_new_env_section = column![
-            text_input("New Environment Name", &self.new_environment_name)
-                .on_input(Message::NewEnvironmentNameChanged),
-            button(row![lucide::plus().size(14), text(" Create")].spacing(4))
-                .on_press(Message::CreateEnvironment)
-        ]
-        .spacing(10);
+        let editor = if self.selected_environment.is_some() {
+            container(self.environment_details()).padding(14)
+        } else {
+            let detail = if self.environments.is_empty() {
+                "Create an environment to reuse variables across requests."
+            } else {
+                "Choose a saved environment to edit its endpoint and variables."
+            };
+            container(
+                column![
+                    lucide::layers().size(20),
+                    text(if self.environments.is_empty() {
+                        "No environments yet"
+                    } else {
+                        "No environment selected"
+                    })
+                    .size(14)
+                    .font(theme::heading_font()),
+                    text(detail).size(12).style(theme::muted_text),
+                ]
+                .spacing(6)
+                .align_x(Alignment::Center),
+            )
+            .padding(22)
+            .center_x(Length::Fill)
+        }
+        .width(Length::Fill)
+        .style(theme::card);
 
-        let content = column![
-            row![text("Environments"), environments_list].spacing(10),
-            environment_details,
-            create_new_env_section,
-            button(row![lucide::x().size(14), text(" Close")].spacing(4)).on_press(Message::Close),
-        ]
-        .spacing(20)
-        .padding(20);
+        let body: Element<'_, Message> = if width >= 940.0 {
+            row![sidebar.width(286), editor].spacing(12).into()
+        } else {
+            column![sidebar, editor].spacing(12).into()
+        };
+        scrollable(
+            container(
+                container(body)
+                    .width(Length::Fill)
+                    .max_width(if width >= 940.0 { 1140 } else { 780 })
+                    .padding(16),
+            )
+            .center_x(Length::Fill),
+        )
+        .height(Length::Fill)
+        .into()
+    }
 
-        iced_container(content)
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_theme| iced_container::Style::default())
+    fn environment_details(&self) -> Element<'_, Message> {
+        let Some(env) = &self.selected_environment else {
+            return Space::new().into();
+        };
+        let delete: Element<'_, Message> = if self.pending_delete_environment == Some(env.id) {
+            row![
+                button(text("Confirm delete").size(13))
+                    .style(button::danger)
+                    .on_press(Message::ConfirmDeleteEnvironment(env.id)),
+                button(text("Cancel").size(13))
+                    .style(theme::secondary_button)
+                    .on_press(Message::CancelDeleteEnvironment),
+            ]
+            .spacing(6)
             .into()
+        } else {
+            button(
+                row![lucide::trash().size(13), text("Delete").size(13)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .style(theme::secondary_button)
+            .on_press(Message::RequestDeleteEnvironment(env.id))
+            .into()
+        };
+
+        column![
+            text("Edit environment")
+                .size(15)
+                .font(theme::heading_font()),
+            column![
+                text("Name").size(12).style(theme::muted_text),
+                text_input("Environment name", &env.name)
+                    .on_input(Message::EnvironmentNameChanged)
+                    .size(13)
+                    .padding([8, 10])
+                    .style(theme::field),
+            ]
+            .spacing(5),
+            column![
+                text("Default endpoint URL")
+                    .size(12)
+                    .style(theme::muted_text),
+                text_input(
+                    "https://api.example.com",
+                    env.default_endpoint.as_deref().unwrap_or("")
+                )
+                .on_input(Message::DefaultEndpointChanged)
+                .size(13)
+                .padding([8, 10])
+                .style(theme::field),
+            ]
+            .spacing(5),
+            rule::horizontal(1).style(theme::divider),
+            text("Variables").size(14).font(theme::heading_font()),
+            text("Reference a variable with {{name}}.")
+                .size(12)
+                .style(theme::muted_text),
+            self.variables_editor.view().map(Message::VariablesEditor),
+            row![
+                button(text("Save").size(13))
+                    .style(theme::action_button)
+                    .on_press_maybe(
+                        (!env.name.trim().is_empty()).then_some(Message::SaveEnvironment)
+                    ),
+                button(text("Load .env").size(13))
+                    .style(theme::secondary_button)
+                    .on_press(Message::LoadEnvFile),
+                button(text("Export .env").size(13))
+                    .style(theme::secondary_button)
+                    .on_press(Message::ExportEnvFile),
+                delete,
+            ]
+            .width(Length::Fill)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap(),
+        ]
+        .spacing(10)
+        .into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loaded_imported_and_new_variables_have_independent_rows() {
+        let mut view = EnvironmentManagerView::new(vec![Environment {
+            id: 1,
+            name: "Development".to_owned(),
+            variables: vec![("token".to_owned(), "existing".to_owned())],
+            secret_keys: vec!["token".to_owned()],
+            default_endpoint: None,
+        }]);
+        view.update(Message::SelectEnvironment(1));
+        view.update(Message::UpdateVariables(vec![(
+            "region".to_owned(),
+            "imported".to_owned(),
+        )]));
+        view.update(Message::VariablesEditor(
+            key_value_editor::Message::AddEntry,
+        ));
+
+        let entries = &view.variables_editor.entries;
+        assert!(entries[0].secret);
+        let new_id = entries[2].id;
+        view.update(Message::VariablesEditor(
+            key_value_editor::Message::EntryValueChanged(new_id, "new".to_owned()),
+        ));
+        let entries = &view.variables_editor.entries;
+        assert_eq!(entries[0].value, "existing");
+        assert_eq!(entries[1].value, "imported");
+        assert_eq!(entries[2].value, "new");
     }
 }

@@ -65,6 +65,7 @@ pub enum Message {
     ExportCollectionOpenApiData(()),
     RunCollection(usize),
     SaveCurrentRequest,
+    SaveRequestAs,
     ToggleVariablesPanel(usize),
     AddCollectionVariable(usize),
     RemoveCollectionVariable(usize, usize),
@@ -291,7 +292,7 @@ impl CollectionView {
             Message::ExportCollectionOpenApi(_) => None,
             Message::ExportCollectionOpenApiData(_) => None,
             Message::RunCollection(_) => None,
-            Message::SaveCurrentRequest => None,
+            Message::SaveCurrentRequest | Message::SaveRequestAs => None,
             Message::LoadRequest(req_id) => {
                 self.selected_item = Some(TreeItemId::Request(req_id));
                 Some(req_id)
@@ -487,7 +488,7 @@ impl CollectionView {
         // ── Import buttons row ──
         let import_row = row![
             button(
-                row![lucide::upload().size(12), text(" Postman").size(11)]
+                row![lucide::upload().size(12), text(" Collection").size(11)]
                     .spacing(4)
                     .align_y(Alignment::Center)
             )
@@ -531,16 +532,19 @@ impl CollectionView {
 
         // ── Header ──
         let header = column![
-            row![text("Collections").size(15).color(c.text_primary),]
-                .spacing(8)
-                .align_y(Alignment::Center),
             row![
+                text("Collections")
+                    .size(15)
+                    .font(theme::heading_font())
+                    .color(c.text_primary),
+                iced::widget::Space::new().width(Length::Fill),
                 button(row![lucide::plus().size(12), text(" New").size(11)].spacing(3),)
                     .padding(Padding::from([4, 10]))
-                    .style(iced::widget::button::primary)
+                    .style(theme::action_button)
                     .on_press(Message::CreateCollection),
             ]
-            .spacing(4),
+            .spacing(8)
+            .align_y(Alignment::Center),
             import_row,
         ]
         .spacing(6);
@@ -570,7 +574,7 @@ impl CollectionView {
             );
 
         let save_button: Element<'_, Message, Theme, Renderer> =
-            button(row![lucide::save().size(12), text(" Save Request").size(11)].spacing(4))
+            button(row![lucide::save().size(12), text(" Save").size(11)].spacing(4))
                 .padding(Padding::from([5, 10]))
                 .style(move |_theme, _status| button::Style {
                     background: Some(iced::Background::Color(c.bg_light)),
@@ -588,6 +592,14 @@ impl CollectionView {
                     Some(Message::SaveCurrentRequest)
                 })
                 .into();
+
+        let save_button: Element<'_, Message, Theme, Renderer> = row![
+            save_button,
+            button(text("Save As").size(11))
+                .on_press_maybe(self.selected_item.as_ref().map(|_| Message::SaveRequestAs)),
+        ]
+        .spacing(6)
+        .into();
 
         let mut tree = column![].spacing(1);
 

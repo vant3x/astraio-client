@@ -2,33 +2,51 @@ use super::{HttpRequestView, Message};
 use crate::http_client::snippets::SnippetFormat;
 use crate::ui::theme;
 use iced::widget::{button, column, container, pick_list, row, rule, scrollable, text, text_input};
-use iced::{Element, Length, Theme};
+use iced::{highlighter, Element, Font, Length, Theme};
 use iced_fonts::lucide;
 
 impl HttpRequestView {
-    pub(super) fn create_snippets_panel(&self) -> Element<'_, Message, Theme, iced::Renderer> {
+    pub(super) fn create_snippets_panel(
+        &self,
+        highlight: highlighter::Theme,
+    ) -> Element<'_, Message, Theme, iced::Renderer> {
         let format_selector = pick_list(
             &SnippetFormat::ALL[..],
             Some(self.snippet_format),
             Message::SnippetFormatSelected,
         )
-        .padding(8);
+        .text_size(13)
+        .padding([7, 8])
+        .style(theme::picker);
 
-        let import_btn = button(row![lucide::download().size(12), text(" Import cURL")].spacing(4))
-            .on_press(Message::ImportCurlToggle);
+        let import_btn = button(
+            row![lucide::download().size(12), text("Import cURL").size(12)]
+                .spacing(5)
+                .align_y(iced::Alignment::Center),
+        )
+        .padding([7, 8])
+        .style(theme::selectable_button(self.show_import_curl))
+        .on_press(Message::ImportCurlToggle);
 
-        let close_button = button(lucide::x().size(14))
-            .on_press(Message::HideSnippets)
-            .width(Length::Fixed(35.0));
+        let close_button = button(
+            row![lucide::x().size(14), text("Close").size(12)]
+                .spacing(5)
+                .align_y(iced::Alignment::Center),
+        )
+        .padding([6, 8])
+        .style(theme::secondary_button)
+        .on_press(Message::HideSnippets);
 
         let header = row![
-            text("Code").size(16),
-            format_selector,
-            import_btn,
+            text("Code").size(15).font(theme::heading_font()),
+            iced::widget::Space::new().width(Length::Fill),
             close_button,
         ]
-        .spacing(10)
+        .spacing(8)
         .align_y(iced::Alignment::Center);
+        let actions = row![format_selector, import_btn]
+            .spacing(8)
+            .align_y(iced::Alignment::Center);
 
         let content: Element<Message> = if self.show_import_curl {
             let curl_input = text_input("Paste cURL command here...", &self.import_curl_input)
@@ -107,24 +125,42 @@ impl HttpRequestView {
             };
 
             let editor = iced::widget::text_editor(&self.snippet_content)
-                .highlight(syntax, self.highlighter_theme)
-                .height(Length::Fill);
+                .highlight(syntax, highlight)
+                .font(Font::MONOSPACE)
+                .size(13)
+                .padding(10)
+                .style(theme::code_editor(highlight));
 
-            let copy_button = button(row![lucide::copy().size(14), text(" Copy")].spacing(4))
-                .on_press(Message::CopySnippet);
+            let copy_button = button(
+                row![lucide::copy().size(14), text("Copy code").size(13)]
+                    .spacing(6)
+                    .align_y(iced::Alignment::Center),
+            )
+            .padding([7, 9])
+            .style(theme::secondary_button)
+            .on_press(Message::CopySnippet);
 
-            column![scrollable(editor).height(Length::Fill), copy_button,]
-                .spacing(8)
-                .into()
+            column![
+                container(scrollable(editor)).height(Length::Fill),
+                copy_button,
+            ]
+            .spacing(8)
+            .into()
         };
 
         container(
-            column![header, rule::horizontal(5), content,]
-                .spacing(10)
-                .padding(10),
+            column![
+                header,
+                rule::horizontal(1).style(theme::divider),
+                actions,
+                content,
+            ]
+            .spacing(10)
+            .padding(10),
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .style(theme::surface)
         .into()
     }
 }

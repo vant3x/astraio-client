@@ -1,50 +1,72 @@
 use crate::ai::context::MAX_HISTORY_MESSAGES;
 use crate::ai::types::{AiChatMessage, AiChatRequest, AiProviderConfig, AiRole};
+use crate::ai::{provider::AiProviderAdapter, service};
 use crate::ui::app::AstraioApp;
 use crate::ui::message::Message;
+use crate::ui::message::{Protocol, View};
 use crate::ui::views::ai_chat_view;
+use iced::widget::{operation, text_editor};
 use iced::Task;
+use std::sync::Arc;
 
 pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> Task<Message> {
     match message {
-        ai_chat_view::Message::InputChanged(text) => {
-            app.ai_view.input = text;
+        ai_chat_view::Message::EditPrompt(action) => {
+            app.ai_view.input.perform(action);
             Task::none()
         }
         ai_chat_view::Message::SendMessage => handle_send(app),
         ai_chat_view::Message::StopStreaming => {
             app.ai_stream.clear();
-            app.ai_view.finish_streaming();
-            Task::none()
-        }
-        ai_chat_view::Message::ReceiveStreamStart => {
-            app.ai_view.start_streaming();
+            app.ai_view.finish_streaming(true);
             Task::none()
         }
         ai_chat_view::Message::ReceiveStreamChunk(chunk) => {
             app.ai_view.append_stream_chunk(&chunk);
-            Task::none()
+            follow_chat(app)
         }
         ai_chat_view::Message::ReceiveUsage(usage) => {
             app.ai_view.set_usage(usage);
             Task::none()
         }
         ai_chat_view::Message::ReceiveStreamEnd => {
-            app.ai_view.finish_streaming();
-            Task::none()
+            if app
+                .ai_view
+                .messages
+                .last()
+                .is_some_and(|message| message.content.is_empty())
+            {
+                finish_with_error(app, "The provider returned no text. Try a different model or increase Max tokens in Settings.".into());
+            } else {
+                app.ai_view.finish_streaming(false);
+            }
+            follow_chat(app)
         }
-        ai_chat_view::Message::ReceiveError(err) => {
-            app.ai_view.finish_streaming();
-            app.ai_view.error_message = Some(err.clone());
-            app.ai_view
-                .add_message(AiRole::Assistant, format!("Error: {err}"), 0);
-            Task::none()
+        ai_chat_view::Message::ReceiveError(error) => {
+            finish_with_error(app, actionable_ai_error(&error));
+            follow_chat(app)
         }
         ai_chat_view::Message::ProviderSelected(provider) => {
+            if app.ai_view.selected_provider_type == provider {
+                return Task::none();
+            }
+            invalidate_settings_task(app);
+            app.ai_view.editing_api_key.clear();
             app.ai_view.selected_provider_type = provider.clone();
             app.ai_view.editing_base_url = provider.default_base_url().to_string();
             app.ai_view.editing_model = provider.default_model().to_string();
             app.ai_view.editing_provider_name = provider.to_string();
+            app.ai_view.api_key_saved = app
+                .ai_view
+                .editing_provider_id
+                .and_then(|id| {
+                    app.ai_view
+                        .providers
+                        .iter()
+                        .find(|config| config.id == Some(id) && config.provider == provider)
+                })
+                .is_some_and(|config| saved_api_key(app, config).ok().flatten().is_some());
+            app.ai_view.provider_test_status = None;
             app.ai_view.available_models = provider
                 .known_models()
                 .iter()
@@ -55,19 +77,53 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
         ai_chat_view::Message::ActiveProviderSelected(option) => {
             if option.index < app.ai_view.providers.len() {
                 app.ai_view.active_provider_index = Some(option.index);
+                app.ai_view.error_message = None;
             }
             Task::none()
         }
         ai_chat_view::Message::ModelChanged(model) => {
+            invalidate_settings_task(app);
             app.ai_view.editing_model = model;
+            app.ai_view.provider_test_status = None;
             Task::none()
         }
-        ai_chat_view::Message::ApiKeyChanged(key) => {
+        ai_chat_view::Message::ApiKeyChanged(ai_chat_view::ApiKeyInput(key)) => {
+            invalidate_settings_task(app);
             app.ai_view.editing_api_key = key;
+            app.ai_view.provider_test_status = None;
+            Task::none()
+        }
+        ai_chat_view::Message::PasteApiKey if in_provider_settings(app) => {
+            let revision = app.ai_view.settings_revision;
+            iced::clipboard::read().map(move |text| {
+                Message::AiMsg(ai_chat_view::Message::ApiKeyPasted(
+                    revision,
+                    text.map(ai_chat_view::ApiKeyInput),
+                ))
+            })
+        }
+        ai_chat_view::Message::ApiKeyPasted(revision, text)
+            if in_provider_settings(app) && revision == app.ai_view.settings_revision =>
+        {
+            let Some(key) = text.as_ref().and_then(|text| clipboard_api_key(&text.0)) else {
+                app.toast_manager
+                    .warning("Copy a single-line API key to the clipboard and try again.");
+                return Task::none();
+            };
+            invalidate_settings_task(app);
+            app.ai_view.editing_api_key = key.to_owned();
+            app.ai_view.provider_test_status = None;
+            operation::focus(ai_chat_view::API_KEY_INPUT_ID).chain(operation::move_cursor_to_end(
+                ai_chat_view::API_KEY_INPUT_ID,
+            ))
+        }
+        ai_chat_view::Message::PasteApiKey | ai_chat_view::Message::ApiKeyPasted(..) => {
             Task::none()
         }
         ai_chat_view::Message::BaseUrlChanged(url) => {
+            invalidate_settings_task(app);
             app.ai_view.editing_base_url = url;
+            app.ai_view.provider_test_status = None;
             Task::none()
         }
         ai_chat_view::Message::ProviderNameChanged(name) => {
@@ -75,20 +131,38 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
             Task::none()
         }
         ai_chat_view::Message::MaxTokensChanged(value) => {
+            invalidate_settings_task(app);
             app.ai_view.editing_max_tokens = value;
+            app.ai_view.provider_test_status = None;
             Task::none()
         }
         ai_chat_view::Message::TemperatureChanged(value) => {
+            invalidate_settings_task(app);
             app.ai_view.editing_temperature = value;
+            app.ai_view.provider_test_status = None;
             Task::none()
         }
         ai_chat_view::Message::FetchModels => handle_fetch_models(app),
-        ai_chat_view::Message::ModelsFetched(result) => {
+        ai_chat_view::Message::ModelsFetched(revision, result) => {
+            if revision != app.ai_view.settings_revision {
+                return Task::none();
+            }
             app.ai_view.is_fetching_models = false;
+            app.ai_view.settings_task = None;
             match result {
                 Ok(models) if !models.is_empty() => {
-                    if app.ai_view.editing_model.trim().is_empty() {
-                        app.ai_view.editing_model = models[0].clone();
+                    let current = &app.ai_view.editing_model;
+                    if current.is_empty()
+                        || (current == app.ai_view.selected_provider_type.default_model()
+                            && !models.contains(current))
+                    {
+                        let preferred = app
+                            .ai_view
+                            .selected_provider_type
+                            .known_models()
+                            .iter()
+                            .find_map(|known| models.iter().find(|model| model == known));
+                        app.ai_view.editing_model = preferred.unwrap_or(&models[0]).clone();
                     }
                     let count = models.len();
                     app.ai_view.available_models = models;
@@ -98,14 +172,44 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
                     app.toast_manager.warning("The provider returned no models");
                 }
                 Err(error) => {
-                    app.toast_manager
-                        .error(format!("Could not fetch models: {error}"));
+                    app.toast_manager.error(format!(
+                        "Could not fetch models: {}",
+                        actionable_ai_error(&error)
+                    ));
                 }
+            }
+            Task::none()
+        }
+        ai_chat_view::Message::CancelFetchModels => {
+            if app.ai_view.is_fetching_models {
+                invalidate_settings_task(app);
+            }
+            Task::none()
+        }
+        ai_chat_view::Message::TestProviderConnection => handle_test_provider_connection(app),
+        ai_chat_view::Message::ProviderConnectionFinished(revision, result) => {
+            if revision != app.ai_view.settings_revision {
+                return Task::none();
+            }
+            app.ai_view.is_testing_provider = false;
+            app.ai_view.settings_task = None;
+            let result = result.map_err(|error| actionable_ai_error(&error));
+            app.ai_view.provider_test_status = Some(result.clone());
+            match result {
+                Ok(()) => app.toast_manager.success("Connection test succeeded"),
+                Err(error) => app.toast_manager.error(error),
             }
             Task::none()
         }
         ai_chat_view::Message::ToggleSettings => {
             app.ai_view.show_settings = !app.ai_view.show_settings;
+            if !app.ai_view.show_settings {
+                reset_provider_form(app);
+            }
+            Task::none()
+        }
+        ai_chat_view::Message::BackToMainApp => {
+            app.active_protocol = Protocol::Http;
             Task::none()
         }
         ai_chat_view::Message::SaveProviderConfig => handle_save_provider(app),
@@ -114,6 +218,8 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
                 return Task::none();
             };
 
+            invalidate_settings_task(app);
+            app.ai_view.deleting_provider_id = None;
             app.ai_view.editing_provider_id = config.id;
             app.ai_view.selected_provider_type = config.provider.clone();
             app.ai_view.editing_provider_name = config.name.clone();
@@ -122,6 +228,9 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
             app.ai_view.editing_max_tokens = config.max_tokens.to_string();
             app.ai_view.editing_temperature = config.temperature.to_string();
             app.ai_view.editing_api_key.clear();
+            let key = saved_api_key(app, &config);
+            app.ai_view.api_key_saved = key.as_ref().is_ok_and(|key| key.is_some());
+            app.ai_view.provider_test_status = key.err().map(Err);
             app.ai_view.available_models = config
                 .provider
                 .known_models()
@@ -135,120 +244,93 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
             reset_provider_form(app);
             Task::none()
         }
-        ai_chat_view::Message::SetDefaultProvider(idx) => {
-            if idx >= app.ai_view.providers.len() {
-                return Task::none();
-            }
-            for (i, config) in app.ai_view.providers.iter_mut().enumerate() {
-                config.is_default = i == idx;
-            }
-            // "Default" is what gets selected on the next launch, so make it
-            // the active provider too instead of leaving the chat on another
-            // provider until restart.
-            app.ai_view.active_provider_index = Some(idx);
-            persist_providers(app);
+        ai_chat_view::Message::SetDefaultProvider(idx) => set_default_provider(app, idx),
+        ai_chat_view::Message::AskDeleteProvider(id) => {
+            app.ai_view.deleting_provider_id = Some(id);
             Task::none()
         }
-        ai_chat_view::Message::DeleteProvider(idx) => {
-            // Guard the removal: a double-click (or a stale index after a
-            // reload) would otherwise panic with "removal index out of bounds".
-            if idx >= app.ai_view.providers.len() {
-                return Task::none();
-            }
-            if let Some(config) = app.ai_view.providers.get(idx) {
-                if let Some(id) = config.id {
-                    let _ = crate::persistence::database::delete_ai_provider(&app.db_conn, id);
-                }
-                if let Some(provider_type) = app.ai_view.providers.get(idx) {
-                    let _ = app.secret_store.delete_secret(
-                        "ai",
-                        &format!("{}_{}", provider_type.provider, provider_type.name),
-                        "api_key",
-                    );
-                }
-            }
-            app.ai_view.providers.remove(idx);
-
-            if app.ai_view.providers.is_empty() {
-                app.ai_view.active_provider_index = None;
-            } else {
-                // Deleting the default provider (or the only one) used to
-                // leave the list without any default row, so the next launch
-                // picked an arbitrary provider.
-                if !app.ai_view.providers.iter().any(|config| config.is_default) {
-                    if let Some(first) = app.ai_view.providers.first_mut() {
-                        first.is_default = true;
-                    }
-                    persist_providers(app);
-                }
-
-                if app.ai_view.active_provider_index == Some(idx)
-                    || app
-                        .ai_view
-                        .active_provider_index
-                        .is_none_or(|active| active >= app.ai_view.providers.len())
-                {
-                    app.ai_view.active_provider_index = app
-                        .ai_view
-                        .providers
-                        .iter()
-                        .position(|config| config.is_default)
-                        .or(Some(0));
-                } else if app
-                    .ai_view
-                    .active_provider_index
-                    .is_some_and(|active| active > idx)
-                {
-                    app.ai_view.active_provider_index =
-                        app.ai_view.active_provider_index.map(|active| active - 1);
-                }
-            }
-
-            rebuild_ai_service(app);
+        ai_chat_view::Message::CancelDeleteProvider => {
+            app.ai_view.deleting_provider_id = None;
             Task::none()
         }
+        ai_chat_view::Message::DeleteProvider(id) => delete_provider(app, id),
         ai_chat_view::Message::ClearChat => {
             app.ai_stream.clear();
-            app.ai_view.finish_streaming();
+            app.ai_view.is_streaming = false;
             app.ai_view.messages.clear();
             app.ai_view.last_usage = None;
             app.ai_view.error_message = None;
+            app.ai_view.follow_chat = true;
+            app.ai_view.auto_context = false;
+            app.ai_view.show_context_preview = false;
+            app.ai_view.context_attachment = None;
+            operation::focus(ai_chat_view::COMPOSER_ID)
+        }
+        ai_chat_view::Message::ChatScrolled(at_end) => {
+            app.ai_view.follow_chat = at_end;
             Task::none()
         }
-        ai_chat_view::Message::CopyMessage(idx) => {
-            if let Some(msg) = app.ai_view.messages.get(idx) {
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(&msg.content);
-                }
-            }
-            Task::none()
+        ai_chat_view::Message::JumpToLatest => {
+            app.ai_view.follow_chat = true;
+            follow_chat(app)
         }
-        ai_chat_view::Message::ApplyToRequest(content) => handle_apply_to_request(app, &content),
+        ai_chat_view::Message::CopyMessage(idx) => app
+            .ai_view
+            .messages
+            .get(idx)
+            .map_or_else(Task::none, |msg| {
+                iced::clipboard::write(msg.content.clone())
+            }),
+        ai_chat_view::Message::ApplyToRequest(idx) => {
+            let Some(request) = app
+                .ai_view
+                .messages
+                .get(idx)
+                .and_then(|msg| parse_http_request_from_ai(&msg.content))
+            else {
+                return Task::none();
+            };
+            open_request(app, request)
+        }
         ai_chat_view::Message::AutoContextToggled(enabled) => {
             app.ai_view.auto_context = enabled;
-            if enabled {
-                app.toast_manager
-                    .success("AI context enabled: request and environment (non-secret) shared");
-            } else {
-                app.toast_manager
-                    .info("AI context disabled: nothing from this workspace is shared");
-            }
+            app.ai_view.show_context_preview = enabled;
+            capture_context(app);
+            Task::none()
+        }
+        ai_chat_view::Message::RefreshContext => {
+            app.ai_view.show_context_preview = app.ai_view.auto_context;
+            capture_context(app);
+            Task::none()
+        }
+        ai_chat_view::Message::ToggleContextPreview => {
+            app.ai_view.show_context_preview = !app.ai_view.show_context_preview;
+            Task::none()
+        }
+        ai_chat_view::Message::ContextUrlToggled(enabled) => {
+            app.ai_view.context_include_url = enabled;
+            capture_context(app);
+            Task::none()
+        }
+        ai_chat_view::Message::ContextHeadersToggled(enabled) => {
+            app.ai_view.context_include_headers = enabled;
+            capture_context(app);
+            Task::none()
+        }
+        ai_chat_view::Message::ContextBodiesToggled(enabled) => {
+            app.ai_view.context_include_bodies = enabled;
+            capture_context(app);
+            Task::none()
+        }
+        ai_chat_view::Message::ContextEnvironmentToggled(enabled) => {
+            app.ai_view.context_include_environment = enabled;
+            capture_context(app);
             Task::none()
         }
         ai_chat_view::Message::SystemPromptChanged(prompt) => {
             app.ai_view.system_prompt = prompt;
             Task::none()
         }
-        ai_chat_view::Message::NewConversation => {
-            app.ai_stream.clear();
-            app.ai_view.finish_streaming();
-            app.ai_view.messages.clear();
-            app.ai_view.last_usage = None;
-            app.ai_view.error_message = None;
-            Task::none()
-        }
-        ai_chat_view::Message::SelectConversation(_idx) => Task::none(),
-        ai_chat_view::Message::DeleteConversation(_idx) => Task::none(),
         ai_chat_view::Message::QuickAction(action) => handle_quick_action(app, action),
         ai_chat_view::Message::TabChanged(tab) => {
             app.ai_view.active_tab = tab;
@@ -267,182 +349,251 @@ pub fn handle_message(app: &mut AstraioApp, message: ai_chat_view::Message) -> T
             Task::none()
         }
         ai_chat_view::Message::GenerateMockData => handle_generate_mock_data(app),
-        ai_chat_view::Message::MockDataFinished(result) => {
+        ai_chat_view::Message::MockDataFinished(format, result) => {
             app.ai_view.mock_data.is_generating = false;
             match result {
                 Ok(content) => {
-                    app.ai_view.mock_data.output = strip_markdown_fences(&content);
+                    app.ai_view.mock_data.output = content;
+                    app.ai_view.mock_data.output_format = format;
                 }
-                Err(e) => {
-                    app.toast_manager
-                        .error(format!("Mock generation failed: {e}"));
-                }
+                Err(error) => app.ai_view.mock_data.error = Some(error),
             }
             Task::none()
+        }
+        ai_chat_view::Message::CopyMockData => {
+            iced::clipboard::write(app.ai_view.mock_data.output.clone())
+        }
+        ai_chat_view::Message::OpenMockAsRequest => {
+            let mock = &app.ai_view.mock_data;
+            open_request(
+                app,
+                (
+                    "POST".into(),
+                    String::new(),
+                    Some(vec![(
+                        "Content-Type".into(),
+                        mock.output_format.content_type().into(),
+                    )]),
+                    Some(mock.output.clone()),
+                ),
+            )
         }
     }
 }
 
+fn in_provider_settings(app: &AstraioApp) -> bool {
+    app.current_view == View::Main
+        && app.active_protocol == Protocol::Ai
+        && app.ai_view.show_settings
+}
+
+fn clipboard_api_key(text: &str) -> Option<&str> {
+    let key = text.trim();
+    (!key.is_empty() && !key.contains(|c: char| c.is_whitespace() || c.is_control())).then_some(key)
+}
+
+fn invalidate_settings_task(app: &mut AstraioApp) {
+    app.ai_view.settings_revision += 1;
+    if let Some(task) = app.ai_view.settings_task.take() {
+        task.abort();
+    }
+    app.ai_view.is_fetching_models = false;
+    app.ai_view.is_testing_provider = false;
+}
+
+fn follow_chat(app: &AstraioApp) -> Task<Message> {
+    if app.ai_view.follow_chat {
+        operation::snap_to_end(ai_chat_view::MESSAGES_ID)
+    } else {
+        Task::none()
+    }
+}
+
+fn finish_with_error(app: &mut AstraioApp, error: String) {
+    app.ai_view.finish_streaming(true);
+    if app.ai_view.input.text().trim().is_empty() {
+        if let Some(user) = app
+            .ai_view
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == AiRole::User)
+        {
+            app.ai_view.input = text_editor::Content::with_text(&user.content);
+        }
+    }
+    app.ai_view.error_message = Some(error);
+}
+
 fn handle_send(app: &mut AstraioApp) -> Task<Message> {
-    let input = app.ai_view.input.trim().to_string();
-    if input.is_empty() || app.ai_view.is_streaming {
+    let input = app.ai_view.input.text();
+    let input = input.trim();
+    if input.is_empty()
+        || app.ai_view.is_streaming
+        || app.ai_view.show_settings
+        || app.ai_view.active_tab != ai_chat_view::AiTab::Chat
+    {
         return Task::none();
     }
 
-    // Build history *before* adding the new bubble. Otherwise the current
-    // prompt appears twice: once from the history and once as `user_prompt`.
-    let history = build_history(&app.ai_view.messages);
-    let system_prompt = app.ai_view.system_prompt.clone();
-
-    app.ai_view.input.clear();
-    app.ai_view.add_message(AiRole::User, input.clone(), 0);
-
-    let Some(config) = get_active_provider_config(app).cloned() else {
-        app.ai_view.add_message(
-            AiRole::Assistant,
-            "No AI provider configured. Open Settings to add one.".to_string(),
-            0,
-        );
-        return Task::none();
+    let (config, adapter) = match active_provider(app) {
+        Ok(provider) => provider,
+        Err(error) => {
+            app.ai_view.error_message = Some(error);
+            return Task::none();
+        }
     };
 
-    if !provider_has_api_key(app, &config) {
-        app.ai_view.add_message(
-            AiRole::Assistant,
-            format!(
-                "No API key configured for {}. Open Settings and add one.",
-                config.name
-            ),
-            0,
-        );
-        return Task::none();
-    }
-
-    let context = build_context(app).unwrap_or_default();
-    let messages = context.build_messages(Some(&system_prompt), &input, &history);
+    let history = build_history(&app.ai_view.messages);
+    let empty = crate::ai::context::AiContext::new();
+    let context = app
+        .ai_view
+        .context_attachment
+        .as_ref()
+        .map_or(&empty, |attachment| &attachment.context);
+    let messages = context.build_messages(Some(&app.ai_view.system_prompt), input, &history);
+    app.ai_view.input = text_editor::Content::new();
+    app.ai_view.add_message(AiRole::User, input.to_owned(), 0);
+    app.ai_view.start_streaming();
+    app.ai_view.follow_chat = true;
 
     let request = AiChatRequest {
-        model: config.model.clone(),
+        model: config.model,
         messages,
         max_tokens: Some(config.max_tokens),
         temperature: Some(config.temperature),
         stream: true,
     };
-
-    let provider_config = config;
-    let ai_service = app.ai_service.clone();
     let stream_id = app.ai_stream.begin();
 
-    app.ai_view.start_streaming();
-
-    Task::perform(
-        async move {
-            // Clone the adapter under the lock, then release it before the
-            // network call. Holding the service mutex for the whole response
-            // blocked mock generation, settings and every other AI action.
-            let adapter = {
-                let service = ai_service.lock().await;
-                service.adapter_for(&provider_config)
-            }
-            .ok_or_else(|| {
-                "Provider is not registered. Open Settings and save it again.".to_string()
-            })?;
-
-            adapter
-                .chat_stream(request)
-                .await
-                .map(|rx| (stream_id, rx))
-                .map_err(|e| e.to_string())
-        },
+    let (task, handle) = Task::perform(
+        async move { adapter.chat_stream(request).await },
         move |result| match result {
-            Ok((stream_id, rx)) => {
+            Ok(rx) => {
                 let wrapped = std::sync::Arc::new(tokio::sync::Mutex::new(Some(rx)));
                 Message::AiStreamReady(stream_id, wrapped)
             }
-            Err(e) => Message::AiStreamUpdate(stream_id, ai_chat_view::Message::ReceiveError(e)),
+            Err(error) => Message::AiStreamUpdate(
+                stream_id,
+                ai_chat_view::Message::ReceiveError(error.to_string()),
+            ),
         },
     )
+    .abortable();
+    app.ai_stream.connection_task = Some(handle);
+    Task::batch([
+        task,
+        follow_chat(app),
+        operation::focus(ai_chat_view::COMPOSER_ID),
+    ])
+}
+
+pub(super) fn explain_http_response(app: &mut AstraioApp, index: usize) -> Task<Message> {
+    app.active_request_tab_index = index;
+    app.active_protocol = Protocol::Ai;
+    app.current_view = View::Main;
+    if app.ai_view.show_settings {
+        reset_provider_form(app);
+        app.ai_view.show_settings = false;
+    }
+    app.ai_view.active_tab = ai_chat_view::AiTab::Chat;
+    attach_response_context(app);
+    set_prompt_if_empty(
+        app,
+        "Explain the latest HTTP response and suggest next steps.",
+    );
+    operation::focus(ai_chat_view::COMPOSER_ID)
+}
+
+fn attach_response_context(app: &mut AstraioApp) {
+    app.ai_view.auto_context = true;
+    app.ai_view.context_include_bodies = true;
+    app.ai_view.show_context_preview = true;
+    capture_context(app);
+}
+
+fn set_prompt_if_empty(app: &mut AstraioApp, prompt: &str) {
+    if app.ai_view.input.text().trim().is_empty() {
+        app.ai_view.input = text_editor::Content::with_text(prompt);
+        app.ai_view
+            .input
+            .perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+    }
 }
 
 fn handle_quick_action(app: &mut AstraioApp, action: ai_chat_view::QuickAction) -> Task<Message> {
-    let prompt = match &action {
-        ai_chat_view::QuickAction::GenerateRequest => {
-            let prefix = action.prompt_prefix();
-            let context_hint = if app.ai_view.auto_context {
-                if let Some(req) = app.request_tabs.get(app.active_request_tab_index) {
-                    if !req.url_input.is_empty() {
-                        format!(" for URL: {}", req.url_input)
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    String::new()
-                }
-            } else {
-                String::new()
-            };
-            format!("{prefix}{context_hint}")
-        }
-        ai_chat_view::QuickAction::ExplainResponse => {
-            let prefix = action.prompt_prefix();
-            if app.ai_view.auto_context {
-                format!("{prefix}Check the current response tab for details.")
-            } else {
-                format!("{prefix}I will paste the response below.")
-            }
-        }
-        ai_chat_view::QuickAction::GenerateScript => {
-            let prefix = action.prompt_prefix();
-            format!("{prefix}Generate variables, set headers, or validate the response.")
-        }
-        ai_chat_view::QuickAction::GenerateMockData => {
-            if app.ai_view.mock_data.description.is_empty() {
-                "Generate 5 realistic user records with id, name, email, avatar_url, created_at, and status fields".to_string()
-            } else {
-                format!(
-                    "Generate {} mock data records in {} format: {}",
-                    app.ai_view.mock_data.count,
-                    app.ai_view.mock_data.format,
-                    app.ai_view.mock_data.description
-                )
-            }
-        }
-        ai_chat_view::QuickAction::DebugError => {
-            let prefix = action.prompt_prefix();
-            format!("{prefix}I'm getting an unexpected error from my API.")
-        }
-        ai_chat_view::QuickAction::TransformFormat => {
-            let prefix = action.prompt_prefix();
-            format!("{prefix}Convert between JSON, CSV, and XML formats.")
-        }
-    };
+    use ai_chat_view::QuickAction;
+    let has_response = app
+        .request_tabs
+        .get(app.active_request_tab_index)
+        .is_some_and(|tab| tab.last_response.is_some());
 
-    app.ai_view.input = prompt;
-    handle_send(app)
+    let prompt = match action {
+        QuickAction::GenerateRequest => "Generate an HTTP request for ",
+        QuickAction::ExplainResponse if has_response => {
+            attach_response_context(app);
+            "Explain the latest HTTP response and suggest next steps."
+        }
+        QuickAction::ExplainResponse => "Explain this HTTP response:\n",
+        QuickAction::GenerateScript => "Generate a pre-request JavaScript script that ",
+        QuickAction::GenerateMockData => {
+            app.ai_view.active_tab = ai_chat_view::AiTab::MockData;
+            return Task::none();
+        }
+        QuickAction::DebugError if has_response => {
+            attach_response_context(app);
+            "Help me debug the latest HTTP response. What should I check first?"
+        }
+        QuickAction::DebugError => "Help me debug this API error:\n",
+    };
+    set_prompt_if_empty(app, prompt);
+    operation::focus(ai_chat_view::COMPOSER_ID)
 }
 
-fn handle_apply_to_request(app: &mut AstraioApp, content: &str) -> Task<Message> {
-    let Some((method, url, headers, body)) = parse_http_request_from_ai(content) else {
-        return Task::none();
+fn open_request(
+    app: &mut AstraioApp,
+    (method, url, headers, body): ParsedRequest,
+) -> Task<Message> {
+    use crate::ui::views::http_request_view::{
+        ContentType, HttpRequestView, Message as HttpMessage, TabId,
     };
-
-    if let Some(tab) = app.request_tabs.get_mut(app.active_request_tab_index) {
-        tab.method = method;
-        tab.url_input = url;
-
-        if let Some(headers) = headers {
-            tab.headers_editor.set_pairs(headers);
+    let mut tab = HttpRequestView {
+        method,
+        request_config: app.global_config.request_config.clone(),
+        highlighter_theme: app.app_settings_view.highlighter_theme,
+        sessions: crate::persistence::database::load_sessions(&app.db_conn).unwrap_or_default(),
+        ..Default::default()
+    };
+    tab.update(HttpMessage::UrlInputChanged(url));
+    if let Some(headers) = headers {
+        if let Some((_, mime)) = headers
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case("content-type"))
+        {
+            let mime = mime.to_ascii_lowercase();
+            tab.request_content_type = if mime.contains("json") {
+                ContentType::Json
+            } else if mime.contains("xml") {
+                ContentType::Xml
+            } else if mime.starts_with("text/html") {
+                ContentType::Html
+            } else {
+                ContentType::Text
+            };
         }
-
-        if let Some(body) = body {
-            tab.body_input = iced::widget::text_editor::Content::with_text(&body);
-            tab.body_type = crate::ui::views::http_request_view::BodyType::Text;
-        }
-
-        app.toast_manager.success("Request applied from AI");
+        tab.headers_editor.set_pairs(headers);
     }
-
-    Task::none()
+    if let Some(body) = body {
+        tab.body_input = text_editor::Content::with_text(&body);
+        tab.active_tab = TabId::Body;
+    }
+    app.request_tabs.push(tab);
+    app.active_request_tab_index = app.request_tabs.len() - 1;
+    app.active_protocol = Protocol::Http;
+    app.current_view = View::Main;
+    app.sync_cookie_data_to_tabs();
+    app.toast_manager.success("Opened a new request draft");
+    operation::snap_to_end(super::super::view_render::REQUEST_TABS_SCROLL)
 }
 
 type ParsedRequest = (
@@ -452,58 +603,63 @@ type ParsedRequest = (
     Option<String>,
 );
 
-fn parse_http_request_from_ai(content: &str) -> Option<ParsedRequest> {
-    let mut method = String::new();
-    let mut url = String::new();
+pub(crate) fn parse_http_request_from_ai(content: &str) -> Option<ParsedRequest> {
+    let mut lines = content.lines();
+    let (method, url, fenced) = loop {
+        let line = lines.next()?.trim();
+        if matches!(line, "```http" | "```https" | "```") {
+            let mut block = lines
+                .by_ref()
+                .take_while(|line| !line.trim().starts_with("```"));
+            let first = block.find(|line| !line.trim().is_empty());
+            if let Some((method, url)) = first.and_then(|line| parse_request_line(line.trim())) {
+                return Some(parse_request_body(method, url, block));
+            }
+            block.for_each(drop);
+        } else if line.starts_with("```") {
+            lines
+                .by_ref()
+                .take_while(|line| !line.trim().starts_with("```"))
+                .for_each(drop);
+        } else if let Some((method, url)) = parse_request_line(line) {
+            break (
+                method,
+                url,
+                lines.take_while(|line| !line.trim().starts_with("```")),
+            );
+        }
+    };
+    Some(parse_request_body(method, url, fenced))
+}
+
+fn parse_request_body<'a>(
+    method: String,
+    url: String,
+    lines: impl Iterator<Item = &'a str>,
+) -> ParsedRequest {
     let mut headers = Vec::new();
-    let mut body_lines = Vec::new();
+    let mut body = Vec::new();
     let mut in_body = false;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-
-        if trimmed.starts_with("```") {
-            continue;
-        }
-
-        if method.is_empty() {
-            if let Some((parsed_method, parsed_url)) = parse_request_line(trimmed) {
-                method = parsed_method;
-                url = parsed_url;
-            }
-            continue;
-        }
-
+    for line in lines {
         if in_body {
-            body_lines.push(line.to_string());
-            continue;
-        }
-
-        if trimmed.is_empty() {
-            if !headers.is_empty() {
-                in_body = true;
-            }
-            continue;
-        }
-
-        if let Some((key, value)) = parse_header_line(trimmed) {
-            headers.push((key, value));
+            body.push(line);
+        } else if line.trim().is_empty() {
+            in_body = true;
+        } else if let Some(header) = parse_header_line(line) {
+            headers.push(header);
         } else {
             in_body = true;
-            body_lines.push(line.to_string());
+            body.push(line);
         }
     }
-
-    if method.is_empty() || url.is_empty() {
-        return None;
-    }
-
-    let headers = (!headers.is_empty()).then_some(headers);
-    let body = body_lines.join("\n");
+    let body = body.join("\n");
     let body = body.trim_end();
-    let body = (!body.is_empty()).then(|| body.to_string());
-
-    Some((method, url, headers, body))
+    (
+        method,
+        url,
+        (!headers.is_empty()).then_some(headers),
+        (!body.is_empty()).then(|| body.to_owned()),
+    )
 }
 
 fn parse_request_line(line: &str) -> Option<(String, String)> {
@@ -512,93 +668,161 @@ fn parse_request_line(line: &str) -> Option<(String, String)> {
 
     if !matches!(
         method.as_str(),
-        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS"
+        "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "HEAD" | "OPTIONS" | "TRACE"
     ) {
         return None;
     }
 
     let url = parts.next()?;
-    if url.is_empty() || url.starts_with("HTTP/") {
+    if parts.next().is_some_and(|version| {
+        !matches!(
+            version,
+            "HTTP/1.0" | "HTTP/1.1" | "HTTP/2" | "HTTP/2.0" | "HTTP/3"
+        )
+    }) || parts.next().is_some()
+    {
         return None;
     }
-
-    Some((method, url.to_string()))
+    let parsed = reqwest::Url::parse(url).ok()?;
+    matches!(parsed.scheme(), "http" | "https").then(|| (method, url.to_owned()))
 }
 
 fn parse_header_line(line: &str) -> Option<(String, String)> {
     let (key, value) = line.split_once(':')?;
     let key = key.trim();
 
-    if key.is_empty() || key.contains(char::is_whitespace) {
-        return None;
-    }
-
-    Some((key.to_string(), value.trim().to_string()))
+    let value = value.trim();
+    http::header::HeaderName::from_bytes(key.as_bytes()).ok()?;
+    http::header::HeaderValue::from_str(value).ok()?;
+    Some((key.to_owned(), value.to_owned()))
 }
 
-/// Builds the AI context for the next prompt.
-///
-/// Returns `None` when the user has auto-context disabled: nothing from the
-/// current request or environment is sent to the provider in that case.
+fn capture_context(app: &mut AstraioApp) {
+    app.ai_view.context_attachment = build_context(app).map(|context| {
+        let preview = context.workspace_prompt();
+        let preview = if preview.trim().is_empty() {
+            "No context is available for this tab.".into()
+        } else {
+            preview
+        };
+        ai_chat_view::ContextAttachment { context, preview }
+    });
+}
+
 fn build_context(app: &AstraioApp) -> Option<crate::ai::context::AiContext> {
+    use crate::ai::context::{secret_values_from_headers, AiContext};
+    use crate::http_client::response::BodyEncoding;
+    use crate::persistence::redact::{is_sensitive_header_name, is_sensitive_query_name};
+
     if !app.ai_view.auto_context {
         return None;
     }
-
-    let mut builder = crate::ai::context::AiContext::new();
-
+    let mut context = AiContext::new();
     if let Some(tab) = app.request_tabs.get(app.active_request_tab_index) {
-        let method: crate::http_client::request::HttpMethod = tab
-            .method
-            .parse()
-            .unwrap_or(crate::http_client::request::HttpMethod::Get);
-        builder = builder.with_request_owned(method, tab.url_input.clone());
+        context.method = Some(tab.method.clone());
+        if app.ai_view.context_include_url && !tab.url_input.trim().is_empty() {
+            context.url = Some(tab.url_input.clone());
+        }
 
-        builder.request_headers = tab
+        context.known_secrets.extend(tab.auth.secret_values());
+        context.known_secrets.extend(
+            tab.headers_editor
+                .entries
+                .iter()
+                .chain(&tab.params_editor.entries)
+                .filter(|entry| entry.secret || is_sensitive_header_name(&entry.key))
+                .map(|entry| entry.value.clone()),
+        );
+        let headers: Vec<_> = tab
             .headers_editor
             .entries
             .iter()
             .filter(|entry| !entry.key.trim().is_empty())
             .map(|entry| (entry.key.clone(), entry.value.clone()))
             .collect();
-
-        let body = tab.body_input.text();
-        if !body.trim().is_empty() {
-            builder.request_body = Some(body);
+        context
+            .known_secrets
+            .extend(secret_values_from_headers(&headers));
+        if app.ai_view.context_include_headers {
+            context.request_headers = tab
+                .headers_editor
+                .entries
+                .iter()
+                .filter(|entry| !entry.key.trim().is_empty())
+                .map(|entry| {
+                    (
+                        entry.key.clone(),
+                        if entry.secret {
+                            "__redacted__".into()
+                        } else {
+                            entry.value.clone()
+                        },
+                    )
+                })
+                .collect();
         }
 
+        if app.ai_view.context_include_bodies
+            && tab.body_type == crate::ui::views::http_request_view::BodyType::Text
+        {
+            context.request_body = Some(tab.body_input.text());
+        }
         if let Some(response) = &tab.last_response {
-            builder.response_status = Some(response.status);
-            builder.response_headers = response.headers.clone();
-            builder.response_body = Some(response.body.clone());
+            context.response_status = Some(response.status);
+            context
+                .known_secrets
+                .extend(secret_values_from_headers(&response.headers));
+            if app.ai_view.context_include_url {
+                context.response_url = Some(response.url.clone());
+            }
+            if app.ai_view.context_include_headers {
+                context.response_headers = response.headers.clone();
+            }
+            if app.ai_view.context_include_bodies && response.body_encoding == BodyEncoding::Text {
+                context.response_body = Some(response.body.clone());
+            }
         }
     }
 
     if let Some(env) = &app.active_environment {
-        // Never hand secret values to a third-party model: skip every key the
-        // user flagged as secret in the environment manager.
-        let secrets: std::collections::HashSet<&str> =
-            env.secret_keys.iter().map(String::as_str).collect();
-        let vars: Vec<(String, String)> = env
-            .variables
-            .iter()
-            .filter(|(k, _)| !secrets.contains(k.as_str()))
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-
-        if !vars.is_empty() {
-            builder = builder.with_environment_owned(env.name.clone(), vars);
+        context.known_secrets.extend(
+            env.variables
+                .iter()
+                .filter(|(key, _)| env.secret_keys.contains(key) || is_sensitive_query_name(key))
+                .map(|(_, value)| value.clone()),
+        );
+        if app.ai_view.context_include_environment {
+            let vars: Vec<_> = env
+                .variables
+                .iter()
+                .filter(|(key, _)| !env.secret_keys.contains(key) && !is_sensitive_query_name(key))
+                .cloned()
+                .collect();
+            if !vars.is_empty() {
+                context = context.with_environment_owned(env.name.clone(), vars);
+            }
         }
     }
+    for collection in &app.collection_view.collections {
+        context.known_secrets.extend(
+            collection
+                .variables
+                .iter()
+                .filter(|(key, _)| {
+                    collection.secret_keys.contains(key) || is_sensitive_query_name(key)
+                })
+                .map(|(_, value)| value.clone()),
+        );
+    }
 
-    Some(builder)
+    Some(context)
 }
 
 fn build_history(messages: &[ai_chat_view::ChatBubble]) -> Vec<AiChatMessage> {
     let mut history: Vec<_> = messages
         .iter()
         .rev()
-        .filter(|m| !m.content.is_empty() && !m.is_streaming)
+        .filter(|m| !m.content.is_empty() && !m.is_streaming && !m.interrupted)
         .take(MAX_HISTORY_MESSAGES)
         .map(|m| AiChatMessage {
             role: m.role.clone(),
@@ -609,286 +833,358 @@ fn build_history(messages: &[ai_chat_view::ChatBubble]) -> Vec<AiChatMessage> {
     history
 }
 
-fn get_active_provider_config(app: &AstraioApp) -> Option<&AiProviderConfig> {
-    app.ai_view
+pub(super) fn active_provider(
+    app: &AstraioApp,
+) -> Result<(AiProviderConfig, Arc<dyn AiProviderAdapter>), String> {
+    let config = app
+        .ai_view
         .active_provider_index
         .and_then(|idx| app.ai_view.providers.get(idx))
+        .ok_or("Add an AI provider in AI Settings.")?;
+    if !valid_provider_config(config) {
+        return Err("Review the selected provider's endpoint, model, and generation settings in AI Settings.".into());
+    }
+    let key = match saved_api_key(app, config) {
+        Ok(key) => key,
+        Err(error) if !config.provider.requires_api_key() => {
+            log::debug!("{error}");
+            None
+        }
+        Err(error) => return Err(error),
+    };
+    if config.provider.requires_api_key() && key.is_none() {
+        return Err(format!(
+            "Add an API key for {} in AI Settings.",
+            config.name
+        ));
+    }
+    Ok((
+        config.clone(),
+        service::create_adapter(config, key.as_deref()),
+    ))
 }
 
-fn provider_has_api_key(app: &AstraioApp, config: &AiProviderConfig) -> bool {
-    if !config.provider.requires_api_key() {
-        return true;
-    }
-
-    app.secret_store
-        .get_secret(
-            "ai",
-            &format!("{}_{}", config.provider, config.name),
-            "api_key",
-        )
-        .ok()
-        .flatten()
-        .is_some_and(|key| !key.trim().is_empty())
+fn saved_api_key(app: &AstraioApp, config: &AiProviderConfig) -> Result<Option<String>, String> {
+    service::load_api_key(&app.secret_store, config)
+        .map(|key| key.filter(|key| !key.trim().is_empty()))
+        .map_err(|_| {
+            format!(
+                "Could not read the API key for {} from the system keychain.",
+                config.name
+            )
+        })
 }
 
 fn is_secure_base_url(base_url: &str) -> bool {
-    match reqwest::Url::parse(base_url) {
-        Ok(url) if url.scheme() == "https" => true,
-        Ok(url) if url.scheme() == "http" => url
+    let Ok(url) = reqwest::Url::parse(base_url) else {
+        return false;
+    };
+    if !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => url
             .host_str()
-            .is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")),
+            .is_some_and(|host| matches!(host, "127.0.0.1" | "localhost" | "[::1]")),
         _ => false,
     }
 }
 
-fn handle_fetch_models(app: &mut AstraioApp) -> Task<Message> {
-    if app.ai_view.is_fetching_models {
-        return Task::none();
-    }
-
-    let provider = app.ai_view.selected_provider_type.clone();
-    let base_url = app.ai_view.editing_base_url.trim().to_string();
-    let model = app.ai_view.editing_model.trim().to_string();
-    let mut api_key = app.ai_view.editing_api_key.trim().to_string();
-
-    if base_url.is_empty() {
-        app.toast_manager
-            .error("Enter a Base URL before fetching models");
-        return Task::none();
-    }
-
-    if !is_secure_base_url(&base_url) {
-        app.toast_manager.error(
-            "Base URL must use https:// for remote hosts (the API key would be sent in plaintext).",
-        );
-        return Task::none();
-    }
-
-    if provider.requires_api_key() && api_key.is_empty() {
-        if let Some(config) = app.ai_view.editing_provider_id.and_then(|id| {
-            app.ai_view
-                .providers
-                .iter()
-                .find(|config| config.id == Some(id))
-        }) {
-            if config.provider == provider {
-                api_key = app
-                    .secret_store
-                    .get_secret(
-                        "ai",
-                        &format!("{}_{}", config.provider, config.name),
-                        "api_key",
-                    )
-                    .ok()
-                    .flatten()
-                    .unwrap_or_default();
-            }
-        }
-    }
-
-    if provider.requires_api_key() && api_key.is_empty() {
-        app.toast_manager
-            .error(format!("Enter an API key to fetch {provider} models"));
-        return Task::none();
-    }
-
-    let config = AiProviderConfig {
-        id: None,
+fn provider_endpoint_matches(provider: &crate::ai::types::AiProvider, base_url: &str) -> bool {
+    if matches!(
         provider,
-        name: app.ai_view.editing_provider_name.trim().to_string(),
+        crate::ai::types::AiProvider::Custom | crate::ai::types::AiProvider::Ollama
+    ) {
+        return true;
+    }
+    reqwest::Url::parse(provider.default_base_url())
+        .ok()
+        .zip(reqwest::Url::parse(base_url).ok())
+        .is_some_and(|(expected, actual)| expected.host_str() == actual.host_str())
+}
+
+fn valid_provider_config(config: &AiProviderConfig) -> bool {
+    !config.model.trim().is_empty()
+        && (1..=200_000).contains(&config.max_tokens)
+        && config.temperature.is_finite()
+        && (0.0..=2.0).contains(&config.temperature)
+        && is_secure_base_url(&config.base_url)
+        && (!config.provider.requires_api_key()
+            || provider_endpoint_matches(&config.provider, &config.base_url))
+}
+
+fn actionable_ai_error(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if lower.contains("401") || lower.contains("unauthorized") || lower.contains("invalid api key")
+    {
+        format!("{error}. Check the API key and confirm it belongs to this provider.")
+    } else if lower.contains("403") || lower.contains("forbidden") {
+        format!("{error}. Check key permissions, billing, and model access.")
+    } else if lower.contains("404") || lower.contains("not found") {
+        format!("{error}. Check the Base URL path and model ID; some providers require /v1.")
+    } else if lower.contains("connect") || lower.contains("dns") || lower.contains("request failed")
+    {
+        format!("{error}. Check the Base URL, network connection, proxy, and TLS certificate.")
+    } else if lower.contains("429") || lower.contains("rate limit") {
+        format!("{error}. Wait briefly, then check provider quota and rate limits.")
+    } else {
+        format!("{error}. Check Base URL, API key, model ID, and provider availability.")
+    }
+}
+
+fn editing_api_key(app: &AstraioApp) -> Result<Option<String>, String> {
+    let entered = app.ai_view.editing_api_key.trim();
+    if !entered.is_empty() {
+        return clipboard_api_key(entered)
+            .map(|key| Some(key.to_owned()))
+            .ok_or_else(|| "Enter a single-line API key without spaces.".into());
+    }
+    let provider = &app.ai_view.selected_provider_type;
+    let existing = app.ai_view.editing_provider_id.and_then(|id| {
+        app.ai_view
+            .providers
+            .iter()
+            .find(|config| config.id == Some(id) && &config.provider == provider)
+    });
+    let key = match existing {
+        Some(config) => saved_api_key(app, config)?,
+        None => None,
+    };
+    if provider.requires_api_key() && key.is_none() {
+        return Err(format!("Enter an API key for {provider}."));
+    }
+    Ok(key)
+}
+
+fn provider_form_config(app: &AstraioApp) -> Result<AiProviderConfig, String> {
+    let view = &app.ai_view;
+    let max_tokens = view
+        .editing_max_tokens
+        .trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|value| (1..=200_000).contains(value))
+        .ok_or("Max tokens must be between 1 and 200,000.")?;
+    let temperature = view
+        .editing_temperature
+        .trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|value| (0.0..=2.0).contains(value))
+        .ok_or("Temperature must be between 0 and 2.")?;
+    let mut config = provider_form_endpoint(app)?;
+    if config.model.is_empty() {
+        return Err("Enter a model ID or select a model.".into());
+    }
+    config.max_tokens = max_tokens;
+    config.temperature = temperature;
+    Ok(config)
+}
+
+fn provider_form_endpoint(app: &AstraioApp) -> Result<AiProviderConfig, String> {
+    let view = &app.ai_view;
+    let base_url = view
+        .editing_base_url
+        .trim()
+        .trim_end_matches('/')
+        .to_owned();
+    if !is_secure_base_url(&base_url) {
+        return Err("Enter an HTTPS API base URL or an HTTP localhost URL. Use the base path with no credentials, query string, or fragment.".into());
+    }
+    if !provider_endpoint_matches(&view.selected_provider_type, &base_url) {
+        return Err("Select Custom for a third-party OpenAI-compatible endpoint.".into());
+    }
+    Ok(AiProviderConfig {
+        id: view.editing_provider_id,
+        provider: view.selected_provider_type.clone(),
+        name: view.editing_provider_name.trim().into(),
         base_url,
-        model,
+        model: view.editing_model.trim().into(),
         max_tokens: 0,
         temperature: 0.0,
         is_default: false,
+    })
+}
+
+fn handle_test_provider_connection(app: &mut AstraioApp) -> Task<Message> {
+    if app.ai_view.settings_task.is_some() {
+        return Task::none();
+    }
+    let (config, api_key) = match provider_form_config(app)
+        .and_then(|config| editing_api_key(app).map(|key| (config, key)))
+    {
+        Ok(values) => values,
+        Err(error) => {
+            app.ai_view.provider_test_status = Some(Err(error));
+            return Task::none();
+        }
     };
-
-    app.ai_view.is_fetching_models = true;
-
-    Task::perform(
+    app.ai_view.is_testing_provider = true;
+    app.ai_view.provider_test_status = None;
+    let revision = app.ai_view.settings_revision;
+    let (task, handle) = Task::perform(
         async move {
-            let adapter = crate::ai::service::AiService::create_adapter(
-                &config,
-                (!api_key.is_empty()).then_some(api_key.as_str()),
-            );
-            adapter.fetch_models().await.map_err(|e| e.to_string())
+            let adapter = service::create_adapter(&config, api_key.as_deref());
+            let request = AiChatRequest {
+                model: config.model,
+                messages: vec![AiChatMessage {
+                    role: AiRole::User,
+                    content: "Reply with OK.".into(),
+                }],
+                max_tokens: Some(config.max_tokens.min(256)),
+                temperature: Some(config.temperature),
+                stream: false,
+            };
+            tokio::time::timeout(std::time::Duration::from_secs(45), adapter.chat(request))
+                .await
+                .map_err(|_| "The test request timed out".to_owned())?
+                .map(|_| ())
+                .map_err(|error| error.to_string())
         },
-        |result| Message::AiMsg(ai_chat_view::Message::ModelsFetched(result)),
+        move |result| {
+            Message::AiMsg(ai_chat_view::Message::ProviderConnectionFinished(
+                revision, result,
+            ))
+        },
     )
+    .abortable();
+    app.ai_view.settings_task = Some(handle);
+    task
+}
+
+fn handle_fetch_models(app: &mut AstraioApp) -> Task<Message> {
+    if app.ai_view.settings_task.is_some() {
+        return Task::none();
+    }
+    let (config, api_key) = match provider_form_endpoint(app)
+        .and_then(|config| editing_api_key(app).map(|key| (config, key)))
+    {
+        Ok(values) => values,
+        Err(error) => {
+            app.toast_manager.error(error);
+            return Task::none();
+        }
+    };
+    app.ai_view.is_fetching_models = true;
+    let revision = app.ai_view.settings_revision;
+    let (task, handle) = Task::perform(
+        async move {
+            let adapter = service::create_adapter(&config, api_key.as_deref());
+            tokio::time::timeout(std::time::Duration::from_secs(20), adapter.fetch_models())
+                .await
+                .map_err(|_| "Fetching models timed out after 20 seconds".to_owned())?
+                .map_err(|error| error.to_string())
+        },
+        move |result| Message::AiMsg(ai_chat_view::Message::ModelsFetched(revision, result)),
+    )
+    .abortable();
+    app.ai_view.settings_task = Some(handle);
+    task
 }
 
 fn handle_save_provider(app: &mut AstraioApp) -> Task<Message> {
-    let editing_id = app.ai_view.editing_provider_id;
-    let existing_index = editing_id.and_then(|id| {
+    match save_provider(app) {
+        Ok(()) => {}
+        Err(error) => app.toast_manager.error(error),
+    }
+    Task::none()
+}
+
+fn save_provider(app: &mut AstraioApp) -> Result<(), String> {
+    use crate::persistence::database::{insert_ai_provider, update_ai_provider};
+    let mut config = provider_form_config(app)?;
+    if config.name.is_empty() {
+        return Err("Enter a name for the provider.".into());
+    }
+    let existing_index = config.id.and_then(|id| {
         app.ai_view
             .providers
             .iter()
             .position(|config| config.id == Some(id))
     });
-    let existing = existing_index.and_then(|index| app.ai_view.providers.get(index).cloned());
-
-    let name = app.ai_view.editing_provider_name.trim().to_string();
-    let api_key = app.ai_view.editing_api_key.trim().to_string();
-    let base_url = app.ai_view.editing_base_url.trim().to_string();
-    let model = app.ai_view.editing_model.trim().to_string();
-    let provider = app.ai_view.selected_provider_type.clone();
-
-    if name.is_empty() || base_url.is_empty() || model.is_empty() {
-        app.toast_manager
-            .error("Name, Base URL, and Model are required");
-        return Task::none();
+    if app.ai_view.providers.iter().any(|other| {
+        config.id != other.id
+            && config.provider == other.provider
+            && config.name.eq_ignore_ascii_case(&other.name)
+    }) {
+        return Err("Choose a unique name for this provider.".into());
     }
+    let key = editing_api_key(app)?;
+    let existing = existing_index.map(|index| &app.ai_view.providers[index]);
+    config.is_default =
+        existing.is_some_and(|existing| existing.is_default) || app.ai_view.providers.is_empty();
 
-    let existing_has_key = existing.as_ref().is_some_and(|config| {
-        config.provider == provider
-            && app
-                .secret_store
-                .get_secret(
-                    "ai",
-                    &format!("{}_{}", config.provider, config.name),
-                    "api_key",
-                )
-                .ok()
-                .flatten()
-                .is_some_and(|key| !key.trim().is_empty())
-    });
-
-    if provider.requires_api_key() && api_key.is_empty() && !existing_has_key {
-        app.toast_manager
-            .error(format!("An API key is required for {provider}"));
-        return Task::none();
-    }
-
-    let max_tokens = app
-        .ai_view
-        .editing_max_tokens
-        .trim()
-        .parse::<u32>()
-        .unwrap_or(8192)
-        .clamp(1, 200_000);
-    let temperature = app
-        .ai_view
-        .editing_temperature
-        .trim()
-        .parse::<f32>()
-        .unwrap_or(0.7)
-        .clamp(0.0, 2.0);
-
-    if !is_secure_base_url(&base_url) {
-        app.toast_manager.error(
-            "Base URL must use https:// for remote hosts (the API key would be sent in plaintext).",
-        );
-        return Task::none();
-    }
-
-    let config = AiProviderConfig {
-        id: editing_id,
-        provider,
-        name: name.clone(),
-        base_url,
-        model,
-        max_tokens,
-        temperature,
-        is_default: existing.as_ref().is_some_and(|config| config.is_default)
-            || app.ai_view.providers.is_empty(),
+    let write_error = |error| format!("Could not save the provider: {error}");
+    let transaction = app.db_conn.unchecked_transaction().map_err(write_error)?;
+    let id = match config.id {
+        Some(id) => {
+            update_ai_provider(&transaction, id, &config).map_err(write_error)?;
+            id
+        }
+        None => insert_ai_provider(&transaction, &config).map_err(write_error)?,
     };
+    config.id = Some(id);
 
-    let new_secret_key = format!("{}_{}", config.provider, config.name);
-    let old_secret_key = existing
-        .as_ref()
-        .map(|config| format!("{}_{}", config.provider, config.name));
-
-    if !api_key.is_empty() {
-        if let Err(e) = app
-            .secret_store
-            .store_secret("ai", &new_secret_key, "api_key", &api_key)
-        {
-            app.toast_manager
-                .error(format!("Failed to store API key: {e}"));
-            return Task::none();
-        }
-
-        if old_secret_key
-            .as_deref()
-            .is_some_and(|old| old != new_secret_key)
-        {
-            let _ = app
-                .secret_store
-                .delete_secret("ai", &old_secret_key.unwrap(), "api_key");
-        }
-    } else if let (Some(old_key), Some(existing)) = (&old_secret_key, &existing) {
-        if *old_key != new_secret_key {
-            if existing.provider == config.provider && config.provider.requires_api_key() {
-                match app.secret_store.get_secret("ai", old_key, "api_key") {
-                    Ok(Some(key)) => {
-                        if let Err(e) =
-                            app.secret_store
-                                .store_secret("ai", &new_secret_key, "api_key", &key)
-                        {
-                            app.toast_manager
-                                .error(format!("Failed to move API key: {e}"));
-                            return Task::none();
-                        }
-                        let _ = app.secret_store.delete_secret("ai", old_key, "api_key");
-                    }
-                    _ => {
-                        app.toast_manager
-                            .error("The stored API key could not be read. Enter it again.");
-                        return Task::none();
-                    }
-                }
-            } else {
-                let _ = app.secret_store.delete_secret("ai", old_key, "api_key");
+    let store = &app.secret_store;
+    let key_id = service::provider_key_id(id, &config.provider);
+    let mut previous_key = None;
+    if let Some(key) = &key {
+        previous_key = store
+            .get_secret("ai", &key_id, "api_key")
+            .map_err(|_| "Could not access the system keychain.")?;
+        store
+            .store_secret("ai", &key_id, "api_key", key)
+            .map_err(|_| "Could not save the API key in the system keychain.")?;
+    }
+    if let Err(error) = transaction.commit() {
+        if key.is_some() {
+            let restored = match previous_key {
+                Some(previous) => store
+                    .store_secret("ai", &key_id, "api_key", &previous)
+                    .is_ok(),
+                None => store.delete_secret("ai", &key_id, "api_key").is_ok(),
+            };
+            if !restored {
+                return Err(
+                    "Could not save the provider or restore the previous keychain entry.".into(),
+                );
             }
         }
+        return Err(write_error(error));
     }
 
-    if let Some(id) = editing_id {
-        match crate::persistence::database::update_ai_provider(&app.db_conn, id, &config) {
-            Ok(()) => {
-                if let Some(index) = existing_index {
-                    app.ai_view.providers[index] = config;
-                }
-                reset_provider_form(app);
-                rebuild_ai_service(app);
-                app.toast_manager.success("Provider updated");
-            }
-            Err(e) => {
-                app.toast_manager
-                    .error(format!("Failed to update provider: {e}"));
-            }
-        }
+    if let Some(index) = existing_index {
+        let old = std::mem::replace(&mut app.ai_view.providers[index], config);
+        remove_unused_provider_keys(app, &old);
+        app.toast_manager.success("Provider updated");
     } else {
-        match crate::persistence::database::insert_ai_provider(&app.db_conn, &config) {
-            Ok(id) => {
-                let mut saved_config = config;
-                saved_config.id = Some(id);
-                app.ai_view.providers.push(saved_config);
-                app.ai_view.active_provider_index = Some(app.ai_view.providers.len() - 1);
-                reset_provider_form(app);
-                rebuild_ai_service(app);
-                app.toast_manager.success("Provider saved");
-            }
-            Err(e) => {
-                app.toast_manager
-                    .error(format!("Failed to save provider: {e}"));
-            }
-        }
+        app.ai_view.providers.push(config);
+        app.ai_view.active_provider_index = Some(app.ai_view.providers.len() - 1);
+        app.ai_view.show_settings = false;
+        app.toast_manager.success("Provider added");
     }
-
-    Task::none()
+    reset_provider_form(app);
+    Ok(())
 }
 
 fn reset_provider_form(app: &mut AstraioApp) {
-    let provider = app.ai_view.selected_provider_type.clone();
+    invalidate_settings_task(app);
+    let provider = &app.ai_view.selected_provider_type;
     app.ai_view.editing_provider_id = None;
+    app.ai_view.deleting_provider_id = None;
     app.ai_view.editing_api_key.clear();
-    app.ai_view.editing_provider_name.clear();
-    app.ai_view.editing_base_url = provider.default_base_url().to_string();
-    app.ai_view.editing_model = provider.default_model().to_string();
-    app.ai_view.editing_max_tokens = "8192".to_string();
-    app.ai_view.editing_temperature = "0.7".to_string();
-    app.ai_view.is_fetching_models = false;
+    app.ai_view.api_key_saved = false;
+    app.ai_view.provider_test_status = None;
+    app.ai_view.editing_provider_name = provider.to_string();
+    app.ai_view.editing_base_url = provider.default_base_url().into();
+    app.ai_view.editing_model = provider.default_model().into();
+    app.ai_view.editing_max_tokens = "8192".into();
+    app.ai_view.editing_temperature = "0.7".into();
     app.ai_view.available_models = provider
         .known_models()
         .iter()
@@ -896,26 +1192,112 @@ fn reset_provider_form(app: &mut AstraioApp) {
         .collect();
 }
 
-fn persist_providers(app: &AstraioApp) {
-    for config in &app.ai_view.providers {
-        if let Some(id) = config.id {
-            let _ = crate::persistence::database::update_ai_provider(&app.db_conn, id, config);
+fn set_default_provider(app: &mut AstraioApp, index: usize) -> Task<Message> {
+    let Some(id) = app
+        .ai_view
+        .providers
+        .get(index)
+        .and_then(|config| config.id)
+    else {
+        return Task::none();
+    };
+    match crate::persistence::database::set_default_ai_provider(&app.db_conn, id) {
+        Ok(()) => {
+            for config in &mut app.ai_view.providers {
+                config.is_default = config.id == Some(id);
+            }
+            app.ai_view.active_provider_index = Some(index);
         }
+        Err(error) => app
+            .toast_manager
+            .error(format!("Could not set the default provider: {error}")),
     }
+    Task::none()
 }
 
-fn rebuild_ai_service(app: &mut AstraioApp) {
-    let mut service = crate::ai::service::AiService::new();
-    for config in &app.ai_view.providers {
-        let secret_key = format!("{}_{}", config.provider, config.name);
-        let api_key = app
-            .secret_store
-            .get_secret("ai", &secret_key, "api_key")
-            .ok()
-            .flatten();
-        service.register_provider(config.clone(), api_key);
+fn delete_provider(app: &mut AstraioApp, id: i32) -> Task<Message> {
+    use crate::persistence::database::{delete_ai_provider, set_default_ai_provider};
+    if app.ai_view.deleting_provider_id != Some(id) {
+        return Task::none();
     }
-    app.ai_service = std::sync::Arc::new(tokio::sync::Mutex::new(service));
+    let Some(index) = app
+        .ai_view
+        .providers
+        .iter()
+        .position(|config| config.id == Some(id))
+    else {
+        app.ai_view.deleting_provider_id = None;
+        return Task::none();
+    };
+    let config = &app.ai_view.providers[index];
+    let next_default = app
+        .ai_view
+        .providers
+        .iter()
+        .enumerate()
+        .find(|(idx, _)| *idx != index)
+        .and_then(|(_, config)| config.id)
+        .filter(|_| config.is_default);
+    let result = (|| {
+        let transaction = app.db_conn.unchecked_transaction()?;
+        delete_ai_provider(&transaction, id)?;
+        if let Some(id) = next_default {
+            set_default_ai_provider(&transaction, id)?;
+        }
+        transaction.commit()
+    })();
+    if let Err(error) = result {
+        app.toast_manager
+            .error(format!("Could not delete the provider: {error}"));
+        return Task::none();
+    }
+    app.ai_view.deleting_provider_id = None;
+    let old = app.ai_view.providers.remove(index);
+    if app.ai_view.editing_provider_id == old.id {
+        reset_provider_form(app);
+    }
+    if let Some(id) = next_default {
+        for config in &mut app.ai_view.providers {
+            config.is_default = config.id == Some(id);
+        }
+    }
+    app.ai_view.active_provider_index = match app.ai_view.active_provider_index {
+        Some(active) if active < index => Some(active),
+        Some(active) if active > index => Some(active - 1),
+        _ => app
+            .ai_view
+            .providers
+            .iter()
+            .position(|config| config.is_default),
+    };
+    remove_unused_provider_keys(app, &old);
+    Task::none()
+}
+
+fn remove_unused_provider_keys(app: &mut AstraioApp, old: &AiProviderConfig) {
+    let store = &app.secret_store;
+    let current = &app.ai_view.providers;
+    let legacy = service::legacy_key_id(old);
+    if !current
+        .iter()
+        .any(|config| config.id != old.id && service::legacy_key_id(config) == legacy)
+    {
+        if let Err(error) = store.delete_secret("ai", &legacy, "api_key") {
+            log::warn!("Could not remove the legacy AI keychain entry: {error}");
+        }
+    }
+    if let Some(id) = old.id {
+        if !current
+            .iter()
+            .any(|config| config.id == Some(id) && config.provider == old.provider)
+        {
+            let key_id = service::provider_key_id(id, &old.provider);
+            if store.delete_secret("ai", &key_id, "api_key").is_err() {
+                app.toast_manager
+                    .warning("Could not remove the old API key from the system keychain.");
+            }
+        }
+    }
 }
 
 fn handle_generate_mock_data(app: &mut AstraioApp) -> Task<Message> {
@@ -924,59 +1306,69 @@ fn handle_generate_mock_data(app: &mut AstraioApp) -> Task<Message> {
         return Task::none();
     }
 
-    let count: u32 = app
+    let Some(count) = app
         .ai_view
         .mock_data
         .count
         .trim()
-        .parse()
-        .unwrap_or(5)
-        .clamp(1, 100);
-    let format = app.ai_view.mock_data.format;
-
-    let Some(config) = get_active_provider_config(app).cloned() else {
-        app.toast_manager
-            .error("No AI provider configured. Open Settings to add one.");
+        .parse::<u32>()
+        .ok()
+        .filter(|count| (1..=100).contains(count))
+    else {
+        app.ai_view.mock_data.error = Some("Enter a record count between 1 and 100.".into());
         return Task::none();
     };
-
-    if !provider_has_api_key(app, &config) {
-        app.toast_manager
-            .error("No API key configured for this AI provider.");
-        return Task::none();
-    }
-
-    let prompt = build_mock_data_prompt(count, format, &description);
+    let format = app.ai_view.mock_data.format;
+    let (config, adapter) = match active_provider(app) {
+        Ok(provider) => provider,
+        Err(error) => {
+            app.ai_view.mock_data.error = Some(error);
+            return Task::none();
+        }
+    };
     let request = AiChatRequest {
-        model: config.model.clone(),
+        model: config.model,
         messages: vec![AiChatMessage {
             role: AiRole::User,
-            content: prompt,
+            content: build_mock_data_prompt(count, format, &description),
         }],
         max_tokens: Some(config.max_tokens),
         temperature: Some(config.temperature),
         stream: false,
     };
-
-    let provider_config = config;
-    let ai_service = app.ai_service.clone();
     app.ai_view.mock_data.is_generating = true;
+    app.ai_view.mock_data.error = None;
 
     Task::perform(
         async move {
-            let adapter = {
-                let service = ai_service.lock().await;
-                service.adapter_for(&provider_config)
-            }
-            .ok_or_else(|| "Provider is not registered".to_string())?;
-
-            adapter
+            let response = adapter
                 .chat(request)
                 .await
-                .map(|response| response.content)
-                .map_err(|e| e.to_string())
+                .map_err(|error| actionable_ai_error(&error.to_string()))?;
+            let body = strip_markdown_fences(&response.content);
+            if body.is_empty() {
+                return Err("The provider returned no data. Try increasing Max tokens.".into());
+            }
+            match format {
+                ai_chat_view::MockFormat::Json => {
+                    serde_json::from_str::<serde_json::Value>(&body)
+                        .map_err(|_| "The provider returned invalid JSON. Try fewer records or increase Max tokens.")?;
+                }
+                ai_chat_view::MockFormat::Csv => {
+                    let mut reader = csv::Reader::from_reader(body.as_bytes());
+                    for record in reader.records() {
+                        record
+                            .map_err(|_| "The provider returned CSV with inconsistent columns.")?;
+                    }
+                }
+                ai_chat_view::MockFormat::Xml => {
+                    roxmltree::Document::parse(&body)
+                        .map_err(|_| "The provider returned invalid XML. Try fewer records or increase Max tokens.")?;
+                }
+            }
+            Ok(body)
         },
-        |result| Message::AiMsg(ai_chat_view::Message::MockDataFinished(result)),
+        move |result| Message::AiMsg(ai_chat_view::Message::MockDataFinished(format, result)),
     )
 }
 
@@ -993,23 +1385,14 @@ fn build_mock_data_prompt(
 
 /// Strips an optional markdown code fence (and its language tag) from a model
 /// response so the output can be saved or inserted as raw data.
-fn strip_markdown_fences(text: &str) -> String {
-    let mut t = text.trim();
-    if let Some(rest) = t.strip_prefix("```") {
-        t = match rest.split_once('\n') {
-            Some((lang, body))
-                if !lang.trim().is_empty()
-                    && lang.trim().chars().all(|c| c.is_ascii_alphanumeric()) =>
-            {
-                body
-            }
-            _ => rest,
-        };
-    }
-    if let Some(end) = t.rfind("```") {
-        t = &t[..end];
-    }
-    t.trim().to_string()
+pub(super) fn strip_markdown_fences(text: &str) -> String {
+    let text = text.trim();
+    text.strip_prefix("```")
+        .and_then(|text| text.split_once('\n'))
+        .and_then(|(_, body)| body.trim_end().strip_suffix("```"))
+        .unwrap_or(text)
+        .trim()
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -1018,6 +1401,25 @@ mod tests {
     use crate::ai::types::AiRole;
     use crate::ui::views::ai_chat_view::ChatBubble;
     use crate::ui::views::ai_chat_view::MockFormat;
+
+    #[test]
+    fn clipboard_key_accepts_surrounding_whitespace() {
+        assert_eq!(
+            clipboard_api_key(" \tsk-test-example\r\n"),
+            Some("sk-test-example")
+        );
+        assert_eq!(clipboard_api_key("\n  "), None);
+        assert_eq!(clipboard_api_key("sk-test\nextra"), None);
+    }
+
+    #[test]
+    fn request_draft_uses_the_http_block_without_trailing_prose() {
+        let content = "Try this first.\n```http\nPOST http://localhost:8080/users\n\n{\"name\":\"Ada\"}\n```\n\nThen review the result.";
+        let (_, url, _, body) = parse_http_request_from_ai(content).unwrap();
+        assert_eq!(url, "http://localhost:8080/users");
+        assert_eq!(body.as_deref(), Some("{\"name\":\"Ada\"}"));
+        assert!(parse_http_request_from_ai("GET file:///etc/hosts").is_none());
+    }
 
     #[test]
     fn history_clones_only_the_most_recent_message_window() {
@@ -1029,6 +1431,7 @@ mod tests {
                 timestamp: String::new(),
                 tokens_used: 0,
                 is_streaming: false,
+                interrupted: false,
             });
             messages.push(ChatBubble {
                 role: AiRole::Assistant,
@@ -1036,6 +1439,7 @@ mod tests {
                 timestamp: String::new(),
                 tokens_used: 0,
                 is_streaming: false,
+                interrupted: false,
             });
         }
 

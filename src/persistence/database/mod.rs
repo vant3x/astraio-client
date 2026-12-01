@@ -69,15 +69,19 @@ pub struct RequestHistorySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Collection {
+    #[serde(default)]
     pub id: i32,
     pub name: String,
     pub description: Option<String>,
+    #[serde(default)]
     pub sort_order: i32,
     #[serde(default)]
     pub variables: Vec<(String, String)>,
     /// Names of variables whose values live in the OS keyring, not in SQLite.
     #[serde(default)]
     pub secret_keys: Vec<String>,
+    #[serde(skip)]
+    pub keyring_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -178,12 +182,15 @@ impl FromStr for CollectionAuthType {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct CollectionRequest {
+    #[serde(default)]
     pub id: i32,
+    #[serde(default)]
     pub collection_id: i32,
     pub folder_id: Option<i32>,
     pub name: String,
     pub method: String,
     pub url: String,
+    #[serde(default)]
     pub headers: Vec<(String, String)>,
     pub body: Option<String>,
     #[serde(default)]
@@ -191,10 +198,12 @@ pub struct CollectionRequest {
     #[serde(default)]
     pub auth_type: CollectionAuthType,
     pub auth_data: Option<String>,
+    #[serde(default)]
     pub params: Vec<(String, String)>,
     pub config_json: Option<String>,
     #[serde(default)]
     pub scripts: Option<String>,
+    #[serde(default)]
     pub sort_order: i32,
 }
 
@@ -434,6 +443,7 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
         "secret_keys",
         "TEXT NOT NULL DEFAULT '[]'",
     )?;
+    add_column_if_missing(conn, "collections", "keyring_revision", "TEXT")?;
     conn.execute(
         "CREATE TABLE IF NOT EXISTS collection_folders (
             id INTEGER PRIMARY KEY,
@@ -558,6 +568,7 @@ pub fn init_schema(conn: &Connection) -> std::result::Result<(), AppError> {
         [],
     )
     .ok();
+    add_column_if_missing(conn, "cookies", "host_only", "INTEGER NOT NULL DEFAULT 1")?;
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_cookies_domain_name_path ON cookies(domain, name, path)",
         [],
@@ -721,7 +732,8 @@ mod tests {
                 description TEXT,
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 variables TEXT NOT NULL DEFAULT '[]',
-                secret_keys TEXT NOT NULL DEFAULT '[]'
+                secret_keys TEXT NOT NULL DEFAULT '[]',
+                keyring_revision TEXT
             )",
             [],
         )

@@ -1,16 +1,22 @@
 use super::{ContentType, HttpRequestView, Message};
+use crate::ui::theme;
 use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
-use iced::{Alignment, Element, Length, Theme};
+use iced::{highlighter, Alignment, Element, Font, Length, Theme};
 use iced_fonts::lucide;
 
 impl HttpRequestView {
-    pub(super) fn create_body_tab_content(&self) -> Element<'_, Message, Theme, iced::Renderer> {
+    pub(super) fn create_body_tab_content(
+        &self,
+        highlight: highlighter::Theme,
+    ) -> Element<'_, Message, Theme, iced::Renderer> {
         let body_type_selector = pick_list(
             &super::BodyType::ALL[..],
             Some(self.body_type),
             Message::BodyTypeSelected,
         )
-        .padding(10);
+        .text_size(13)
+        .padding([6, 8])
+        .style(theme::picker);
 
         match self.body_type {
             super::BodyType::Text => {
@@ -19,22 +25,36 @@ impl HttpRequestView {
                     Some(self.request_content_type),
                     Message::RequestContentTypeSelected,
                 )
-                .padding(10);
+                .text_size(13)
+                .padding([6, 8])
+                .style(theme::picker);
 
                 let body_syntax = super::helpers::content_type_to_syntax(self.request_content_type);
                 let body_editor = iced::widget::text_editor(&self.body_input)
                     .on_action(Message::BodyInputChanged)
                     .height(Length::Fill)
-                    .highlight(body_syntax, self.highlighter_theme);
+                    .font(Font::MONOSPACE)
+                    .size(13)
+                    .padding(10)
+                    .placeholder("Request body")
+                    .style(theme::code_editor(highlight))
+                    .highlight(body_syntax, highlight);
 
                 container(
                     column![
-                        row![text("Body Type:"), body_type_selector].spacing(10),
-                        row![text("Content-Type:").size(16), content_type_selector].spacing(10),
+                        row![
+                            text("Body type").size(12),
+                            body_type_selector,
+                            text("Content-Type").size(12),
+                            content_type_selector,
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center)
+                        .wrap(),
                         body_editor
                     ]
-                    .spacing(15)
-                    .padding(10),
+                    .spacing(8)
+                    .padding(12),
                 )
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -50,9 +70,12 @@ impl HttpRequestView {
                     };
                     let value_input = if entry.is_file {
                         row![
-                            text_input("File path", &entry.value)
-                                .on_input(move |v| Message::MultipartValueChanged(entry.id, v))
-                                .padding(8),
+                            text_input(
+                                entry.filename.as_deref().unwrap_or("File path"),
+                                &entry.value
+                            )
+                            .on_input(move |v| Message::MultipartValueChanged(entry.id, v))
+                            .padding(8),
                             button(
                                 row![lucide::folder_open().size(12), text(" Browse")].spacing(4)
                             )
@@ -93,13 +116,15 @@ impl HttpRequestView {
 
                 container(
                     column![
-                        row![text("Body Type:"), body_type_selector].spacing(10),
+                        row![text("Body type").size(12), body_type_selector]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
                         text("Multipart/Form-Data Fields").size(16),
                         scrollable(entries_col).height(Length::Fill),
                         add_button,
                     ]
-                    .spacing(15)
-                    .padding(10),
+                    .spacing(8)
+                    .padding(12),
                 )
                 .width(Length::Fill)
                 .height(Length::Fill)
@@ -130,13 +155,15 @@ impl HttpRequestView {
 
                 container(
                     column![
-                        row![text("Body Type:"), body_type_selector].spacing(10),
+                        row![text("Body type").size(12), body_type_selector]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
                         text("Form URL-Encoded Fields").size(16),
                         scrollable(entries_col).height(Length::Fill),
                         add_button,
                     ]
-                    .spacing(15)
-                    .padding(10),
+                    .spacing(8)
+                    .padding(12),
                 )
                 .width(Length::Fill)
                 .height(Length::Fill)

@@ -3,6 +3,17 @@ use crate::ui::message::Message;
 use crate::ui::views::mock_server_view;
 use iced::Task;
 pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> Task<Message> {
+    if matches!(
+        msg,
+        mock_server_view::Message::SelectServer(_)
+            | mock_server_view::Message::DeleteServer(_)
+            | mock_server_view::Message::CancelEndpointEdit
+            | mock_server_view::Message::EditEndpoint(_)
+            | mock_server_view::Message::EndpointBodyAction(_)
+    ) {
+        app.mock.generation = None;
+        app.mock.view.ai_mock_generating = false;
+    }
     match msg {
         mock_server_view::Message::ToggleAddServer => {
             app.mock.view.show_add_server = !app.mock.view.show_add_server;
@@ -235,7 +246,16 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
                         let servers = crate::services::mock_server_service::get_all(&app.db_conn)
                             .unwrap_or_default();
                         app.mock.view.sync_servers(&servers);
-                        app.toast_manager.success("Endpoint saved");
+                        if matches!(
+                            app.mock.view.statuses.get(&edit.mock_server_id),
+                            Some(crate::protocols::mock_server::MockServerStatus::Running { .. })
+                        ) {
+                            app.toast_manager.warning(
+                                "Endpoint saved. Restart this mock server to apply the change.",
+                            );
+                        } else {
+                            app.toast_manager.success("Endpoint saved");
+                        }
                     }
                     Err(e) => {
                         log::error!("Error saving endpoint: {e}");
@@ -257,7 +277,13 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
                     let servers = crate::services::mock_server_service::get_all(&app.db_conn)
                         .unwrap_or_default();
                     app.mock.view.sync_servers(&servers);
-                    app.toast_manager.success("Endpoint deleted");
+                    if app.mock.handles.contains_key(&server_id) {
+                        app.toast_manager.warning(
+                            "Endpoint deleted. Restart this mock server to apply the change.",
+                        );
+                    } else {
+                        app.toast_manager.success("Endpoint deleted");
+                    }
                 }
                 Err(e) => log::error!("Error deleting endpoint: {e}"),
             }
@@ -274,16 +300,22 @@ pub fn handle_message(app: &mut AstraioApp, msg: mock_server_view::Message) -> T
         mock_server_view::Message::AiMockGenerate(description) => {
             return handle_ai_mock_generate(app, &description);
         }
-        mock_server_view::Message::AiMockResult(body) => {
-            app.mock.view.ai_mock_generating = false;
-            if let Some(ref mut edit) = app.mock.view.endpoint_edit {
-                edit.body = iced::widget::text_editor::Content::with_text(&body);
-                app.toast_manager.success("Mock data generated");
+        mock_server_view::Message::AiMockResult(id, result) => {
+            if app.mock.generation != Some(id) {
+                return Task::none();
             }
-        }
-        mock_server_view::Message::AiMockError(err) => {
+            app.mock.generation = None;
             app.mock.view.ai_mock_generating = false;
-            app.toast_manager.error(format!("AI error: {err}"));
+            match result {
+                Ok(body) => {
+                    if let Some(edit) = &mut app.mock.view.endpoint_edit {
+                        edit.body = iced::widget::text_editor::Content::with_text(&body);
+                        app.toast_manager
+                            .success("Mock proposal is ready to review");
+                    }
+                }
+                Err(error) => app.toast_manager.error(error),
+            }
         }
     }
 
@@ -297,36 +329,16 @@ fn find_free_port() -> Option<u16> {
 }
 
 fn handle_ai_mock_generate(app: &mut AstraioApp, description: &str) -> Task<Message> {
-    let config = match app
-        .ai_view
-        .active_provider_index
-        .and_then(|idx| app.ai_view.providers.get(idx))
-    {
-        Some(c) => c.clone(),
-        None => {
-            app.toast_manager
-                .error("No AI provider configured. Open AI Settings first.");
+    let (config, adapter) = match super::ai::active_provider(app) {
+        Ok(provider) => provider,
+        Err(error) => {
+            app.toast_manager.error(error);
             return Task::none();
         }
     };
 
-    if config.provider.requires_api_key()
-        && app
-            .secret_store
-            .get_secret(
-                "ai",
-                &format!("{}_{}", config.provider, config.name),
-                "api_key",
-            )
-            .ok()
-            .flatten()
-            .is_none_or(|key| key.trim().is_empty())
-    {
-        app.toast_manager
-            .error("No API key configured for this AI provider.");
-        return Task::none();
-    }
-
+    let generation = app.http_stream.next_stream_id();
+    app.mock.generation = Some(generation);
     app.mock.view.ai_mock_generating = true;
 
     let prompt = format!(
@@ -336,16 +348,8 @@ fn handle_ai_mock_generate(app: &mut AstraioApp, description: &str) -> Task<Mess
          The JSON should be a realistic example response matching the description."
     );
 
-    let ai_service = app.ai_service.clone();
-
     Task::perform(
         async move {
-            let adapter = {
-                let service = ai_service.lock().await;
-                service.adapter_for(&config)
-            }
-            .ok_or_else(|| crate::ai::types::AiProviderError::new("Provider is not registered"))?;
-
             let request = crate::ai::types::AiChatRequest {
                 model: config.model.clone(),
                 messages: vec![crate::ai::types::AiChatMessage {
@@ -358,16 +362,13 @@ fn handle_ai_mock_generate(app: &mut AstraioApp, description: &str) -> Task<Mess
             };
             adapter.chat(request).await
         },
-        |result| match result {
-            Ok(response) => {
-                let body = response.content.trim().to_string();
-                Message::MockServerMsg(crate::ui::views::mock_server_view::Message::AiMockResult(
-                    body,
-                ))
-            }
-            Err(e) => Message::MockServerMsg(
-                crate::ui::views::mock_server_view::Message::AiMockError(e.to_string()),
-            ),
+        move |result| {
+            let body = result.map_err(|error| error.to_string()).and_then(|response| {
+                let body = super::ai::strip_markdown_fences(&response.content);
+                serde_json::from_str::<serde_json::Value>(&body).map(|_| body)
+                    .map_err(|_| "The provider returned an invalid JSON mock. Try a more specific description.".to_owned())
+            });
+            Message::MockServerMsg(mock_server_view::Message::AiMockResult(generation, body))
         },
     )
 }

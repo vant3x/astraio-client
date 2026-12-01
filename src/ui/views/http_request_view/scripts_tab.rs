@@ -1,53 +1,59 @@
 use super::{HttpRequestView, Message, ScriptTab};
+use crate::ui::theme;
 use iced::widget::text_editor;
 use iced::widget::{button, column, container, row, scrollable, text};
-use iced::{Color, Element, Length, Theme};
+use iced::{highlighter, Alignment, Element, Font, Length, Theme};
 use std::fmt::Write;
 
 impl HttpRequestView {
-    pub(super) fn create_scripts_tab_content(&self) -> Element<'_, Message, Theme, iced::Renderer> {
-        let pre_request_btn = if self.active_script_tab == ScriptTab::PreRequest {
-            button("Pre-request")
-                .on_press(Message::ScriptTabSelected(ScriptTab::PreRequest))
-                .style(iced::widget::button::primary)
-        } else {
-            button("Pre-request").on_press(Message::ScriptTabSelected(ScriptTab::PreRequest))
-        };
-
-        let post_response_btn = if self.active_script_tab == ScriptTab::PostResponse {
-            button("Post-response")
-                .on_press(Message::ScriptTabSelected(ScriptTab::PostResponse))
-                .style(iced::widget::button::primary)
-        } else {
-            button("Post-response").on_press(Message::ScriptTabSelected(ScriptTab::PostResponse))
-        };
-
-        let output_btn = if self.active_script_tab == ScriptTab::Output {
-            button("Output")
-                .on_press(Message::ScriptTabSelected(ScriptTab::Output))
-                .style(iced::widget::button::primary)
-        } else {
-            button("Output").on_press(Message::ScriptTabSelected(ScriptTab::Output))
-        };
-
-        let tab_buttons = row![pre_request_btn, post_response_btn, output_btn].spacing(5);
-
-        let action_buttons = row![
-            button("Copy Scripts").on_press(Message::CopyScripts),
-            button("Paste Scripts").on_press(Message::PasteScripts),
-            button("Save").on_press(Message::SaveScripts),
+    pub(super) fn create_scripts_tab_content(
+        &self,
+        highlight: highlighter::Theme,
+    ) -> Element<'_, Message, Theme, iced::Renderer> {
+        let mut controls = row![].spacing(6).align_y(Alignment::Center);
+        for (tab, label) in [
+            (ScriptTab::PreRequest, "Pre-request"),
+            (ScriptTab::PostResponse, "Post-response"),
+            (ScriptTab::Output, "Output"),
+        ] {
+            controls = controls.push(
+                button(text(label).size(12))
+                    .padding([6, 8])
+                    .style(theme::selectable_button(self.active_script_tab == tab))
+                    .on_press(Message::ScriptTabSelected(tab)),
+            );
+        }
+        let actions = row![
+            button(text("Copy scripts").size(12))
+                .style(theme::secondary_button)
+                .on_press(Message::CopyScripts),
+            button(text("Paste scripts").size(12))
+                .style(theme::secondary_button)
+                .on_press(Message::PasteScripts),
+            button(text("Save").size(12))
+                .style(theme::action_button)
+                .on_press(Message::SaveScripts),
         ]
-        .spacing(5);
+        .spacing(6)
+        .align_y(Alignment::Center);
 
         let editor_content: Element<'_, Message> = match self.active_script_tab {
             ScriptTab::PreRequest => text_editor(&self.pre_request_script_editor)
                 .on_action(Message::PreRequestScriptChanged)
-                .highlight("javascript", self.highlighter_theme)
+                .highlight("javascript", highlight)
+                .font(Font::MONOSPACE)
+                .size(13)
+                .padding(10)
+                .style(theme::code_editor(highlight))
                 .height(Length::Fill)
                 .into(),
             ScriptTab::PostResponse => text_editor(&self.post_response_script_editor)
                 .on_action(Message::PostResponseScriptChanged)
-                .highlight("javascript", self.highlighter_theme)
+                .highlight("javascript", highlight)
+                .font(Font::MONOSPACE)
+                .size(13)
+                .padding(10)
+                .style(theme::code_editor(highlight))
                 .height(Length::Fill)
                 .into(),
             ScriptTab::Output => {
@@ -119,19 +125,23 @@ impl HttpRequestView {
             }
         };
 
-        let help_text = text("JavaScript API: pm.environment.get/set(name, value), pm.request.getUrl/setUrl/setMethod/setBody/setHeader/getHeader/removeHeader, pm.response.status/body/headers/json/url/method/responseTime/size, pm.log(...), pm.test(name, fn), pm.expect(value).toBe/toBeTruthy/toContain/toBeGreaterThan/toBeLessThan/toHaveLength. Tokens: Date.now(), Math.*, JSON.*, String.*, Array methods.")
-            .size(11)
-            .color(Color::from_rgb(0.5, 0.5, 0.5));
-
+        let reference = iced::widget::tooltip(
+            text("API reference").size(12),
+            container(text("JavaScript API: pm.environment.get/set(name, value), pm.request.getUrl/setUrl/setMethod/setBody/setHeader/getHeader/removeHeader, pm.response.status/body/headers/json/url/method/responseTime/size, pm.log(...), pm.test(name, fn), pm.expect(value).toBe/toBeTruthy/toContain/toBeGreaterThan/toBeLessThan/toHaveLength. Tokens: Date.now(), Math.*, JSON.*, String.*, Array methods.").size(12))
+                .max_width(360)
+                .padding(8),
+            iced::widget::tooltip::Position::Bottom,
+        ).style(theme::card);
         container(
             column![
-                text("Scripts").size(16),
-                help_text,
-                row![tab_buttons, action_buttons].spacing(10),
+                controls
+                    .push(actions)
+                    .push(reference)
+                    .width(Length::Fill)
+                    .wrap(),
                 editor_content,
             ]
-            .spacing(8)
-            .padding(5),
+            .spacing(8),
         )
         .width(Length::Fill)
         .height(Length::Fill)

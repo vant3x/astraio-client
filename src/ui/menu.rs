@@ -10,6 +10,8 @@ pub struct MenuIds {
     pub import_openapi: muda::MenuId,
     pub import_har: muda::MenuId,
     pub find: muda::MenuId,
+    #[cfg(target_os = "macos")]
+    pub paste_api_key: muda::MenuId,
     pub toggle_sidebar: muda::MenuId,
     pub toggle_history: muda::MenuId,
     pub toggle_collections: muda::MenuId,
@@ -49,7 +51,7 @@ fn build_menu() -> (MenuIds, Menu) {
     );
     let save = MenuItem::new("Save", true, Some(acc(CMD_OR_CTRL, Code::KeyS)));
     let import_curl = MenuItem::new("Import cURL...", true, None);
-    let import_postman = MenuItem::new("Import Postman Collection...", true, None);
+    let import_postman = MenuItem::new("Import AstraIO or Postman Collection...", true, None);
     let import_openapi = MenuItem::new("Import OpenAPI/Swagger...", true, None);
     let import_har = MenuItem::new("Import HAR...", true, None);
     let quit = MenuItem::new("Quit Astraio", true, Some(acc(CMD_OR_CTRL, Code::KeyQ)));
@@ -81,12 +83,24 @@ fn build_menu() -> (MenuIds, Menu) {
 
     let find = MenuItem::new("Find...", true, Some(acc(CMD_OR_CTRL, Code::KeyF)));
 
+    // AppKit's predefined editing items consume shortcuts aimed at Iced's widgets.
+    // Leave those shortcuts to Iced on macOS.
+    #[cfg(target_os = "macos")]
+    let paste = MenuItem::new("Paste AI API Key", true, None);
+    #[cfg(not(target_os = "macos"))]
+    let paste = PredefinedMenuItem::paste(None);
+
     let edit_menu = Submenu::new("Edit", true);
+    #[cfg(target_os = "macos")]
+    edit_menu
+        .append_items(&[&paste, &PredefinedMenuItem::separator(), &find])
+        .expect("failed to append edit menu items");
+    #[cfg(not(target_os = "macos"))]
     edit_menu
         .append_items(&[
             &PredefinedMenuItem::cut(None) as &dyn muda::IsMenuItem,
             &PredefinedMenuItem::copy(None),
-            &PredefinedMenuItem::paste(None),
+            &paste,
             &PredefinedMenuItem::select_all(None),
             &PredefinedMenuItem::separator(),
             &find,
@@ -167,6 +181,8 @@ fn build_menu() -> (MenuIds, Menu) {
         import_openapi: import_openapi.id().clone(),
         import_har: import_har.id().clone(),
         find: find.id().clone(),
+        #[cfg(target_os = "macos")]
+        paste_api_key: paste.id().clone(),
         toggle_sidebar: toggle_sidebar.id().clone(),
         toggle_history: toggle_history.id().clone(),
         toggle_collections: toggle_collections.id().clone(),
@@ -205,6 +221,13 @@ pub fn handle_menu_event(event: &MenuEvent) -> Option<super::message::Message> {
     use super::message::Message;
 
     let i = ids();
+
+    #[cfg(target_os = "macos")]
+    if event.id == i.paste_api_key {
+        return Some(Message::AiMsg(
+            crate::ui::views::ai_chat_view::Message::PasteApiKey,
+        ));
+    }
 
     if event.id == i.new_tab {
         Some(Message::AddRequestTab)

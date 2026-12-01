@@ -294,7 +294,7 @@ impl WsSender {
 }
 
 pub struct WsConnection {
-    pub receiver: mpsc::UnboundedReceiver<WsEvent>,
+    pub receiver: mpsc::Receiver<WsEvent>,
     pub sender: WsSender,
     pub shutdown_tx: Option<mpsc::UnboundedSender<()>>,
     pub write_handle: JoinHandle<()>,
@@ -305,6 +305,7 @@ pub struct WsConnection {
 #[derive(Debug, Clone)]
 pub enum WsEvent {
     Message(WsMessage),
+    Dropped(u64),
     /// Exactly one terminal event is emitted per connection.
     Disconnected(String),
 }
@@ -398,13 +399,33 @@ fn is_reserved_handshake_header(key: &str) -> bool {
     )
 }
 
-fn notify_disconnected(
-    tx: &mpsc::UnboundedSender<WsEvent>,
+async fn notify_disconnected(
+    tx: &mpsc::Sender<WsEvent>,
+    dropped: &AtomicU64,
     terminal_sent: &AtomicBool,
     reason: String,
 ) {
     if !terminal_sent.swap(true, Ordering::SeqCst) {
-        let _ = tx.send(WsEvent::Disconnected(reason));
+        let pending = dropped.swap(0, Ordering::Relaxed);
+        if pending > 0 {
+            let _ = tx.send(WsEvent::Dropped(pending)).await;
+        }
+        let _ = tx.send(WsEvent::Disconnected(reason)).await;
+    }
+}
+
+fn emit_ws_event(tx: &mpsc::Sender<WsEvent>, dropped: &AtomicU64, event: WsEvent) -> bool {
+    let pending = dropped.swap(0, Ordering::Relaxed);
+    if pending > 0 && tx.try_send(WsEvent::Dropped(pending)).is_err() {
+        dropped.fetch_add(pending, Ordering::Relaxed);
+        dropped.fetch_add(1, Ordering::Relaxed);
+        return false;
+    }
+    if tx.try_send(event).is_err() {
+        dropped.fetch_add(1, Ordering::Relaxed);
+        false
+    } else {
+        true
     }
 }
 
@@ -481,12 +502,14 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
 
     let (tx_out, mut rx_out) = mpsc::unbounded_channel::<Message>();
     let tx_out_for_read = tx_out.clone();
-    let (tx_event, rx_event) = mpsc::unbounded_channel::<WsEvent>();
+    let (tx_event, rx_event) = mpsc::channel::<WsEvent>(512);
     let (shutdown_tx, mut shutdown_rx) = mpsc::unbounded_channel::<()>();
     let terminal_sent = Arc::new(AtomicBool::new(false));
+    let dropped_events = Arc::new(AtomicU64::new(0));
 
     let tx_event_for_write = tx_event.clone();
     let terminal_for_write = terminal_sent.clone();
+    let dropped_for_write = dropped_events.clone();
 
     let write_handle: JoinHandle<()> = tokio::spawn(async move {
         let mut close_sent = false;
@@ -499,9 +522,10 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
                             if let Err(e) = write.send(msg).await {
                                 notify_disconnected(
                                     &tx_event_for_write,
+                                    &dropped_for_write,
                                     &terminal_for_write,
                                     format!("Send error: {e}"),
-                                );
+                                ).await;
                                 break;
                             }
                         }
@@ -518,9 +542,10 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
                         if let Err(e) = write.send(msg).await {
                             notify_disconnected(
                                 &tx_event_for_write,
+                                &dropped_for_write,
                                 &terminal_for_write,
                                 format!("Send error: {e}"),
-                            );
+                            ).await;
                             break;
                         }
                     }
@@ -540,6 +565,7 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
 
     let tx_event_for_read = tx_event.clone();
     let terminal_for_read = terminal_sent;
+    let dropped_for_read = dropped_events.clone();
     let read_handle: JoinHandle<()> = tokio::spawn(async move {
         let mut had_error = false;
         while let Some(result) = read.next().await {
@@ -553,9 +579,11 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
                     };
 
                     if let Some(ws_msg) = parse_ws_message(msg) {
-                        if tx_event_for_read.send(WsEvent::Message(ws_msg)).is_err() {
-                            break;
-                        }
+                        emit_ws_event(
+                            &tx_event_for_read,
+                            &dropped_for_read,
+                            WsEvent::Message(ws_msg),
+                        );
                     }
 
                     if is_ping {
@@ -565,29 +593,32 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
                         if tx_out_for_read.send(Message::Pong(ping_data)).is_err() {
                             notify_disconnected(
                                 &tx_event_for_read,
+                                &dropped_for_read,
                                 &terminal_for_read,
                                 "Connection closed while sending pong".to_string(),
-                            );
+                            )
+                            .await;
                             had_error = true;
                             break;
                         }
-                        if tx_event_for_read
-                            .send(WsEvent::Message(WsMessage::incoming(
+                        emit_ws_event(
+                            &tx_event_for_read,
+                            &dropped_for_read,
+                            WsEvent::Message(WsMessage::incoming(
                                 WsMessageType::Pong,
                                 "auto-reply".to_string(),
-                            )))
-                            .is_err()
-                        {
-                            break;
-                        }
+                            )),
+                        );
                     }
                 }
                 Err(e) => {
                     notify_disconnected(
                         &tx_event_for_read,
+                        &dropped_for_read,
                         &terminal_for_read,
                         format!("Read error: {e}"),
-                    );
+                    )
+                    .await;
                     had_error = true;
                     break;
                 }
@@ -596,25 +627,26 @@ pub async fn connect_ws(request: &WsRequest) -> Result<WsConnection, AppError> {
         if !had_error {
             notify_disconnected(
                 &tx_event_for_read,
+                &dropped_for_read,
                 &terminal_for_read,
                 "Connection closed".to_string(),
-            );
+            )
+            .await;
         }
     });
 
     let ping_handle = if ping_interval.as_millis() > 0 {
         let ping_tx = tx_event.clone();
+        let dropped_for_ping = dropped_events.clone();
         let ping_rx_out = tx_out.clone();
         Some(tokio::spawn(async move {
             loop {
                 tokio::select! {
                     () = tokio::time::sleep(ping_interval) => {
                         let ping_data = b"ping".to_vec();
-                        if ping_tx.send(WsEvent::Message(WsMessage::outgoing_ping(
+                        if !emit_ws_event(&ping_tx, &dropped_for_ping, WsEvent::Message(WsMessage::outgoing_ping(
                             "auto-ping".to_string(),
-                        ))).is_err() {
-                            break;
-                        }
+                        ))) { break; }
                         if ping_rx_out.send(Message::Ping(ping_data)).is_err() {
                             break;
                         }
@@ -867,6 +899,7 @@ mod tests {
                     terminal_events += 1;
                     break;
                 }
+                Ok(Some(WsEvent::Dropped(n))) => panic!("dropped {n} messages in test"),
                 Ok(None) => break,
                 Err(_) => panic!("timed out waiting for WebSocket events"),
             }

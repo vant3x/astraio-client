@@ -839,6 +839,7 @@ mod tests {
             body_encoding: BodyEncoding::Text,
             duration: Duration::from_millis(100),
             size: body.len() as u64,
+            truncated: false,
             redirect_chain: vec![],
         }
     }

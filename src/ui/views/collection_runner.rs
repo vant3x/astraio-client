@@ -10,8 +10,8 @@ use iced_fonts::lucide;
 #[allow(dead_code)]
 pub enum Message {
     StartRun(i32, String, Vec<CollectionRequest>),
-    RequestCompleted(RequestRunResult),
-    RunCompleted(Vec<RequestRunResult>),
+    RequestCompleted(u64, RequestRunResult),
+    RunCompleted(u64),
     ToggleStopOnFailure(bool),
     DelayChanged(String),
     Stop,

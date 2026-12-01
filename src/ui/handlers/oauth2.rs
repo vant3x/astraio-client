@@ -27,6 +27,7 @@ pub fn handle_start_auth(app: &mut AstraioApp, index: usize) -> Task<Message> {
             let auth_url = config.auth_url.clone();
             let client_id = config.client_id.clone();
             let scopes = config.scopes.clone();
+            let tab_id = view.tab_id;
 
             return Task::perform(
                 async move {
@@ -55,7 +56,7 @@ pub fn handle_start_auth(app: &mut AstraioApp, index: usize) -> Task<Message> {
                     }
                     Ok::<_, AppError>((code, redirect_uri))
                 },
-                move |result| Message::OAuth2AuthComplete(index, result, pkce_verifier),
+                move |result| Message::OAuth2AuthComplete(tab_id, result, pkce_verifier),
             );
         }
     }
@@ -82,7 +83,7 @@ pub fn handle_auth_complete(
                     let client_id = config.client_id.clone();
                     let client_secret = config.client_secret.clone();
                     let verifier = pkce_verifier.clone();
-                    let tab_index = index;
+                    let tab_id = view.tab_id;
                     let http_client = app.http_client.clone();
 
                     return Task::perform(
@@ -98,7 +99,7 @@ pub fn handle_auth_complete(
                             )
                             .await
                         },
-                        move |result| Message::OAuth2TokenReceived(tab_index, result),
+                        move |result| Message::OAuth2TokenReceived(tab_id, result),
                     );
                 }
             }
@@ -164,7 +165,7 @@ pub fn handle_refresh_token(app: &mut AstraioApp, index: usize) -> Task<Message>
                 let device_code = config.device_code.clone();
                 let client_id = config.client_id.clone();
                 let client_secret = config.client_secret.clone();
-                let tab_index = index;
+                let tab_id = view.tab_id;
 
                 return Task::perform(
                     async move {
@@ -177,7 +178,7 @@ pub fn handle_refresh_token(app: &mut AstraioApp, index: usize) -> Task<Message>
                         )
                         .await
                     },
-                    move |result| Message::OAuth2DeviceTokenPoll(tab_index, result),
+                    move |result| Message::OAuth2DeviceTokenPoll(tab_id, result),
                 );
             } else if config.refresh_token.is_empty() {
                 app.toast_manager
@@ -187,7 +188,7 @@ pub fn handle_refresh_token(app: &mut AstraioApp, index: usize) -> Task<Message>
                 let refresh_token = config.refresh_token.clone();
                 let client_id = config.client_id.clone();
                 let client_secret = config.client_secret.clone();
-                let tab_index = index;
+                let tab_id = view.tab_id;
 
                 return Task::perform(
                     async move {
@@ -200,7 +201,7 @@ pub fn handle_refresh_token(app: &mut AstraioApp, index: usize) -> Task<Message>
                         )
                         .await
                     },
-                    move |result| Message::OAuth2TokenReceived(tab_index, result),
+                    move |result| Message::OAuth2TokenReceived(tab_id, result),
                 );
             }
         }
@@ -217,7 +218,7 @@ pub fn handle_start_device_auth(app: &AstraioApp, index: usize) -> Task<Message>
                 let device_auth_url = config.device_auth_url.clone();
                 let client_id = config.client_id.clone();
                 let scopes = config.scopes.clone();
-                let tab_index = index;
+                let tab_id = view.tab_id;
                 let http_client = app.http_client.clone();
 
                 return Task::perform(
@@ -230,7 +231,7 @@ pub fn handle_start_device_auth(app: &AstraioApp, index: usize) -> Task<Message>
                         )
                         .await
                     },
-                    move |result| Message::OAuth2DeviceAuthReceived(tab_index, result),
+                    move |result| Message::OAuth2DeviceAuthReceived(tab_id, result),
                 );
             }
         }

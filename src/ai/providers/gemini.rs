@@ -170,10 +170,9 @@ impl AiProviderAdapter for GeminiProvider {
             .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
-        let text = response
-            .text()
+        let text = crate::ai::providers::common::read_limited_text(response)
             .await
-            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
+            .map_err(AiProviderError::new)?;
 
         if !status.is_success() {
             return Err(AiProviderError::with_code(
@@ -231,8 +230,7 @@ impl AiProviderAdapter for GeminiProvider {
 
         let status = response.status();
         if !status.is_success() {
-            let text = response
-                .text()
+            let text = crate::ai::providers::common::read_limited_text(response)
                 .await
                 .unwrap_or_else(|_| "Unknown error".to_string());
             return Err(AiProviderError::with_code(
@@ -248,7 +246,14 @@ impl AiProviderAdapter for GeminiProvider {
             let mut lines = LineBuffer::new();
             let mut stream = stream;
 
-            while let Some(chunk_result) = stream.next().await {
+            loop {
+                let chunk_result = tokio::select! {
+                    _ = tx.closed() => return,
+                    item = stream.next() => match item {
+                        Some(item) => item,
+                        None => break,
+                    },
+                };
                 let chunk = match chunk_result {
                     Ok(chunk) => chunk,
                     Err(e) => {
@@ -259,7 +264,14 @@ impl AiProviderAdapter for GeminiProvider {
                     }
                 };
 
-                lines.push(&chunk);
+                if !lines.push(&chunk) {
+                    let _ = tx
+                        .send(AiStreamEvent::Error(
+                            "Provider stream line exceeded the 1 MiB safety limit".to_string(),
+                        ))
+                        .await;
+                    return;
+                }
 
                 while let Some(line) = lines.next_line() {
                     let Some(data) = sse_data(&line) else {
@@ -324,10 +336,9 @@ impl AiProviderAdapter for GeminiProvider {
             .map_err(|e| AiProviderError::new(format!("Request failed: {e}")))?;
 
         let status = response.status();
-        let text = response
-            .text()
+        let text = crate::ai::providers::common::read_limited_text(response)
             .await
-            .map_err(|e| AiProviderError::new(format!("Failed to read response: {e}")))?;
+            .map_err(AiProviderError::new)?;
 
         if !status.is_success() {
             return Err(AiProviderError::with_code(

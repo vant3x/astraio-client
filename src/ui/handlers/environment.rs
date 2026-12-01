@@ -5,25 +5,33 @@ use iced::Task;
 use std::fmt::Write;
 
 pub fn handle_message(app: &mut AstraioApp, msg: environment_manager::Message) -> Task<Message> {
+    if let environment_manager::Message::ConfirmDeleteEnvironment(id) = msg {
+        if app.env_manager_view.pending_delete_environment != Some(id) {
+            return Task::none();
+        }
+    }
     app.env_manager_view.update(msg.clone());
     match msg {
         environment_manager::Message::CreateEnvironment => {
-            let name = app.env_manager_view.new_environment_name.clone();
+            let name = app.env_manager_view.new_environment_name.trim();
+            if name.is_empty() {
+                return Task::none();
+            }
             match crate::services::environment_service::create_and_refresh_secure(
                 &app.db_conn,
                 &app.secret_store,
-                &name,
+                name,
             ) {
-                Ok(environments) => {
-                    let new_env = environments.last().cloned();
-                    app.environments = environments;
-                    app.env_manager_view.environments = app.environments.clone();
-                    app.env_manager_view.new_environment_name = String::new();
-                    if let Some(env) = new_env {
-                        app.env_manager_view.selected_environment = Some(env);
-                    }
+                Ok((id, environments)) => {
+                    refresh_environments(app, environments);
+                    app.env_manager_view.new_environment_name.clear();
+                    app.env_manager_view
+                        .update(environment_manager::Message::SelectEnvironment(id));
+                    app.toast_manager.success("Environment created");
                 }
-                Err(e) => log::error!("Error creating environment: {e}"),
+                Err(e) => app
+                    .toast_manager
+                    .error(format!("Could not create environment: {e}")),
             }
         }
         environment_manager::Message::SaveEnvironment => {
@@ -34,33 +42,33 @@ pub fn handle_message(app: &mut AstraioApp, msg: environment_manager::Message) -
                     env,
                 ) {
                     Ok(environments) => {
-                        app.environments = environments;
-                        app.env_manager_view.environments = app.environments.clone();
-                        if let Some(selected_env) = &app.env_manager_view.selected_environment {
-                            app.env_manager_view.selected_environment = app
-                                .environments
-                                .iter()
-                                .find(|e| e.id == selected_env.id)
-                                .cloned();
-                        }
+                        let id = env.id;
+                        refresh_environments(app, environments);
+                        app.env_manager_view
+                            .update(environment_manager::Message::SelectEnvironment(id));
+                        app.toast_manager.success("Environment saved");
                     }
-                    Err(e) => log::error!("Error saving environment: {e}"),
+                    Err(e) => app
+                        .toast_manager
+                        .error(format!("Could not save environment: {e}")),
                 }
             }
         }
-        environment_manager::Message::ConfirmDeleteEnvironment(_env_id) => {
-            if let Some(env) = &app.env_manager_view.selected_environment {
-                match crate::services::environment_service::delete_and_refresh_secure(
-                    &app.db_conn,
-                    &app.secret_store,
-                    env.id,
-                ) {
-                    Ok(environments) => {
-                        app.environments = environments;
-                        app.env_manager_view.environments = app.environments.clone();
-                    }
-                    Err(e) => log::error!("Error deleting environment: {e}"),
+        environment_manager::Message::ConfirmDeleteEnvironment(id) => {
+            match crate::services::environment_service::delete_and_refresh_secure(
+                &app.db_conn,
+                &app.secret_store,
+                id,
+            ) {
+                Ok(environments) => {
+                    refresh_environments(app, environments);
+                    app.env_manager_view
+                        .update(environment_manager::Message::SelectEnvironment(id));
+                    app.toast_manager.success("Environment deleted");
                 }
+                Err(e) => app
+                    .toast_manager
+                    .error(format!("Could not delete environment: {e}")),
             }
         }
         environment_manager::Message::LoadEnvFile => {
@@ -139,4 +147,15 @@ pub fn handle_file_loaded(
             .update(environment_manager::Message::UpdateVariables(vars));
     }
     Task::none()
+}
+
+fn refresh_environments(
+    app: &mut AstraioApp,
+    environments: Vec<crate::persistence::database::Environment>,
+) {
+    if let Some(active) = &app.active_environment {
+        app.active_environment = environments.iter().find(|env| env.id == active.id).cloned();
+    }
+    app.env_manager_view.environments = environments.clone();
+    app.environments = environments;
 }

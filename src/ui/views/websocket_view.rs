@@ -1,8 +1,12 @@
 use crate::protocols::websocket::{WsMessage, WsMessageType, WsSender, WsStats, WsStatus};
 
+use crate::ui::theme;
 use iced::{
-    widget::{button, column, container, row, scrollable, text, text_input},
-    Alignment, Color, Element, Length, Renderer, Theme,
+    widget::{
+        button, column, container, pick_list, row, rule, scrollable, text, text_input, toggler,
+        tooltip, Space,
+    },
+    Alignment, Element, Length,
 };
 use iced_fonts::lucide;
 
@@ -26,6 +30,7 @@ pub enum Message {
     HexInputChanged(String),
     CloseReasonChanged(String),
     MessageTypeSelected(MessageTypeFilter),
+    ComposerModeSelected(ComposerMode),
     ToggleHeaders,
     ToggleAutoReconnect,
     ReconnectDelayChanged(String),
@@ -54,10 +59,54 @@ pub enum MessageTypeFilter {
     Close,
 }
 
+impl MessageTypeFilter {
+    const ALL: [Self; 6] = [
+        Self::All,
+        Self::Text,
+        Self::Binary,
+        Self::Ping,
+        Self::Pong,
+        Self::Close,
+    ];
+
+    fn matches(self, kind: &WsMessageType) -> bool {
+        matches!(
+            (self, kind),
+            (Self::All, _)
+                | (Self::Text, WsMessageType::Text)
+                | (Self::Binary, WsMessageType::Binary)
+                | (Self::Ping, WsMessageType::Ping)
+                | (Self::Pong, WsMessageType::Pong)
+                | (Self::Close, WsMessageType::Close)
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComposerMode {
+    Text,
+    Binary,
+    Close,
+}
+
+impl ComposerMode {
+    const ALL: [Self; 3] = [Self::Text, Self::Binary, Self::Close];
+}
+
+impl std::fmt::Display for ComposerMode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Text => "Text",
+            Self::Binary => "Binary",
+            Self::Close => "Close",
+        })
+    }
+}
+
 impl std::fmt::Display for MessageTypeFilter {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            MessageTypeFilter::All => write!(f, "All"),
+            MessageTypeFilter::All => write!(f, "All types"),
             MessageTypeFilter::Text => write!(f, "Text"),
             MessageTypeFilter::Binary => write!(f, "Binary"),
             MessageTypeFilter::Ping => write!(f, "Ping"),
@@ -79,6 +128,7 @@ pub struct WebSocketView {
     pub hex_input: String,
     pub close_reason: String,
     pub message_type_filter: MessageTypeFilter,
+    pub composer_mode: ComposerMode,
     pub show_headers: bool,
     pub auto_reconnect: bool,
     pub reconnect_delay_ms: u64,
@@ -92,6 +142,7 @@ pub struct WebSocketView {
     pub show_tls: bool,
     pub show_advanced: bool,
     pub max_messages: usize,
+    pub dropped_events: u64,
     pub expanded_message: Option<(u64, String, String)>,
     pub last_sent_message: String,
 }
@@ -109,6 +160,7 @@ impl Clone for WebSocketView {
             hex_input: self.hex_input.clone(),
             close_reason: self.close_reason.clone(),
             message_type_filter: self.message_type_filter,
+            composer_mode: self.composer_mode,
             show_headers: self.show_headers,
             auto_reconnect: self.auto_reconnect,
             reconnect_delay_ms: self.reconnect_delay_ms,
@@ -122,6 +174,7 @@ impl Clone for WebSocketView {
             show_tls: self.show_tls,
             show_advanced: self.show_advanced,
             max_messages: self.max_messages,
+            dropped_events: self.dropped_events,
             expanded_message: self.expanded_message.clone(),
             last_sent_message: self.last_sent_message.clone(),
         }
@@ -141,6 +194,7 @@ impl Default for WebSocketView {
             hex_input: String::new(),
             close_reason: String::new(),
             message_type_filter: MessageTypeFilter::All,
+            composer_mode: ComposerMode::Text,
             show_headers: false,
             auto_reconnect: false,
             reconnect_delay_ms: 3000,
@@ -154,6 +208,7 @@ impl Default for WebSocketView {
             show_tls: false,
             show_advanced: false,
             max_messages: 1000,
+            dropped_events: 0,
             expanded_message: None,
             last_sent_message: String::new(),
         }
@@ -173,618 +228,606 @@ impl WebSocketView {
         }
     }
 
-    pub fn view(&self) -> Element<'_, Message, Theme, Renderer> {
-        let status_text = match &self.status {
-            WsStatus::Disconnected => text("Disconnected").color(Color::from_rgb(0.5, 0.5, 0.5)),
-            WsStatus::Connecting => text("Connecting...").color(Color::from_rgb(0.8, 0.7, 0.1)),
-            WsStatus::Disconnecting => {
-                text("Disconnecting...").color(Color::from_rgb(0.8, 0.7, 0.1))
-            }
-            WsStatus::Connected => text("Connected").color(Color::from_rgb(0.2, 0.7, 0.3)),
-            WsStatus::Error(e) => text(format!("Error: {e}")).color(Color::from_rgb(0.8, 0.2, 0.2)),
+    pub fn view(&self, height: f32) -> Element<'_, Message> {
+        let (status, connect_label, connect_message) = match &self.status {
+            WsStatus::Disconnected => ("Disconnected", "Connect", Some(Message::Connect)),
+            WsStatus::Connecting => ("Connecting…", "Connecting…", None),
+            WsStatus::Disconnecting => (
+                "Disconnecting…",
+                "Disconnect now",
+                Some(Message::Disconnect),
+            ),
+            WsStatus::Connected => ("Connected", "Disconnect", Some(Message::Disconnect)),
+            WsStatus::Error(_) => ("Connection error", "Reconnect", Some(Message::Connect)),
         };
-
-        let connect_button = match &self.status {
-            WsStatus::Disconnected | WsStatus::Error(_) => {
-                button(row![lucide::plug().size(14), text(" Connect")].spacing(4))
-                    .on_press(Message::Connect)
-            }
-            WsStatus::Connecting => {
-                button(row![lucide::loader().size(14), text(" Connecting...")].spacing(4))
-            }
-            WsStatus::Disconnecting => {
-                button(row![lucide::loader().size(14), text(" Disconnecting...")].spacing(4))
-                    .on_press(Message::Disconnect)
-            }
-            WsStatus::Connected => {
-                button(row![lucide::plug_zap().size(14), text(" Disconnect")].spacing(4))
-                    .on_press(Message::Disconnect)
-            }
-        };
-
-        let url_row = row![
+        let connect_message = connect_message
+            .filter(|message| !matches!(message, Message::Connect) || !self.url.trim().is_empty());
+        let endpoint = row![
             text_input("wss://echo.websocket.org", &self.url)
                 .on_input(Message::UrlChanged)
-                .padding(8),
-            text_input("Subprotocol", &self.subprotocol)
-                .on_input(Message::SubprotocolChanged)
-                .padding(8)
-                .width(Length::Fixed(150.0)),
-            connect_button,
-            status_text.size(13),
+                .on_submit_maybe(
+                    connect_message
+                        .clone()
+                        .filter(|m| matches!(m, Message::Connect))
+                )
+                .font(iced::Font::MONOSPACE)
+                .size(13)
+                .padding([8, 10])
+                .style(theme::field),
+            button(
+                row![lucide::plug().size(14), text(connect_label).size(13)]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+            )
+            .padding([8, 12])
+            .style(if matches!(self.status, WsStatus::Connected) {
+                theme::secondary_button
+            } else {
+                theme::action_button
+            })
+            .on_press_maybe(connect_message),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
-        let auto_reconnect_toggle = iced::widget::toggler(self.auto_reconnect)
-            .label("Auto-reconnect")
-            .on_toggle(|_checked| Message::ToggleAutoReconnect)
-            .text_size(12);
+        let mut controls = row![
+            container(
+                row![lucide::circle().size(10), text(status).size(12)]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+            )
+            .padding([5, 8])
+            .style(|theme| {
+                let c = theme::palette(theme);
+                let (foreground, background) = match self.status {
+                    WsStatus::Connected => (c.status_color(200), c.status_badge_bg(200)),
+                    WsStatus::Connecting | WsStatus::Disconnecting => {
+                        (c.status_color(400), c.status_badge_bg(400))
+                    }
+                    WsStatus::Error(_) => (c.status_color(500), c.status_badge_bg(500)),
+                    WsStatus::Disconnected => (c.text_secondary, c.bg_light),
+                };
+                container::Style::default()
+                    .background(background)
+                    .color(foreground)
+                    .border(iced::Border::default().rounded(6))
+            }),
+            button(text(format!("Headers ({})", self.headers.len())).size(12))
+                .style(theme::selectable_button(self.show_headers))
+                .padding([6, 9])
+                .on_press(Message::ToggleHeaders),
+            button(text("Connection options").size(12))
+                .style(theme::selectable_button(self.show_advanced))
+                .padding([6, 9])
+                .on_press(Message::ToggleShowAdvanced),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
 
-        let advanced_toggle = iced::widget::toggler(self.show_advanced)
-            .label("Advanced")
-            .on_toggle(|_checked| Message::ToggleShowAdvanced)
-            .text_size(12);
-
-        let tls_toggle = iced::widget::toggler(self.show_tls)
-            .label("TLS")
-            .on_toggle(|_checked| Message::ToggleShowTls)
-            .text_size(12);
-
-        let reconnect_config = if self.auto_reconnect {
-            let delay_input = text_input("Delay (ms)", &self.reconnect_delay_ms.to_string())
-                .on_input(Message::ReconnectDelayChanged)
-                .padding(5)
-                .width(Length::Fixed(100.0));
-
-            let max_retries_input = text_input("Max retries", &self.max_retries.to_string())
-                .on_input(Message::MaxRetriesChanged)
-                .padding(5)
-                .width(Length::Fixed(80.0));
-
-            let retry_info = if self.current_retries > 0 {
+        if self.current_retries > 0 && self.auto_reconnect {
+            controls = controls.push(
                 text(format!(
                     "Retry {}/{}",
                     self.current_retries, self.max_retries
                 ))
                 .size(11)
-                .color(Color::from_rgb(0.8, 0.7, 0.1))
-            } else {
-                text("").size(11)
-            };
-
-            row![
-                text("Delay:").size(12),
-                delay_input,
-                text("Max:").size(12),
-                max_retries_input,
-                retry_info,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center)
-        } else {
-            row![]
-        };
-
-        let advanced_section = if self.show_advanced {
-            let timeout_input = text_input(
-                "Connect timeout (ms)",
-                &self.config.connect_timeout_ms.to_string(),
-            )
-            .on_input(Message::ConnectTimeoutChanged)
-            .padding(5)
-            .width(Length::Fixed(150.0));
-
-            let ping_input = text_input(
-                "Ping interval (ms)",
-                &self.config.ping_interval_ms.to_string(),
-            )
-            .on_input(Message::PingIntervalChanged)
-            .padding(5)
-            .width(Length::Fixed(150.0));
-
-            column![row![
-                text("Connect timeout:").size(12),
-                timeout_input,
-                text("Ping interval:").size(12),
-                ping_input,
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),]
-            .spacing(4)
-        } else {
-            column![]
-        };
-
-        let tls_section = if self.show_tls {
-            let skip_verify_toggle = iced::widget::toggler(self.config.tls.skip_verify)
-                .label("Skip certificate verification")
-                .on_toggle(|_checked| Message::ToggleSkipVerify)
-                .text_size(12);
-
-            let skip_verify_warning: Element<'_, Message, Theme, iced::Renderer> = if self
-                .config
-                .tls
-                .skip_verify
-            {
-                container(
-                    row![
-                        lucide::triangle_alert().size(14),
-                        text(" Certificate verification disabled. The connection may be intercepted.")
-                            .size(12)
-                    ]
-                    .spacing(6)
-                    .align_y(Alignment::Center),
-                )
-                .padding(8)
-                .style(move |_theme: &Theme| iced::widget::container::Style {
-                    background: Some(iced::Color::from_rgb(0.8, 0.2, 0.2).into()),
-                    text_color: Some(iced::Color::WHITE),
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                column![].into()
-            };
-
-            let status_info = match &self.status {
-                WsStatus::Connected => {
-                    let dur = self.stats.format_duration();
-                    let sent = WsStats::format_bytes(self.stats.bytes_sent);
-                    let recv = WsStats::format_bytes(self.stats.bytes_received);
-                    text(format!(
-                        "Duration: {} | Sent: {} | Recv: {} | Msgs: {}/{}",
-                        dur, sent, recv, self.stats.messages_sent, self.stats.messages_received
-                    ))
-                    .size(11)
-                    .color(Color::from_rgb(0.4, 0.4, 0.4))
-                }
-                _ => text("").size(11),
-            };
-
-            column![skip_verify_toggle, skip_verify_warning, status_info,].spacing(4)
-        } else {
-            column![]
-        };
-
-        let header_toggle = button(
-            row![
-                if self.show_headers {
-                    lucide::panel_left_close().size(14)
-                } else {
-                    lucide::panel_left_open().size(14)
-                },
-                text(if self.show_headers {
-                    " Hide Headers"
-                } else {
-                    " Show Headers"
-                })
-                .size(12),
-            ]
-            .spacing(4),
-        )
-        .on_press(Message::ToggleHeaders);
-
-        let headers_section = if self.show_headers {
-            let mut header_list = column![].spacing(4);
-            for (i, (k, v)) in self.headers.iter().enumerate() {
-                header_list = header_list.push(
-                    row![
-                        text(format!("{k}: {v}")).size(12),
-                        button(lucide::x().size(11)).on_press(Message::RemoveHeader(i)),
-                    ]
-                    .spacing(8),
-                );
-            }
-
-            let add_header_row = row![
-                text_input("Key", &self.header_key)
-                    .on_input(Message::HeaderKeyChanged)
-                    .padding(5)
-                    .width(Length::FillPortion(1)),
-                text_input("Value", &self.header_value)
-                    .on_input(Message::HeaderValueChanged)
-                    .padding(5)
-                    .width(Length::FillPortion(2)),
-                button(lucide::plus().size(14)).on_press(Message::AddHeader),
-            ]
-            .spacing(8);
-
-            column![header_list, add_header_row].spacing(8)
-        } else {
-            column![]
-        };
-
-        let is_connected = matches!(self.status, WsStatus::Connected);
-        let has_sender = self.ws_sender.is_some();
-        let can_send = is_connected && has_sender && !self.input.is_empty();
-        let can_send_binary = is_connected && has_sender && !self.hex_input.is_empty();
-
-        let stats_row = if is_connected {
-            let dur = self.stats.format_duration();
-            let sent = WsStats::format_bytes(self.stats.bytes_sent);
-            let recv = WsStats::format_bytes(self.stats.bytes_received);
-            row![text(format!(
-                "Connected {} | Sent: {} ({}) | Recv: {} ({})",
-                dur, sent, self.stats.messages_sent, recv, self.stats.messages_received,
-            ))
-            .size(11)
-            .color(Color::from_rgb(0.4, 0.4, 0.4)),]
-        } else {
-            row![]
-        };
-
-        let filter_buttons = row![
-            self.filter_button(MessageTypeFilter::All),
-            self.filter_button(MessageTypeFilter::Text),
-            self.filter_button(MessageTypeFilter::Binary),
-            self.filter_button(MessageTypeFilter::Ping),
-            self.filter_button(MessageTypeFilter::Pong),
-            self.filter_button(MessageTypeFilter::Close),
-        ]
-        .spacing(4);
-
-        let search_row = row![
-            text_input("Search...", &self.search_query)
-                .on_input(Message::SearchChanged)
-                .padding(5)
-                .width(Length::Fill),
-            filter_buttons,
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        // Hoist lowercased query out of the per-message closure.
-        let query_lower = self.search_query.to_lowercase();
-        let filtered_messages: Vec<&WsMessage> = self
-            .messages
-            .iter()
-            .filter(|m| {
-                let matches_type = self.message_type_filter == MessageTypeFilter::All
-                    || matches!(
-                        (&self.message_type_filter, &m.message_type),
-                        (MessageTypeFilter::Text, WsMessageType::Text)
-                            | (MessageTypeFilter::Binary, WsMessageType::Binary)
-                            | (MessageTypeFilter::Ping, WsMessageType::Ping)
-                            | (MessageTypeFilter::Pong, WsMessageType::Pong)
-                            | (MessageTypeFilter::Close, WsMessageType::Close)
-                    );
-                let matches_search = query_lower.is_empty()
-                    || m.data.to_lowercase().contains(&query_lower)
-                    || m.direction.to_lowercase().contains(&query_lower);
-                matches_type && matches_search
-            })
-            .collect();
-
-        let total_messages = self.messages.len();
-        let filtered_count = filtered_messages.len();
-
-        // Render only the most recent messages: building widgets for thousands
-        // of rows every frame is what made this panel expensive.
-        const MAX_RENDERED_MESSAGES: usize = 200;
-        let render_start = filtered_count.saturating_sub(MAX_RENDERED_MESSAGES);
-        let rendered_messages = &filtered_messages[render_start..];
-
-        let mut message_list = column![].spacing(4);
-        if filtered_messages.is_empty() {
-            let empty_text = if self.messages.is_empty() {
-                match &self.status {
-                    WsStatus::Disconnected | WsStatus::Error(_) => {
-                        text("No messages yet. Enter a WebSocket URL and click Connect.")
-                    }
-                    WsStatus::Connecting => text("Connecting..."),
-                    WsStatus::Disconnecting => text("Disconnecting..."),
-                    WsStatus::Connected => text("Connected. Send a message to begin."),
-                }
-            } else {
-                text("No messages match the current filter.")
-            };
-            message_list = message_list.push(
-                container(empty_text.size(14).color(Color::from_rgb(0.5, 0.5, 0.5)))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .align_x(Alignment::Center)
-                    .align_y(Alignment::Center),
+                .style(theme::muted_text),
             );
-        } else {
-            if render_start > 0 {
-                message_list = message_list.push(
-                    text(format!(
-                        "Showing last {} of {} matching messages",
-                        rendered_messages.len(),
-                        filtered_count
-                    ))
-                    .size(10)
-                    .color(Color::from_rgb(0.5, 0.5, 0.5)),
-                );
-            }
-            for msg in rendered_messages {
-                let dir_color = if msg.direction == ">" {
-                    Color::from_rgb(0.2, 0.4, 0.8)
-                } else {
-                    Color::from_rgb(0.2, 0.7, 0.3)
-                };
-
-                let type_label = match msg.message_type {
-                    WsMessageType::Text => "TEXT",
-                    WsMessageType::Binary => "BIN",
-                    WsMessageType::Ping => "PING",
-                    WsMessageType::Pong => "PONG",
-                    WsMessageType::Close => "CLOSE",
-                };
-
-                let type_color = match msg.message_type {
-                    WsMessageType::Text => Color::from_rgb(0.3, 0.7, 0.9),
-                    WsMessageType::Binary => Color::from_rgb(0.8, 0.5, 0.1),
-                    WsMessageType::Ping => Color::from_rgb(0.5, 0.5, 0.5),
-                    WsMessageType::Pong => Color::from_rgb(0.5, 0.5, 0.5),
-                    WsMessageType::Close => Color::from_rgb(0.8, 0.2, 0.2),
-                };
-
-                let formatted = msg.formatted_data();
-                let is_expanded = self.expanded_message.as_ref()
-                    == Some(&(msg.id, msg.timestamp.clone(), msg.direction.clone()));
-                let data_display = if is_expanded {
-                    formatted.clone()
-                } else {
-                    let truncated: String = formatted.chars().take(200).collect();
-                    if formatted.len() > 200 {
-                        format!("{truncated}...")
-                    } else {
-                        truncated
-                    }
-                };
-
-                let byte_size = msg.payload_len();
-                let size_label = if byte_size >= 1024 {
-                    format!("{:.1}KB", byte_size as f64 / 1024.0)
-                } else {
-                    format!("{byte_size}B")
-                };
-
-                let time_display = msg
-                    .timestamp
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|secs| {
-                        let dt = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
-                        Some(format!(
-                            "{:02}:{:02}:{:02}",
-                            (dt.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() / 3600) % 24,
-                            (dt.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() / 60) % 60,
-                            dt.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() % 60,
-                        ))
-                    })
-                    .unwrap_or_else(|| msg.timestamp.clone());
-
-                let dir_clone = msg.direction.clone();
-                let expand_icon: Element<'_, Message, Theme, Renderer> = if is_expanded {
-                    lucide::chevron_down().size(12).into()
-                } else {
-                    lucide::chevron_right().size(12).into()
-                };
-                let content = if is_expanded {
-                    column![
-                        row![
-                            text(dir_clone).size(13).color(dir_color),
-                            text(type_label).size(10).color(type_color),
-                            text(data_display.clone()).size(12),
-                        ]
-                        .spacing(6),
-                        row![text(format!("  {time_display} - {size_label}"))
-                            .size(10)
-                            .color(Color::from_rgb(0.4, 0.4, 0.4)),],
-                    ]
-                    .spacing(2)
-                } else {
-                    column![
-                        row![
-                            text(dir_clone).size(13).color(dir_color),
-                            text(type_label).size(10).color(type_color),
-                            text(data_display).size(13),
-                        ]
-                        .spacing(6),
-                        row![text(format!("  {time_display} - {size_label}"))
-                            .size(10)
-                            .color(Color::from_rgb(0.4, 0.4, 0.4)),],
-                    ]
-                    .spacing(2)
-                };
-                let msg_data_clone = msg.data.clone();
-                let copy_button = button(lucide::copy().size(10))
-                    .on_press(Message::CopyMessage(msg_data_clone))
-                    .style(button::secondary);
-
-                let re_send_button =
-                    if msg.direction == ">" && msg.message_type == WsMessageType::Text {
-                        let re_send_data = msg.data.clone();
-                        button(lucide::repeat().size(10))
-                            .on_press(Message::ReSendMessage(re_send_data))
-                            .style(button::secondary)
-                    } else {
-                        button(text(""))
-                    };
-
-                let actions_row = row![copy_button, re_send_button].spacing(4);
-
-                message_list = message_list.push(
-                    button(
-                        row![expand_icon, content, actions_row]
-                            .spacing(6)
-                            .align_y(Alignment::Start),
-                    )
-                    .on_press(Message::ToggleMessageExpand(
-                        msg.id,
-                        msg.timestamp.clone(),
-                        msg.direction.clone(),
-                    ))
-                    .width(Length::Fill)
-                    .style(
-                        move |_: &Theme, _: iced::widget::button::Status| {
-                            iced::widget::button::Style {
-                                background: Some(iced::Color::TRANSPARENT.into()),
-                                text_color: Color::WHITE,
-                                border: iced::Border::default().rounded(4),
-                                ..iced::widget::button::Style::default()
-                            }
-                        },
-                    ),
-                );
-            }
         }
 
-        let message_stats = if total_messages != filtered_count {
-            text(format!(
-                "Showing {filtered_count}/{total_messages} messages"
-            ))
-            .size(11)
-            .color(Color::from_rgb(0.5, 0.5, 0.5))
-        } else if total_messages > 0 {
-            text(format!("{total_messages} messages"))
-                .size(11)
-                .color(Color::from_rgb(0.5, 0.5, 0.5))
+        let mut connection = column![endpoint, controls].spacing(8);
+        if self.url.starts_with("ws://") {
+            connection = connection.push(theme::notice(
+                "Plaintext WebSocket. Use wss:// for an encrypted connection.",
+            ));
+        }
+        if let WsStatus::Error(error) = &self.status {
+            connection = connection.push(
+                text(error)
+                    .size(12)
+                    .style(|theme| text::Style {
+                        color: Some(theme::palette(theme).status_color(500)),
+                    })
+                    .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            );
+        }
+        let connection = container(
+            scrollable(connection)
+                .height(Length::Shrink)
+                .direction(theme::panel_scrollbar()),
+        )
+        .max_height(148)
+        .width(Length::Fill);
+
+        let options: Element<'_, Message> = if self.show_headers || self.show_advanced {
+            let mut content = column![].spacing(10);
+            if self.show_advanced {
+                content = content.push(self.connection_options());
+            }
+            if self.show_headers {
+                content = content.push(self.handshake_headers());
+            }
+            container(
+                scrollable(content.padding(10))
+                    .height(Length::Shrink)
+                    .direction(theme::panel_scrollbar()),
+            )
+            .max_height((height - 310.0).clamp(102.0, 280.0))
+            .width(Length::Fill)
+            .style(theme::card)
+            .into()
         } else {
-            text("").size(11)
+            Space::new().into()
         };
 
-        let input_row = row![
-            text_input("Message...", &self.input)
-                .on_input(Message::InputChanged)
-                .padding(8)
-                .width(Length::Fill),
-            if can_send {
-                button(row![lucide::send().size(14), text(" Send")].spacing(4))
-                    .on_press(Message::SendMessage(self.input.clone()))
-            } else {
-                button(row![lucide::send().size(14), text(" Send")].spacing(4))
-            },
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+        column![connection, options, self.transcript(), self.composer()]
+            .padding(12)
+            .spacing(8)
+            .height(Length::Fill)
+            .into()
+    }
 
-        let hex_row = row![
-            text_input("Hex: 48656c6c6f", &self.hex_input)
-                .on_input(Message::HexInputChanged)
-                .padding(5)
-                .width(Length::Fill),
-            if can_send_binary {
-                button(row![lucide::binary().size(12), text(" Send Binary")].spacing(4))
-                    .on_press(Message::SendBinary(self.hex_input.clone()))
-            } else {
-                button(row![lucide::binary().size(12), text(" Send Binary")].spacing(4))
-            },
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let control_row = row![
-            if is_connected {
-                button(row![lucide::radio().size(12), text(" Ping")].spacing(4))
-                    .on_press(Message::SendPing)
-            } else {
-                button(row![lucide::radio().size(12), text(" Ping")].spacing(4))
-            },
-            text_input("Close reason...", &self.close_reason)
-                .on_input(Message::CloseReasonChanged)
-                .padding(5)
-                .width(Length::FillPortion(2)),
-            if is_connected {
-                button(row![lucide::octagon().size(12), text(" Close")].spacing(4))
-                    .on_press(Message::SendClose(self.close_reason.clone()))
-            } else {
-                button(row![lucide::octagon().size(12), text(" Close")].spacing(4))
-            },
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
-
-        let clear_button = if self.messages.is_empty() {
-            Element::from(row![])
-        } else {
-            button(row![lucide::trash().size(14), text(" Clear")].spacing(4))
-                .on_press(Message::ClearMessages)
-                .into()
+    fn connection_options(&self) -> Element<'_, Message> {
+        let number_field = |label: &'static str, value: String, on_input: fn(String) -> Message| {
+            column![
+                text(label).size(11).style(theme::muted_text),
+                text_input(label, &value)
+                    .on_input(on_input)
+                    .padding([6, 8])
+                    .size(12)
+                    .style(theme::field),
+            ]
+            .spacing(4)
+            .width(130)
         };
+        let subprotocol = column![
+            text("Subprotocol").size(11).style(theme::muted_text),
+            text_input("Optional", &self.subprotocol)
+                .on_input(Message::SubprotocolChanged)
+                .padding([6, 8])
+                .size(12)
+                .style(theme::field),
+        ]
+        .spacing(4)
+        .width(130);
 
-        let header = column![
+        let mut fields = row![
+            subprotocol,
+            number_field(
+                "Connect timeout (ms)",
+                self.config.connect_timeout_ms.to_string(),
+                Message::ConnectTimeoutChanged
+            ),
+            number_field(
+                "Ping interval (ms)",
+                self.config.ping_interval_ms.to_string(),
+                Message::PingIntervalChanged
+            ),
+        ]
+        .spacing(8)
+        .width(Length::Fill);
+        if self.auto_reconnect {
+            fields = fields
+                .push(number_field(
+                    "Retry delay (ms)",
+                    self.reconnect_delay_ms.to_string(),
+                    Message::ReconnectDelayChanged,
+                ))
+                .push(number_field(
+                    "Max retries",
+                    self.max_retries.to_string(),
+                    Message::MaxRetriesChanged,
+                ));
+        }
+
+        let mut options = column![
             row![
-                text("WebSocket").size(16),
-                auto_reconnect_toggle,
-                advanced_toggle,
-                tls_toggle,
-                header_toggle,
-                clear_button,
+                toggler(self.auto_reconnect)
+                    .label("Auto-reconnect")
+                    .style(theme::toggle)
+                    .text_size(12)
+                    .on_toggle(|_| Message::ToggleAutoReconnect),
+                button(text("TLS").size(12))
+                    .style(theme::selectable_button(self.show_tls))
+                    .padding([6, 9])
+                    .on_press(Message::ToggleShowTls),
             ]
             .spacing(10)
             .align_y(Alignment::Center),
-            reconnect_config,
-            advanced_section,
-            tls_section,
+            fields.wrap(),
         ]
-        .spacing(4);
-
-        let ws_warning: Element<'_, Message, Theme, Renderer> = {
-            let is_ws = self.url.starts_with("ws://");
-            if is_ws && !self.url.is_empty() {
-                container(
-                    row![
-                        lucide::triangle_alert().size(14).color(Color::from_rgb(1.0, 0.8, 0.0)),
-                        text("Warning: Using plaintext WebSocket (ws://). Use wss:// for secure connections.").size(12).color(Color::from_rgb(1.0, 0.8, 0.0)),
-                    ]
-                    .spacing(8)
-                )
-                .padding(8)
-                .style(|_theme: &Theme| iced::widget::container::Style {
-                    background: Some(iced::Color::from_rgba(1.0, 0.8, 0.0, 0.15).into()),
-                    border: iced::Border::default()
-                        .color(iced::Color::from_rgba(1.0, 0.8, 0.0, 0.4))
-                        .width(1)
-                        .rounded(4),
-                    ..Default::default()
-                })
-                .into()
-            } else {
-                column![].into()
+        .spacing(8);
+        if self.show_tls {
+            options = options.push(
+                toggler(self.config.tls.skip_verify)
+                    .label("Skip certificate verification")
+                    .style(theme::toggle)
+                    .text_size(12)
+                    .on_toggle(|_| Message::ToggleSkipVerify),
+            );
+            if self.config.tls.skip_verify {
+                options = options.push(theme::notice("Certificate verification is disabled."));
             }
+        }
+        options.into()
+    }
+
+    fn handshake_headers(&self) -> Element<'_, Message> {
+        let mut entries = column![text("Handshake headers")
+            .size(13)
+            .font(theme::heading_font())]
+        .spacing(6);
+        for (index, (name, value)) in self.headers.iter().enumerate() {
+            let value = if crate::persistence::redact::is_sensitive_header_name(name) {
+                "••••••"
+            } else {
+                value
+            };
+            entries = entries.push(
+                row![
+                    text(format!("{name}: {value}"))
+                        .font(iced::Font::MONOSPACE)
+                        .size(12)
+                        .width(Length::Fill)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                    button(lucide::x().size(13))
+                        .padding(6)
+                        .style(theme::secondary_button)
+                        .on_press(Message::RemoveHeader(index)),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+        let add = (!self.header_key.trim().is_empty()).then_some(Message::AddHeader);
+        entries
+            .push(
+                row![
+                    text_input("Name", &self.header_key)
+                        .on_input(Message::HeaderKeyChanged)
+                        .on_submit_maybe(add.clone())
+                        .size(12)
+                        .padding([6, 8])
+                        .style(theme::field),
+                    text_input("Value", &self.header_value)
+                        .on_input(Message::HeaderValueChanged)
+                        .on_submit_maybe(add.clone())
+                        .secure(crate::persistence::redact::is_sensitive_header_name(
+                            &self.header_key
+                        ))
+                        .size(12)
+                        .padding([6, 8])
+                        .style(theme::field),
+                    button(text("Add").size(12))
+                        .style(theme::secondary_button)
+                        .on_press_maybe(add),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            )
+            .into()
+    }
+
+    fn transcript(&self) -> Element<'_, Message> {
+        let query = self.search_query.trim().to_lowercase();
+        let matches = self.messages.iter().filter(|message| {
+            self.message_type_filter.matches(&message.message_type)
+                && (query.is_empty()
+                    || message.data.to_lowercase().contains(&query)
+                    || message.direction.contains(&query))
+        });
+        const MAX_RENDERED_MESSAGES: usize = 200;
+        let count = matches.clone().count();
+        let total = self.messages.len();
+        let count_label = if count == total {
+            count.to_string()
+        } else {
+            format!("{count}/{total}")
         };
+        let heading = row![
+            text("Messages").size(13).font(theme::heading_font()),
+            text(count_label).size(12).style(theme::muted_text),
+            Space::new().width(Length::Fill),
+            button(text("Clear").size(12))
+                .style(theme::secondary_button)
+                .on_press_maybe((total > 0).then_some(Message::ClearMessages)),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center);
+
+        let filters = row![
+            text_input("Search messages", &self.search_query)
+                .on_input(Message::SearchChanged)
+                .size(13)
+                .padding([6, 8])
+                .style(theme::field),
+            pick_list(
+                &MessageTypeFilter::ALL[..],
+                Some(self.message_type_filter),
+                Message::MessageTypeSelected,
+            )
+            .text_size(12)
+            .padding([6, 8])
+            .width(100)
+            .style(theme::picker),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let messages: Element<'_, Message> = if count == 0 {
+            let (title, detail) = if total > 0 {
+                (
+                    "No matching messages",
+                    "Change the search or the frame type.",
+                )
+            } else if matches!(self.status, WsStatus::Connected) {
+                ("No messages yet", "Send a frame to start the conversation.")
+            } else {
+                (
+                    "No messages yet",
+                    "Connect to a WebSocket endpoint to see frames here.",
+                )
+            };
+            theme::empty_state(lucide::inbox().size(22), title, detail)
+        } else {
+            let mut entries = column![].spacing(4);
+            let skipped = count.saturating_sub(MAX_RENDERED_MESSAGES);
+            if skipped > 0 {
+                entries = entries.push(
+                    text(format!(
+                        "Showing the latest {MAX_RENDERED_MESSAGES} of {count} matches"
+                    ))
+                    .size(11)
+                    .style(theme::muted_text),
+                );
+            }
+            for message in matches.skip(skipped) {
+                entries = entries.push(self.message_row(message));
+            }
+            scrollable(entries)
+                .height(Length::Fill)
+                .direction(theme::panel_scrollbar())
+                .into()
+        };
+
+        let mut title = column![heading, filters].spacing(7);
+        if matches!(self.status, WsStatus::Connected) || self.dropped_events > 0 {
+            let stats = &self.stats;
+            let mut summary = row![].spacing(10).width(Length::Fill);
+            if matches!(self.status, WsStatus::Connected) {
+                for label in [
+                    stats.format_duration(),
+                    format!(
+                        "Sent {} · {}",
+                        stats.messages_sent,
+                        WsStats::format_bytes(stats.bytes_sent)
+                    ),
+                    format!(
+                        "Received {} · {}",
+                        stats.messages_received,
+                        WsStats::format_bytes(stats.bytes_received)
+                    ),
+                ] {
+                    summary = summary.push(text(label).size(11).style(theme::muted_text));
+                }
+            }
+            if self.dropped_events > 0 {
+                summary = summary.push(
+                    text(format!("Dropped {}", self.dropped_events))
+                        .size(11)
+                        .style(|theme| text::Style {
+                            color: Some(theme::palette(theme).status_color(400)),
+                        }),
+                );
+            }
+            title = title.push(summary.wrap());
+        }
 
         container(
             column![
-                header,
-                url_row,
-                ws_warning,
-                headers_section,
-                stats_row,
-                search_row,
-                message_stats,
-                scrollable(message_list).height(Length::Fill),
-                input_row,
-                hex_row,
-                control_row,
+                container(title).width(Length::Fill).padding(9),
+                rule::horizontal(1).style(theme::divider),
+                container(messages)
+                    .padding([4, 8])
+                    .height(Length::Fill)
+                    .width(Length::Fill),
             ]
-            .spacing(8)
-            .padding(10),
+            .height(Length::Fill),
         )
         .width(Length::Fill)
         .height(Length::Fill)
+        .style(theme::card)
         .into()
     }
 
-    fn filter_button(&self, filter: MessageTypeFilter) -> Element<'_, Message, Theme, Renderer> {
-        let is_active = self.message_type_filter == filter;
-        let label = match filter {
-            MessageTypeFilter::All => "All",
-            MessageTypeFilter::Text => "T",
-            MessageTypeFilter::Binary => "B",
-            MessageTypeFilter::Ping => "P",
-            MessageTypeFilter::Pong => "Po",
-            MessageTypeFilter::Close => "C",
+    fn message_row<'a>(&self, message: &'a WsMessage) -> Element<'a, Message> {
+        let outgoing = message.direction == ">";
+        let kind = match message.message_type {
+            WsMessageType::Text => "Text",
+            WsMessageType::Binary => "Binary",
+            WsMessageType::Ping => "Ping",
+            WsMessageType::Pong => "Pong",
+            WsMessageType::Close => "Close",
         };
-        let btn = button(text(label).size(10)).on_press(Message::MessageTypeSelected(filter));
-        if is_active {
-            btn.style(button::secondary).into()
+        let expanded = self
+            .expanded_message
+            .as_ref()
+            .is_some_and(|(id, time, direction)| {
+                *id == message.id && *time == message.timestamp && *direction == message.direction
+            });
+        let preview = if expanded {
+            message.formatted_data()
         } else {
-            btn.into()
+            let mut preview: String = message
+                .data
+                .chars()
+                .take(140)
+                .map(|ch| match ch {
+                    '\n' | '\r' | '\t' => ' ',
+                    _ => ch,
+                })
+                .collect();
+            if message.data.chars().nth(140).is_some() {
+                preview.push('…');
+            }
+            preview
+        };
+        let time = message
+            .timestamp
+            .parse::<i64>()
+            .ok()
+            .and_then(chrono::DateTime::from_timestamp_secs)
+            .map(|time| {
+                time.with_timezone(&chrono::Local)
+                    .format("%H:%M:%S")
+                    .to_string()
+            });
+        let metadata = row![
+            if expanded {
+                lucide::chevron_down().size(12)
+            } else {
+                lucide::chevron_right().size(12)
+            },
+            text(if outgoing { "Sent" } else { "Received" })
+                .size(11)
+                .style(move |theme| text::Style {
+                    color: Some(theme::palette(theme).status_color(if outgoing {
+                        300
+                    } else {
+                        200
+                    })),
+                }),
+            text(kind).size(11).font(theme::heading_font()),
+            text(time.unwrap_or_else(|| message.timestamp.clone()))
+                .size(11)
+                .style(theme::muted_text),
+            text(WsStats::format_bytes(message.payload_len()))
+                .size(11)
+                .style(theme::muted_text),
+        ]
+        .spacing(7)
+        .align_y(Alignment::Center)
+        .width(Length::Fill)
+        .wrap();
+        let mut actions = row![tooltip(
+            button(lucide::copy().size(13))
+                .padding(6)
+                .style(theme::secondary_button)
+                .on_press(Message::CopyMessage(message.data.clone())),
+            text("Copy payload").size(12),
+            tooltip::Position::Bottom,
+        )
+        .style(theme::card)]
+        .spacing(4);
+        if outgoing
+            && message.message_type == WsMessageType::Text
+            && matches!(self.status, WsStatus::Connected)
+        {
+            actions = actions.push(
+                tooltip(
+                    button(lucide::repeat().size(13))
+                        .padding(6)
+                        .style(theme::secondary_button)
+                        .on_press(Message::ReSendMessage(message.data.clone())),
+                    text("Resend text").size(12),
+                    tooltip::Position::Bottom,
+                )
+                .style(theme::card),
+            );
         }
+
+        row![
+            button(
+                column![
+                    metadata,
+                    text(preview)
+                        .size(12)
+                        .font(iced::Font::MONOSPACE)
+                        .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+                ]
+                .spacing(4)
+            )
+            .padding([6, 8])
+            .width(Length::Fill)
+            .style(theme::selectable_button(expanded))
+            .on_press(Message::ToggleMessageExpand(
+                message.id,
+                message.timestamp.clone(),
+                message.direction.clone()
+            )),
+            actions,
+        ]
+        .spacing(4)
+        .align_y(Alignment::Start)
+        .into()
+    }
+
+    fn composer(&self) -> Element<'_, Message> {
+        let connected = matches!(self.status, WsStatus::Connected) && self.ws_sender.is_some();
+        let (placeholder, input, on_input, send, label): (_, _, fn(String) -> Message, _, _) =
+            match self.composer_mode {
+                ComposerMode::Text => (
+                    "Message",
+                    &self.input,
+                    Message::InputChanged,
+                    (connected && !self.input.is_empty())
+                        .then(|| Message::SendMessage(self.input.clone())),
+                    "Send",
+                ),
+                ComposerMode::Binary => (
+                    "Hex bytes (e.g. 48 65 6c 6c 6f)",
+                    &self.hex_input,
+                    Message::HexInputChanged,
+                    (connected && !self.hex_input.trim().is_empty())
+                        .then(|| Message::SendBinary(self.hex_input.clone())),
+                    "Send",
+                ),
+                ComposerMode::Close => (
+                    "Close reason (optional)",
+                    &self.close_reason,
+                    Message::CloseReasonChanged,
+                    connected.then(|| Message::SendClose(self.close_reason.clone())),
+                    "Close",
+                ),
+            };
+
+        container(
+            row![
+                pick_list(
+                    &ComposerMode::ALL[..],
+                    Some(self.composer_mode),
+                    Message::ComposerModeSelected
+                )
+                .text_size(12)
+                .width(86)
+                .padding([7, 8])
+                .style(theme::picker),
+                text_input(placeholder, input)
+                    .on_input(on_input)
+                    .on_submit_maybe(send.clone())
+                    .font(iced::Font::MONOSPACE)
+                    .size(13)
+                    .padding([7, 8])
+                    .style(theme::field),
+                button(text("Ping").size(13))
+                    .padding([7, 10])
+                    .style(theme::secondary_button)
+                    .on_press_maybe(connected.then_some(Message::SendPing)),
+                button(
+                    row![lucide::send().size(13), text(label).size(13)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([7, 11])
+                .style(theme::action_button)
+                .on_press_maybe(send),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .width(Length::Fill)
+        .padding(8)
+        .style(theme::card)
+        .into()
     }
 }
