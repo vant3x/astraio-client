@@ -6,7 +6,7 @@
 
 Astraio is an open-source desktop API client built with Rust and Iced for macOS, Linux, and Windows. Work with HTTP, GraphQL, and WebSocket APIs from the desktop or run HTTP requests and collections from the terminal.
 
-[Documentation](https://astraio.vercel.app/docs) · [Downloads](https://github.com/vant3x/astranova-client-rust/releases) · [Issues](https://github.com/vant3x/astranova-client-rust/issues)
+[Documentation](https://astraio.vercel.app/docs) · [GitHub](https://github.com/vant3x/astraio-client) · [Downloads](https://github.com/vant3x/astraio-client/releases) · [Issues](https://github.com/vant3x/astraio-client/issues)
 
 ## Features
 
@@ -21,10 +21,12 @@ Astraio is an open-source desktop API client built with Rust and Iced for macOS,
 Install stable Rust. On Debian or Ubuntu, see [CONTRIBUTING.md](CONTRIBUTING.md) for native dependencies.
 
 ```sh
-git clone https://github.com/vant3x/astranova-client-rust.git
-cd astranova-client-rust
+git clone https://github.com/vant3x/astraio-client.git
+cd astraio-client
 cargo run --locked --release
 ```
+
+For SSH, use `git clone git@github.com:vant3x/astraio-client.git`.
 
 For the CLI, pass arguments to the same executable.
 
@@ -37,7 +39,7 @@ The [CLI guide](https://astraio.vercel.app/docs/usage/cli) covers saved requests
 
 ## Release status
 
-See [CHANGELOG.md](CHANGELOG.md#v070) for changes in **v0.7.0** and [GitHub Releases](https://github.com/vant3x/astranova-client-rust/releases) for published builds.
+See [CHANGELOG.md](CHANGELOG.md#v070) for changes in **v0.7.0** and [GitHub Releases](https://github.com/vant3x/astraio-client/releases) for published builds.
 
 ## Contributing and license
 

@@ -24,10 +24,15 @@ jobs:
     name: Version Consistency
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.release.outputs.publish }}
     steps:
     - uses: actions/checkout@v4
 
     - name: Check Cargo.toml vs bundle metadata
+      id: version
       run: |
         PKG_VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/version = "\(.*\)"/\1/')
         BUNDLE_VERSION=$(awk '/^\[package\.metadata\.bundle\]/{in_section=1; next} /^\[/{in_section=0} in_section && /^version = /{gsub(/version = "|"|"|\r/,""); print; exit}' Cargo.toml)
@@ -38,6 +43,20 @@ jobs:
         fi
         if [ -f CHANGELOG.md ] && ! grep -q "## v$PKG_VERSION" CHANGELOG.md; then
           echo "::warning::CHANGELOG.md has no section for v$PKG_VERSION"
+        fi
+        echo "version=$PKG_VERSION" >> "$GITHUB_OUTPUT"
+
+    - name: Check for an unpublished version
+      id: release
+      if: github.event_name == 'push' && github.ref == 'refs/heads/master'
+      env:
+        GH_TOKEN: ${{ github.token }}
+        VERSION: ${{ steps.version.outputs.version }}
+      run: |
+        set -euo pipefail
+        RELEASE_TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+        if ! grep -Fxq "v$VERSION" <<< "$RELEASE_TAGS"; then
+          echo 'publish=true' >> "$GITHUB_OUTPUT"
         fi
 
   lint:
@@ -207,14 +226,15 @@ jobs:
           astraio-client-*-binary.zip
         if-no-files-found: error
 
-  # Build candidate artifacts without creating a tag or release.
+  # Build candidate artifacts for release branches or an unpublished master version.
   build-packages:
     name: Build Native Packages
     runs-on: ${{ matrix.os }}
     needs: [lint, test, version-check, audit]
     if: |
       (github.event_name == 'workflow_dispatch' && inputs.publish_run_id == '') ||
-      (github.event_name == 'push' && startsWith(github.ref, 'refs/heads/release/'))
+      (github.event_name == 'push' &&
+       (startsWith(github.ref, 'refs/heads/release/') || needs.version-check.outputs.publish == 'true'))
     timeout-minutes: 120
     strategy:
       fail-fast: false
@@ -335,7 +355,11 @@ jobs:
   publish-candidate:
     name: Publish verified candidate
     runs-on: ubuntu-latest
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_run_id != '' && github.ref == 'refs/heads/master'
+    needs: [build-packages]
+    if: |
+      !cancelled() && github.ref == 'refs/heads/master' &&
+      ((github.event_name == 'push' && needs.build-packages.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.publish_run_id != ''))
     permissions:
       actions: read
       contents: write
@@ -343,6 +367,7 @@ jobs:
     - uses: actions/checkout@v4
 
     - name: Verify candidate run
+      if: github.event_name == 'workflow_dispatch'
       env:
         GH_TOKEN: ${{ github.token }}
         RUN_ID: ${{ inputs.publish_run_id }}
@@ -360,7 +385,7 @@ jobs:
       uses: actions/download-artifact@v4
       with:
         github-token: ${{ github.token }}
-        run-id: ${{ inputs.publish_run_id }}
+        run-id: ${{ inputs.publish_run_id || github.run_id }}
         pattern: packages-*
         path: candidate
 
@@ -371,7 +396,6 @@ jobs:
         set -euo pipefail
         VERSION=$(sed -n 's/^version = "\([^"]*\)"$/\1/p' Cargo.toml | head -n 1)
         test -n "$VERSION"
-        test -z "$(git ls-remote origin "refs/tags/v$VERSION")"
         mkdir dist
         for target in linux windows macos-arm64 macos-x86_64; do
           (
@@ -399,5 +423,25 @@ jobs:
           found { print }
           END { if (!found) exit 1 }
         ' CHANGELOG.md > candidate-notes.md
-        gh release create "v$VERSION" --target "$GITHUB_SHA" \
+        TAG="v$VERSION"
+        RELEASE_TAGS=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases" --jq '.[].tag_name')
+        if grep -Fxq "$TAG" <<< "$RELEASE_TAGS"; then
+          echo "::notice::Release $TAG already exists."
+          exit 0
+        fi
+        TAG_REF="refs/tags/$TAG"
+        TAG_COMMIT=$(git ls-remote origin "$TAG_REF" "$TAG_REF^{}" | awk -v ref="$TAG_REF" '
+          $2 == ref { tag = $1 }
+          $2 == ref "^{}" { commit = $1 }
+          END { print (commit ? commit : tag) }
+        ')
+        TAG_OPTIONS=(--target "$GITHUB_SHA")
+        if [ -n "$TAG_COMMIT" ]; then
+          if [ "$TAG_COMMIT" != "$GITHUB_SHA" ]; then
+            echo "::error::Tag $TAG points to $TAG_COMMIT but the packages are for $GITHUB_SHA."
+            exit 1
+          fi
+          TAG_OPTIONS+=(--verify-tag)
+        fi
+        gh release create "$TAG" "${TAG_OPTIONS[@]}" \
           --title "Astraio v$VERSION" --notes-file candidate-notes.md dist/*
